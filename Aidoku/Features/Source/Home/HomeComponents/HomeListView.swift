@@ -213,7 +213,7 @@ struct HomeListView: View {
 
     @ContentBuilder
     func view(for entry: HomeComponent.Value.Link, position: Int) -> some View {
-        let label = HStack(alignment: .top, spacing: 12) {
+        let label = HStack(alignment: .top, spacing: 8) {
             let mangaKey: String? = switch entry.value {
                 case .manga(let manga): manga.key
                 default: nil
@@ -282,16 +282,16 @@ struct HomeListView: View {
                 HStack(alignment: .top) {
                     Text("\(position + 1)")
                         .bold()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 2)
                     titleStack
                 }
             } else {
                 titleStack
             }
-
-            Spacer()
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 8)
         if let value = entry.value {
             Button {
                 switch value {
