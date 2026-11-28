@@ -50,6 +50,9 @@ struct SourceImageView: View {
 
     var body: some View {
         content
+            .onAppear {
+                log("[probe2] SourceImageView onAppear")
+            }
             .onChange(of: imageUrl) { newValue in
                 // This reset lives on the whole view, not on the lazy
                 // image: when a view instance is reused for another
@@ -165,6 +168,7 @@ struct SourceImageView: View {
         }
         .processors(processors)
         .onAppear {
+            log("[probe2] lazyImage onAppear, pin/cache missed")
             // a request left over from a previous url this view was
             // reused for must not block loading the cover it shows now
             if imageRequest != nil, imageRequestUrl != imageUrl {
