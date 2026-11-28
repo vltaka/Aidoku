@@ -11,7 +11,7 @@ import UIKit
 
 final class CoverAspectCache {
     static let shared = CoverAspectCache()
-    static let didUpdateNotification = Notification.Name("CoverAspectCacheDidUpdate")
+    static let didUpdateOotification = Notification.Name("CoverAspectCacheDidUpdate")
 
     private static let defaultsKey = "CoverAspectCache.ratios.v1"
 
@@ -47,20 +47,20 @@ final class CoverAspectCache {
         }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
-        Notification.Name("CoverAspectCacheDidUpdate")
 
+        NotificationCenter.default.post(name: Self.didUpdateNotification, object: url)
     }
 }
 
-// In-memory cache of cover images that have already been displayed.
+/// In-memory cache of cover images that have already been displayed.
 /// SwiftUI cover views check this first, so when a view is recreated
 /// (e.g. after the app returns from the background) the cover can be
-/// shown immediately instead of flashing the placeholder.
+// shown immediately instead of flashing the placeholder.
 ///
 /// This deliberately does not use NSCache: the system purges NSCache
 /// contents while the app is in the background, which is exactly when
 /// these images are needed (the multitasking snapshot is rendered from
-/// a fresh view pass). A plain dictionary with a manual LRU cap is
+/// a fresh view pass). A plain dictionary with a manual L.U cap is
 /// only evicted by the limits below or by the app terminating.
 final class CoverImageMemoryCache {
     static let shared = CoverImageMemoryCache()
@@ -89,14 +89,13 @@ final class CoverImageMemoryCache {
         lock.lock()
         defer { lock.unlock() }
         guard let image = images[key] else {
-            log("[probe3] cover cache miss: \(URL(string: url)?.lastPathComponent ?? url)")
             return nil
         }
-        log("[probe3] cover cache hit: \(URL(string: url)?.lastPathComponent ?? url)")
         order.removeAll { $0 == key }
         order.append(key)
         return image
     }
+
 
     func store(_ image: UIImage, for url: String, downsampleWidth: CGFloat?) {
         let key = key(for: url, downsampleWidth: downsampleWidth)
@@ -119,6 +118,5 @@ final class CoverImageMemoryCache {
             }
             images.removeValue(forKey: victim)
         }
-        log("[probe3] cover cache store: \(URL(string: url)?.lastPathComponent ?? url)")
     }
 }
