@@ -117,8 +117,10 @@ struct CollectionView: UIViewControllerRepresentable {
                 hasAppliedItems,
                 itemsToken == appliedItemsToken
             {
+                log("[probe2] apply: skipped, items unchanged")
                 return
             }
+            log("[probe2] apply: reloadData, layoutChanged=\(layoutChanged), tokenChanged=\(appliedItemsToken != parent.itemsToken)")
             appliedItemsToken = parent.itemsToken
             hasAppliedItems = true
             collectionView?.reloadData()
@@ -134,17 +136,18 @@ struct CollectionView: UIViewControllerRepresentable {
             parent.sections.count
         }
 
-        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-            parent.sections[section].items.count
-        }
-
         func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+            log("[probe2] cellForItemAt section=\(indexPath.section) item=\(indexPath.item)")
             guard
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "Cell", for: indexPath)
                     as? UIHostingCollectionViewCell<AnyView>
             else { return UICollectionViewCell() }
             cell.configure(with: parent.sections[indexPath.section].items[indexPath.item])
             return cell
+        }
+
+        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+            parent.sections[section].items.count
         }
     }
 }
