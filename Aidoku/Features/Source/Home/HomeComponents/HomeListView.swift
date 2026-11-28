@@ -4,7 +4,6 @@
 //
 //  Created by Skitty on 10/13/23.
 //
-
 import AidokuRunner
 import SafariServices
 import SwiftUI
@@ -94,8 +93,8 @@ struct HomeListView: View {
         self._titleCellSize = State(initialValue: CGFloat(AppSettings.appearance.verticalTitleSize.get()))
     }
 
-    // fingerprint of everything the cells display, so the collection
-    // view can skip reloading when nothing actually changed
+    // fingerprint of everything the cells display, so the
+    // collection view can skip reloading when nothing actually changed
     private var itemsToken: Int {
         var hasher = Hasher()
         for identity in homeEntryIdentities(entries) {
@@ -213,108 +212,133 @@ struct HomeListView: View {
 
     @ContentBuilder
     func view(for entry: HomeComponent.Value.Link, position: Int) -> some View {
-        let label = HStack(alignment: .top, spacing: 8) {
-            let mangaKey: String? = switch entry.value {
-                case .manga(let manga): manga.key
-                default: nil
-            }
-            MangaCoverView(
-                source: source,
-                coverImage: entry.imageUrl ?? "",
-                width: coverHeight * 2/3,
-                height: coverHeight,
-                downsampleWidth: 200,
-                contentMode: coverFit ? .fit : .fill,
-                bookmarked: mangaKey.flatMap { (usesBookmarksState ? bookmarkedItemsState : bookmarkedItems).contains($0) } ?? false
-            )
+        if let value = entry.value {
+            // the row's width is measured outright and the title column's
+            // share of it is computed as a numberbelow: leaving the claim
+            // to stack flexibility left the title at one column twice,
+            // because the leftover after cover, rank`and spacings sits
+            // only a couple of points over the two-column threshold
+            GeometryReader { geo in
+                let coverWidth = coverHeight * 2 / 3
+                // bold rank digits run about 9pt each a preserve only
+                // has to be close, since the titleWidth derives from it
+                let rankReserve: CGFloat = ranking
+                    ? CGFloat(String(position + 1).count) * 9 + 2
+                    : 0
+                // capped so a full-width row (the non-paged path) does
+                // not spread the title over the whole screen
+                let titleWidth = min(
+                    max(
+                        geo.size.width - 12 - coverWidth - 6
+                            - (ranking ? rankReserve + 4 : 0),
+                        titleCellSize
+                    ),
+                    titleCellSize * 6
+                )
+                let label = HStack(alignment: .top, spacing: 6) {
+                    let mangaKey: String? = switch entry.value {
+                        case .manga(let manga): manga.key
+                        default: nil
+                    }
+                    MangaCoverView(
+                        source: source,
+                        coverImage: entry.imageUrl ?? "",
+                        width: coverWidth,
+                        height: coverHeight,
+                        downsampleWidth: 200,
+                        contentMode: coverFit ? .fit : .fill,
+                        bookmarked: mangaKey.flatMap { (usesBookmarksState ? bookmarkedItemsState : bookmarkedItems).contains($0) } ?? false
+                    )
 
-            // the text column is exactly as tall as the cover: the title
-            // runs vertically down it (columns flowing left to right),
-            // and the subtitle and tag lines stay horizontal at the
-            // bottom — one reserved line each, so with no tags the
-            // title simply gets that line's height too
-            let titleStack = VStack(alignment: .leading, spacing: 4) {
-                VerticalTitleView(text: entry.title, cellSize: titleCellSize)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    // the text column is exactly as tall as the cover: the title
+                    // runs vertically down it (columns flowing left to right),
+                    // and the subtitle and tag lines stay horizontal at the
+                    // bottom — one reserved line each, so with ro tags the
+                    // title simply gets that line's height too
+                    let titleStack = VStack(alignment: .leading, spacing: 4) {
+                        VerticalTitleView(text: entry.title, cellSize: titleCellSize)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-                if let subtitle = entry.subtitle {
-                    Text(subtitle)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                        if let subtitle = entry.subtitle {
+                            Text(subtitle)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
 
-                if case .manga(let manga) = entry.value, let tags = manga.tags, !tags.isEmpty {
-                    if pageSize != nil {
-                        GeometryReader { geo in
-                            HStack(spacing: 4) {
-                                let availableTags = numberOfItemsThatFit(in: geo.size.width, items: tags)
-                                let tagCount = min(availableTags, tags.count)
+                        if case .manga(let manga) = entry.value, let tags = manga.tags, !tags.isEmpty {
+                            if pageSize != nil {
+                                GeometryReader { geo in
+                                    HStack(spacing: 4) {
+                                        let availableTags = numberOfItemsThatFit(in: geo.size.width, items: tags)
+                                        let tagCount = min(availableTags, tags.count)
 
-                                if tagCount > 0 {
-                                    ForEach(tags.prefix(tagCount), id: \.self) { tag in
-                                        LabelView(text: tag)
+                                        if tagCount > 0 {
+                                            ForEach(tags.prefix(tagCount), id: \.self) { tag in
+                                                LabelView(text: tag)
+                                            }
+                                        }
+
+                                        Spacer(minLength: 0)
                                     }
                                 }
-
-                                Spacer(minLength: 0)
-                            }
-                        }
-                        .frame(height: 20)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(tags, id: \.self) { tag in
-                                    LabelView(text: tag)
+                                .frame(height: 20)
+                            } else {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 4) {
+                                        ForEach(tags, id: \.self) { tag in
+                                            LabelView(text: tag)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
                                 }
                             }
-                            .padding(.vertical, 2)
                         }
                     }
-                }
-            }
-            // claim the item's leftover width for the text column: without
-            // this the stack collapses to its contents' ideal size (about
-            // one title column) and the rest of the item stays empty
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .frame(height: coverHeight)
+                    // the column gets the width computed at the top of the
+                    // row as a fixed number, not a flexible claim on the
+                    // leftover: the leftover is only a couple of points
+                    // over the two-column threshold and the flexible claim
+                    // kept landing under it
+                    .frame(width: titleWidth, alignment: .topLeading)
+                    .frame(height: coverHeight)
 
-            if ranking {
-                HStack(alignment: .top) {
-                    Text("\(position + 1)")
-                        .bold()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 2)
-                    titleStack
-                }
-            } else {
-                titleStack
-            }
-        }
-        .padding(.horizontal, 8)
-        if let value = entry.value {
-            Button {
-                switch value {
-                    case .url(let urlString):
-                        guard
-                            let url = URL(string: urlString),
-                            url.scheme == "http" || url.scheme == "https"
-                        else { return }
-                        path.present(SFSafariViewController(url: url))
-                    case .listing(let listing):
-                        path.push(SourceListingViewController(source: source, listing: listing))
-                    case .manga(let manga):
-                        if let onSelect {
-                            onSelect(manga)
-                        } else {
-                            path.push(MangaViewController(source: source, manga: manga, parent: path.rootViewController))
+                    if ranking {
+                        HStack(alignment: .top, spacing: 4) {
+                            Text("\(position + 1)")
+                                .bold()
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            titleStack
                         }
+                    } else {
+                        titleStack
+                    }
                 }
-            } label: {
-                label
+                .padding(.horizontal, 6)
+                Button {
+                    switch value {
+                        case .url(let urlString):
+                            guard
+                                let url = URL(string: urlString),
+                                url.scheme == "http" || url.scheme == "https"
+                            else { return }
+                            path.present(SFSafariViewController(url: url))
+                        case .listing(let listing):
+                            path.push(SourceListingViewController(source: source, listing: listing))
+                        case .manga(let manga):
+                            if let onSelect {
+                                onSelect(manga)
+                            } else {
+                                path.push(MangaViewController(source: source, manga: manga, parent: path.rootViewController))
+                            }
+                    }
+                } label: {
+                    label
+                }
+                .foregroundStyle(.primary)
+                .buttonStyle(.borderless)
             }
-            .foregroundStyle(.primary)
-            .buttonStyle(.borderless)
+            .frame(height: coverHeight)
         }
     }
 
