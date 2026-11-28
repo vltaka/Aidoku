@@ -137,7 +137,7 @@ struct SourceImageView: View {
             }
         }
         .processors(processors)
-        .onSuccess { response in
+        .onCompletion { result in
             // Record the cover the moment it has actually loaded. This
             // used to happen in the displayed image's onAppear, which
             // never ran, so the pin and the shared memory cache stayed
@@ -151,6 +151,7 @@ struct SourceImageView: View {
             // a late success for the previous cover fails both checks
             // and is dropped, so a cover can never be filed under
             // another manga's url.
+            guard case let .success(response) = result else { return }
             let responseUrl = response.request.urlRequest?.url?.absoluteString
             guard responseUrl == imageUrl || imageRequestUrl == imageUrl else { return }
             pinnedImage = response.image
