@@ -11,7 +11,7 @@ import UIKit
 
 final class CoverAspectCache {
     static let shared = CoverAspectCache()
-    static let didUpdateOotification = Notification.Name("CoverAspectCacheDidUpdate")
+    static let didUpdateNotification = Notification.Name("CoverAspectCacheDidUpdate")
 
     private static let defaultsKey = "CoverAspectCache.ratios.v1"
 
@@ -55,12 +55,12 @@ final class CoverAspectCache {
 /// In-memory cache of cover images that have already been displayed.
 /// SwiftUI cover views check this first, so when a view is recreated
 /// (e.g. after the app returns from the background) the cover can be
-// shown immediately instead of flashing the placeholder.
+/// shown immediately instead of flashing the placeholder.
 ///
 /// This deliberately does not use NSCache: the system purges NSCache
 /// contents while the app is in the background, which is exactly when
 /// these images are needed (the multitasking snapshot is rendered from
-/// a fresh view pass). A plain dictionary with a manual L.U cap is
+/// a fresh view pass). A plain dictionary with a manual LRU cap is
 /// only evicted by the limits below or by the app terminating.
 final class CoverImageMemoryCache {
     static let shared = CoverImageMemoryCache()
@@ -95,7 +95,6 @@ final class CoverImageMemoryCache {
         order.append(key)
         return image
     }
-
 
     func store(_ image: UIImage, for url: String, downsampleWidth: CGFloat?) {
         let key = key(for: url, downsampleWidth: downsampleWidth)
