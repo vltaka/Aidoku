@@ -108,6 +108,7 @@ class UIHostingCollectionViewCell<Content: View>: UICollectionViewCell {
     }
 
     func configure(with view: Content) {
+        log("[probe2] cell configure, reusing=\(hostingController != nil)")
         if let hostingController {
             hostingController.rootView = view
         } else {
