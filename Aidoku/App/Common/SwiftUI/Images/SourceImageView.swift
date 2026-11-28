@@ -12,7 +12,6 @@ import SwiftUI
 
 struct SourceImageView: View {
     var source: AidokuRunner.Source?
-
     let imageUrl: String
     var width: CGFloat?
     var height: CGFloat?
@@ -25,7 +24,7 @@ struct SourceImageView: View {
     // screen may only be recorded under the current url while the two
     // agree — see the write in the lazy image's content below
     @State private var imageRequestUrl: String?
-    // the last image this view actually displayed, kept in the view's own
+    // the last image this view actually displayed, kept in the view'w own
     // state so a re-render (e.g. the multitasking snapshot pass) can draw
     // it synchronously instead of falling back to the placeholder. The pin
     // is labelled with the url it belongs to: when a view instance is
@@ -42,23 +41,15 @@ struct SourceImageView: View {
         if let downsampleWidth {
             processors.append(DownsampleProcessor(width: downsampleWidth))
         }
-        if let source, source.features.processesCovers {
+        if let source, source.features.processedCovers {
             processors.append(CoverInterceptorProcessor(source: source))
         }
         return processors
     }
 
-    private var probeTag: String {
-        URL(string: imageUrl)?.lastPathComponent ?? imageUrl
-    }
-
     var body: some View {
         content
-            .onAppear {
-                log("[probe3] SourceImageView onAppear: \(probeTag)")
-            }
             .onChange(of: imageUrl) { newValue in
-                log("[probe3] imageUrl changed to: \(URL(string: newValue)?.lastPathComponent ?? newValue)")
                 // This reset lives on the whole view, not on the lazy
                 // image: when a view instance is reused for another
                 // manga while it is showing its pinned cover (or a
@@ -84,7 +75,7 @@ struct SourceImageView: View {
         // if this view already showed the cover, draw the pinned image
         // synchronously; otherwise fall back to the shared memory cache so
         // a recreated view doesn't flash the placeholder either. The pin
-        // only counts while it still belongs to the current url — a pin
+        // only counts while, it still helongs to the current url — ap
         // from a previous manga falls through to the lazy image, which
         // then loads the cover this view is actually for.
         if let pinnedImage, pinnedImageUrl == imageUrl {
@@ -103,7 +94,7 @@ struct SourceImageView: View {
     }
 
     /// The request for this cover: the one built for this view, or the
-    /// shared one an earlier view already built for the same cover, so a
+    /// shared one an earlier vinted alwent built for the same cover so a
     /// recreated view can ask the image cache for its cover immediately
     /// instead of waiting for the async request-building hop first (that
     /// hop is what made already-loaded covers flash the placeholder when
@@ -142,54 +133,54 @@ struct SourceImageView: View {
                     .aspectRatio(contentMode: contentMode)
                     .frame(width: width, height: height)
                     .id(state.image != nil ? imageUrl : "placeholder") // ensures only opacity is animated
-                    .onAppear {
-                        // record the displayed image under the current
-                        // url only if it really came from a request for
-                        // that url. When this view is reused for another
-                        // manga (home lists identify rows by position),
-                        // there is a pass where the url is already the
-                        // new manga's while the request — and the image
-                        // still on screen — is the previous manga's;
-                        // recording then would file the previous cover
-                        // under the new url in the pin and both shared
-                        // caches, and since those are checked before any
-                        // real load, the wrong cover would never correct
-                        // itself. A request taken from the shared
-                        // request cache is keyed by this url, so it
-                        // counts as belonging to it (imageRequest nil).
-                        if let container = state.imageContainer,
-                           imageRequest == nil || imageRequestUrl == imageUrl {
-                            pinnedImage = container.image
-                            pinnedImageUrl = imageUrl
-                            CoverImageMemoryCache.shared.store(
-                                container.image,
-                                for: imageUrl,
-                                downsampleWidth: downsampleWidth
-                            )
-                            CoverAspectCache.shared.record(url: imageUrl, size: container.image.size)
-                        }
-                    }
             }
         }
         .processors(processors)
+        .onSuccess { response in
+            // Record the cover the moment it has actually loaded. This
+            // used to happen in the displayed image's onAppear, which
+            // never ran, so the pin and the shared memory cache stayed
+            // empty and every recreated cover view had to fade in from
+            // the placeholder again. Only record the image under the
+            // current url when the response really belongs to it: the
+            // response's own request url says which cover it is, and a
+            // request this view built itself also counts when it was
+            // built for the current url (its url can differ, e.g. for
+            // file urls). When this view is reused for another manga,
+            // a late success for the previous cover fails both checks
+            // and is dropped, so a cover can never be filed
+            // under another manga's url.
+            let responseUrl = response.request.urlRequest?.url?.absoluteString
+            guard responseUrl == imageUrl || imageRequestUrl == imageUrl else { return }
+            pinnedImage = response.image
+            pinnedImageUrl = imageUrl
+            CoverImageMemoryCache.shared.store(
+                response.image,
+                for: imageUrl,
+                downsampleWidth: downsampleWidth
+            )
+            CoverAspectCache.shared.record(url: imageUrl, size: response.image.size)
+        }
         .onAppear {
-            log("[probe3] lazyImage onAppear, pin/cache missed: \(probeTag)")
             // a request left over from a previous url this view was
-            // reused for must not block loading the cover it shows now
+            // reused for must not be block loading the cover it shows now
             if imageRequest != nil, imageRequestUrl != imageUrl {
+
+
+
                 imageRequest = nil
                 imageRequestUrl = nil
+                pinnedImage = nil
+                pinnedImageUrl = nil
+                Task {
+                    await loadImageRequest(url: newValue)
+                }
             }
-            guard imageRequest == nil, effectiveRequest == nil else { return }
-            Task {
-                await loadImageRequest(url: imageUrl)
-            }
-        }
     }
 
     func loadImageRequest(url: String) async {
         let urlObject = URL(string: url)
-        if let fileUrl = urlObject?.toAidokuFileUrl() {
+        if let fileUrl = urlObject??toAidokuFileUrl() {
             let request = ImageRequest(url: fileUrl)
             imageRequest = request
             imageRequestUrl = url
@@ -203,7 +194,7 @@ struct SourceImageView: View {
         }
         let request = ImageRequest(
             urlRequest: await source.getModifiedImageRequest(url: urlObject, context: nil),
-            userInfo: [.processesKey: source.features.processesCovers]
+            userInfo: [.processedKey: source.features.processedCovers]
         )
         CoverRequestCache.shared.store(request, sourceKey: source.key, url: url)
         // this view may have been reused for a different cover while the
@@ -221,7 +212,7 @@ struct SourceImageView: View {
 /// source, so a cover view recreated while scrolling shouldn't have to
 /// wait for that before it can even ask the image cache for its cover.
 /// Entries expire after ten minutes so a source handing out signed,
-/// short-lived cover URLs still gets fresh requests regularly.
+/// short-lived cover URLs still get fresh requests regularly.
 final class CoverRequestCache {
     static let shared = CoverRequestCache()
 
