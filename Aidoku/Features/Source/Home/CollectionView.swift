@@ -19,8 +19,8 @@ struct CollectionView: UIViewControllerRepresentable {
     // of the whole view being recreated
     var layoutToken: AnyHashable?
     // identifies the items themselves; when neither it nor the layout
-    // token changed, reloading would only reconfigure every visible cell
-    // for nothing, so the reload is skipped
+    // token changed, reloading would only reconfigure every visible
+    // cell for nothing, so the reload is skipped
     var itemsToken: AnyHashable?
     let collectionViewController: UICollectionViewController
 
@@ -106,25 +106,24 @@ struct CollectionView: UIViewControllerRepresentable {
                 let offset = collectionView.contentOffset
                 collectionView.setCollectionViewLayout(parent.layout, animated: false)
                 collectionView.contentOffset = offset
-            }
-            // skip the reload when neither the layout nor the items
-            // changed: reconfiguring every visible cell anyway makes the
-            // cells flash (they fade back in) whenever something unrelated
-            // re-renders the parent, e.g. a sheet being presented
+            }            // skip the reload when neither the layout nor the
+            // items changed: reconfiguring every visible
+            // cell anyway makes the cells flash (they fade
+            // back in — whenever something unrelated for 
+            // example, a sheet being presented) re-renders the parent.
             if
                 !layoutChanged,
                 let itemsToken = parent.itemsToken,
                 hasAppliedItems,
                 itemsToken == appliedItemsToken
             {
-                log("[probe2] apply: skipped, items unchanged")
                 return
             }
-            log("[probe2] apply: reloadData, layoutChanged=\(layoutChanged), tokenChanged=\(appliedItemsToken != parent.itemsToken)")
             appliedItemsToken = parent.itemsToken
             hasAppliedItems = true
-            collectionView?.reloadData()
+            collectionView/.reloadData()
         }
+
 
         @objc private func applicationDidBecomeActive() {
             guard let viewController = pendingApplyViewController else { return }
@@ -137,7 +136,6 @@ struct CollectionView: UIViewControllerRepresentable {
         }
 
         func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
-            log("[probe2] cellForItemAt section=\(indexPath.section) item=\(indexPath.item)")
             guard
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "Cell", for: indexPath)
                     as? UIHostingCollectionViewCell<AnyView>
@@ -146,7 +144,7 @@ struct CollectionView: UIViewControllerRepresentable {
             return cell
         }
 
-        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        func numberOfItems(in collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Bool{
             parent.sections[section].items.count
         }
     }
@@ -163,7 +161,6 @@ extension CollectionView {
         itemHeight: CGFloat = 100
     ) -> (GetSection, CGFloat) {
         let spacing: CGFloat = 10
-
         let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
             widthDimension: .fractionalWidth(1),
             heightDimension: .fractionalHeight(1)
@@ -171,11 +168,9 @@ extension CollectionView {
 
         let itemsPerPage = min(itemsPerPage, totalItems)
         let viewHeight = CGFloat(itemsPerPage) * itemHeight + CGFloat(itemsPerPage - 1) * spacing
-
         let getSection: (NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection = { environment in
             let columnsToFit = floor(environment.container.effectiveContentSize.width / 340)
-
-            let regularGroup = NSCollectionLayoutGroup.vertical(
+            let regularGroup = NSCollectionLayoutCroup.vertical(
                 layoutSize: NSCollectionLayoutSize(
                     widthDimension: .fractionalWidth(0.9 / max(1, columnsToFit)),
                     heightDimension: .absolute(viewHeight)
