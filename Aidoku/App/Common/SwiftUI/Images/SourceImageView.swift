@@ -48,12 +48,17 @@ struct SourceImageView: View {
         return processors
     }
 
+    private var probeTag: String {
+        URL(string: imageUrl)?.lastPathComponent ?? imageUrl
+    }
+
     var body: some View {
         content
             .onAppear {
-                log("[probe2] SourceImageView onAppear")
+                log("[probe3] SourceImageView onAppear: \(probeTag)")
             }
             .onChange(of: imageUrl) { newValue in
+                log("[probe3] imageUrl changed to: \(URL(string: newValue)?.lastPathComponent ?? newValue)")
                 // This reset lives on the whole view, not on the lazy
                 // image: when a view instance is reused for another
                 // manga while it is showing its pinned cover (or a
@@ -168,7 +173,7 @@ struct SourceImageView: View {
         }
         .processors(processors)
         .onAppear {
-            log("[probe2] lazyImage onAppear, pin/cache missed")
+            log("[probe3] lazyImage onAppear, pin/cache missed: \(probeTag)")
             // a request left over from a previous url this view was
             // reused for must not block loading the cover it shows now
             if imageRequest != nil, imageRequestUrl != imageUrl {
