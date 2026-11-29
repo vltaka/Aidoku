@@ -35,18 +35,30 @@ enum WaterfallItemMetrics {
     private static var titleLineCache: [String: Int] = [:]
     private static var tagRowsCache: [String: [[String]]] = [:]
 
-    static func titleLineCount(title: String, width: CGFloat) -> Int {
+    // the source listing grid can scale its text with a user setting;
+    // every other surface calls with the default scale of 1 and gets
+    // exactly the shipped metrics
+    static func scaledTitleFont(scale: CGFloat) -> UIFont {
+        scale == 1 ? titleFont : UIFont.systemFont(ofSize: 15 * scale, weight: .medium)
+    }
+
+    static func scaledTagFont(scale: CGFloat) -> UIFont {
+        scale == 1 ? tagFont : UIFont.systemFont(ofSize: 11 * scale)
+    }
+
+    static func titleLineCount(title: String, width: CGFloat, scale: CGFloat = 1) -> Int {
         guard width > 0 else { return 1 }
         guard !title.isEmpty else { return 0 }
-        let cacheKey = "\(width)|\(title)"
+        let cacheKey = "\(width)|\(scale)|\(title)"
         if let cached = titleLineCache[cacheKey] { return cached }
+        let font = scaledTitleFont(scale: scale)
         let rect = (title as NSString).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: titleFont],
+            attributes: [.font: font],
             context: nil
         )
-        let lines = Int(ceil(rect.height / titleFont.lineHeight))
+        let lines = Int(ceil(rect.height / font.lineHeight))
         let result = min(max(lines, 1), titleMaxLines)
         if titleLineCache.count > 4096 { titleLineCache.removeAll() }
         titleLineCache[cacheKey] = result
@@ -54,22 +66,23 @@ enum WaterfallItemMetrics {
     }
 
     /// Greedy packing of tag chips into at most `tagMaxRows` rows.
-    static func tagRows(tags: [String], width: CGFloat) -> [[String]] {
+    static func tagRows(tags: [String], width: CGFloat, scale: CGFloat = 1) -> [[String]] {
         guard !tags.isEmpty, width > 0 else { return [] }
-        let cacheKey = "\(width)|\(tags.joined(separator: "\u{1}"))"
+        let cacheKey = "\(width)|\(scale)|\(tags.joined(separator: "\u{1}"))"
         if let cached = tagRowsCache[cacheKey] { return cached }
-        let result = packTagRows(tags: tags, width: width)
+        let result = packTagRows(tags: tags, width: width, scale: scale)
         if tagRowsCache.count > 4096 { tagRowsCache.removeAll() }
         tagRowsCache[cacheKey] = result
         return result
     }
 
-    private static func packTagRows(tags: [String], width: CGFloat) -> [[String]] {
+    private static func packTagRows(tags: [String], width: CGFloat, scale: CGFloat = 1) -> [[String]] {
         var rows: [[String]] = []
         var current: [String] = []
         var currentWidth: CGFloat = 0
+        let font = scaledTagFont(scale: scale)
         for tag in tags {
-            let chipWidth = ceil((tag as NSString).size(withAttributes: [.font: tagFont]).width)
+            let chipWidth = ceil((tag as NSString).size(withAttributes: [.font: font]).width)
                 + tagChipHorizontalPadding
             let needed = current.isEmpty ? chipWidth : currentWidth + tagChipSpacing + chipWidth
             if needed <= width {
@@ -90,15 +103,15 @@ enum WaterfallItemMetrics {
 
     /// Height of the text block (title + tag chips) below a cover of the
     /// given width. Zero when there is nothing to show.
-    static func textHeight(title: String, tags: [String], width: CGFloat) -> CGFloat {
+    static func textHeight(title: String, tags: [String], width: CGFloat, scale: CGFloat = 1) -> CGFloat {
         var height: CGFloat = 0
-        let lines = titleLineCount(title: title, width: width)
+        let lines = titleLineCount(title: title, width: width, scale: scale)
         if lines > 0 {
-            height += textTopSpacing + CGFloat(lines) * titleLineHeight
+            height += textTopSpacing + CGFloat(lines) * titleLineHeight * scale
         }
-        let rows = tagRows(tags: tags, width: width).count
+        let rows = tagRows(tags: tags, width: width, scale: scale).count
         if rows > 0 {
-            height += tagsTopSpacing + CGFloat(rows) * tagChipHeight + CGFloat(rows - 1) * tagRowSpacing
+            height += tagsTopSpacing + CGFloat(rows) * tagChipHeight * scale + CGFloat(rows - 1) * tagRowSpacing
         }
         return height
     }
@@ -131,6 +144,10 @@ struct MangaWaterfallGridItem: View {
     var language: String?
     var sourceBadge: String?
     var itemWidth: CGFloat = 0
+    // only the source listing grid passes sizes (its own setting);
+    // other surfaces keep the shipped 15/caption2
+    var titleFontSize: CGFloat = 15
+    var tagFontSize: CGFloat?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -139,7 +156,7 @@ struct MangaWaterfallGridItem: View {
             if !title.isEmpty {
                 Text(title)
                     .foregroundStyle(.primary)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: titleFontSize, weight: .medium))
                     .multilineTextAlignment(.leading)
                     .lineLimit(WaterfallItemMetrics.titleMaxLines)
                     .padding(.top, WaterfallItemMetrics.textTopSpacing)
@@ -219,12 +236,16 @@ struct MangaWaterfallGridItem: View {
     }
 
     private var tagChips: some View {
-        let rows = WaterfallItemMetrics.tagRows(tags: tags, width: itemWidth)
+        let rows = WaterfallItemMetrics.tagRows(
+            tags: tags,
+            width: itemWidth,
+            scale: titleFontSize / 15
+        )
         return VStack(alignment: .leading, spacing: WaterfallItemMetrics.tagRowSpacing) {
             ForEach(rows.indices, id: \.self) { row in
                 HStack(spacing: WaterfallItemMetrics.tagChipSpacing) {
                     ForEach(rows[row], id: \.self) { tag in
-                        LabelView(text: tag)
+                        LabelView(text: tag, fontSize: tagFontSize)
                     }
                 }
             }
