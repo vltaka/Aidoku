@@ -496,16 +496,26 @@ struct MangaDetailsHeaderView: View {
 struct LabelView: View {
     let text: String
     var background = Color(UIColor.tertiarySystemFill)
+    // callers that scale their text with a user setting can pass a size;
+    // everyone else keeps the usual caption2
+    var fontSize: CGFloat?
 
     var body: some View {
         Text(text)
             .lineLimit(1)
             .foregroundStyle(.secondary)
-            .font(.caption2)
+            .font(font)
             .padding(.vertical, 4)
             .padding(.horizontal, 8)
             .background(background)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private var font: Font {
+        if let fontSize {
+            return .system(size: fontSize)
+        }
+        return .caption2
     }
 }
 
