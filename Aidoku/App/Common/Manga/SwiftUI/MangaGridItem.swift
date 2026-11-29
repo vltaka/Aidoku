@@ -14,6 +14,9 @@ struct MangaGridItem: View {
     let title: String
     let coverImage: String
     var bookmarked: Bool = false
+    // only the source listing grid passes a size (its own setting);
+    // other surfaces keep the shipped 15
+    var titleFontSize: CGFloat = 15
 
     static let gradient = Gradient(
         colors: (0...24).map { offset -> Color in
@@ -53,7 +56,7 @@ struct MangaGridItem: View {
             .overlay(
                 Text(title)
                     .foregroundStyle(.white)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: titleFontSize, weight: .medium))
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
                     .padding(8),
