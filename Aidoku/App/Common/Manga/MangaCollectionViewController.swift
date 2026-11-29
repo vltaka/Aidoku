@@ -134,7 +134,10 @@ class MangaCollectionViewController: BaseCollectionViewController {
             }
         }
 
-        addObserver(forName: TitleTranslationStore.didChangeNotification) { [weak self] _ in
+        // reload only when a stored translation actually changes, not
+        // on translation start/finish (a reload resets every visible
+        // cell's cover and restarts its image load)
+        addObserver(forName: TitleTranslationStore.contentDidChangeNotification) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.collectionView.reloadData()
