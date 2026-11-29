@@ -134,6 +134,16 @@ class MangaCollectionViewController: BaseCollectionViewController {
             }
         }
 
+        addObserver(forName: TitleTranslationStore.didChangeNotification) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.collectionView.reloadData()
+                if self.collectionView.collectionViewLayout is MangaWaterfallLayout {
+                    self.collectionView.collectionViewLayout.invalidateLayout()
+                }
+            }
+        }
+
         addObserver(forName: .addToLibrary) { [weak self] notification in
             guard
                 let self,
@@ -227,7 +237,15 @@ extension MangaCollectionViewController {
     func makeGridCellRegistration() -> GridCellRegistration {
         GridCellRegistration { [weak self] cell, _, manga in
             cell.identifier = MangaIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key)
-            cell.title = manga.title
+            cell.title = TitleTranslationStore.shared.translatedTitle(
+                sourceKey: manga.sourceKey,
+                mangaKey: manga.key
+            ) ?? manga.title
+            cell.setTranslateBadge(
+                sourceKey: manga.sourceKey,
+                mangaKey: manga.key,
+                originalTitle: manga.title
+            )
             cell.showsBookmark = self?.bookmarkedItems.contains(manga.key) ?? false
             Task {
                 await cell.loadImage(url: manga.cover.flatMap { URL(string: $0) })
@@ -277,11 +295,15 @@ extension MangaCollectionViewController {
     func configure(cell: MangaWaterfallCell, manga: AidokuRunner.Manga) {
         cell.identifier = MangaIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key)
         cell.setContent(
-            title: manga.title,
+            title: TitleTranslationStore.shared.translatedTitle(
+                sourceKey: manga.sourceKey,
+                mangaKey: manga.key
+            ) ?? manga.title,
             tags: manga.tags ?? [],
             language: CoverLanguageBadge.text(for: SourceManager.shared.store.source(for: manga.sourceKey)),
             aspectRatio: CoverAspectCache.shared.aspectRatio(for: manga.cover) ?? (2.0 / 3.0),
-            bookmarked: bookmarkedItems.contains(manga.key)
+            bookmarked: bookmarkedItems.contains(manga.key),
+            translation: (manga.sourceKey, manga.key, manga.title)
         )
         Task {
             await cell.loadImage(url: manga.cover.flatMap { URL(string: $0) })
@@ -480,7 +502,10 @@ extension MangaCollectionViewController: MangaWaterfallLayoutDelegate {
     ) -> CGFloat {
         guard let manga = dataSource.itemIdentifier(for: indexPath) else { return 0 }
         return WaterfallItemMetrics.textHeight(
-            title: manga.title,
+            title: TitleTranslationStore.shared.translatedTitle(
+                sourceKey: manga.sourceKey,
+                mangaKey: manga.key
+            ) ?? manga.title,
             tags: manga.tags ?? [],
             width: width
         )
