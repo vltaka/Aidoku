@@ -96,6 +96,15 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
                 self?.scheduleWaterfallRelayout()
             }
         }
+        addObserver(forName: TitleTranslationStore.didChangeNotification) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.collectionView.reloadData()
+                if self.collectionView.collectionViewLayout is MangaWaterfallLayout {
+                    self.collectionView.collectionViewLayout.invalidateLayout()
+                }
+            }
+        }
     }
 
     private var waterfallRelayoutWorkItem: DispatchWorkItem?
@@ -121,7 +130,15 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
     // MARK: Cell Registration
     func configure(cell: MangaGridCell, info: MangaInfo, indexPath: IndexPath) {
         cell.identifier = info.id
-        cell.title = info.title
+        cell.title = TitleTranslationStore.shared.translatedTitle(
+            sourceKey: info.id.sourceKey,
+            mangaKey: info.id.mangaKey
+        ) ?? info.title
+        cell.setTranslateBadge(
+            sourceKey: info.id.sourceKey,
+            mangaKey: info.id.mangaKey,
+            originalTitle: info.title ?? ""
+        )
 
         Task {
             await cell.loadImage(url: info.coverUrl)
@@ -147,12 +164,16 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
         cell.identifier = info.id
         let cellSource = SourceManager.shared.store.source(for: info.id.sourceKey)
         cell.setContent(
-            title: info.title,
+            title: TitleTranslationStore.shared.translatedTitle(
+                sourceKey: info.id.sourceKey,
+                mangaKey: info.id.mangaKey
+            ) ?? info.title,
             tags: info.tags ?? [],
             language: CoverLanguageBadge.text(for: cellSource),
             aspectRatio: CoverAspectCache.shared.aspectRatio(for: info.coverUrl?.absoluteString) ?? (2.0 / 3.0),
             bookmarked: false,
-            sourceName: waterfallCellsShowSourceBadge ? cellSource?.name : nil
+            sourceName: waterfallCellsShowSourceBadge ? cellSource?.name : nil,
+            translation: (info.id.sourceKey, info.id.mangaKey, info.title ?? "")
         )
 
         Task {
@@ -533,7 +554,10 @@ extension OldMangaCollectionViewController: MangaWaterfallLayoutDelegate {
     ) -> CGFloat {
         guard let info = dataSource.itemIdentifier(for: indexPath) else { return 0 }
         return WaterfallItemMetrics.textHeight(
-            title: info.title ?? "",
+            title: TitleTranslationStore.shared.translatedTitle(
+                sourceKey: info.id.sourceKey,
+                mangaKey: info.id.mangaKey
+            ) ?? info.title ?? "",
             tags: info.tags ?? [],
             width: width
         )
