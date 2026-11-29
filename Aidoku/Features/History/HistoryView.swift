@@ -13,6 +13,8 @@ import SwiftUIIntrospect
 struct HistoryView: View {
     @StateObject private var viewModel = ViewModel()
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
     @State private var searchText = ""
     @State private var entryToDelete: HistoryEntry?
     @State private var showClearHistoryConfirm = false
@@ -245,7 +247,10 @@ struct HistoryView: View {
             entry: entry,
             source: source,
             manga: manga,
-            chapter: viewModel.chapterCache[entry.chapterId]
+            chapter: viewModel.chapterCache[entry.chapterId],
+            displayTitle: manga.map {
+                titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0)
+            } ?? ""
         ) {
             if let manga {
                 path.push(MangaViewController(manga: manga, parent: path.rootViewController))
@@ -327,7 +332,7 @@ struct HistoryView: View {
         for entry in section.entries {
             signatureHasher.combine(entry.chapterId.mangaIdentifier.mangaKey)
         }
-        let signature = "\(section.entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(signatureHasher.finalize())"
+        let signature = "\(section.entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(titleStore.revision)|\(signatureHasher.finalize())"
         let distribution = distributionCache.distribution(key: cacheKey, signature: signature) {
             var ratios: [String: CGFloat] = [:]
             let result = WaterfallDistributor.distribute(
@@ -340,7 +345,9 @@ struct HistoryView: View {
                 ratios[entry.chapterId.mangaIdentifier.mangaKey] = ratio
                 return itemWidth / ratio
                     + WaterfallItemMetrics.textHeight(
-                        title: manga?.title ?? "",
+                        title: manga.map {
+                            titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0)
+                        } ?? "",
                         tags: manga?.tags ?? [],
                         width: itemWidth
                     )
@@ -492,8 +499,18 @@ struct HistoryView: View {
                                 .padding(5)
                         }
                     }
+                    .overlay(alignment: .bottomTrailing) {
+                        if let manga {
+                            TitleTranslateButton(
+                                sourceKey: entry.chapterId.sourceKey,
+                                mangaKey: entry.chapterId.mangaKey,
+                                originalTitle: manga.title
+                            )
+                            .padding(5)
+                        }
+                    }
 
-                Text(manga?.title ?? "")
+                Text(manga.map { titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0) } ?? "")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
@@ -651,6 +668,10 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
     let source: AidokuRunner.Source?
     let manga: AidokuRunner.Manga?
     let chapter: AidokuRunner.Chapter?
+    // the title as shown (translation when one is remembered); part of
+    // the equality so a finished translation re-renders the row despite
+    // the equatable shortcut
+    var displayTitle: String = ""
 
     var onPressed: (() -> Void)?
 
@@ -669,7 +690,7 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
                     downsampleWidth: Self.coverImageWidth
                 )
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(manga?.title ?? "")
+                    Text(displayTitle)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .foregroundStyle(.primary)
@@ -690,6 +711,13 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
                     }
                 }
                 Spacer()
+                if let manga {
+                    TitleTranslateButton(
+                        sourceKey: entry.chapterId.sourceKey,
+                        mangaKey: entry.chapterId.mangaKey,
+                        originalTitle: manga.title
+                    )
+                }
             }
         }
         .tint(.primary)
@@ -727,5 +755,6 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
 
     static func == (lhs: HistoryEntryCell, rhs: HistoryEntryCell) -> Bool {
         lhs.entry == rhs.entry && lhs.manga == rhs.manga && lhs.chapter == rhs.chapter
+            && lhs.displayTitle == rhs.displayTitle
     }
 }
