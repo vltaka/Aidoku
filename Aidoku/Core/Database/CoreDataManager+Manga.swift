@@ -152,6 +152,28 @@ extension CoreDataManager {
         }
     }
 
+    // variant taking the runner model directly, so fields are stored
+    // verbatim (the old-model variant round-trips the cover through a
+    // URL conversion, which can drop or mangle it)
+    @discardableResult
+    func updateMangaDetails(newManga: AidokuRunner.Manga) async -> Manga? {
+        await container.performBackgroundTask { context in
+            guard let object = self.getManga(
+                mangaId: newManga.identifier,
+                context: context
+            ) else {
+                return nil
+            }
+            object.load(from: newManga)
+            do {
+                try context.save()
+            } catch {
+                LogManager.logger.error("CoreDataManager.updateMangaDetails: \(error)")
+            }
+            return object.toManga()
+        }
+    }
+
     @MainActor
     func getMangaSourceReadingMode(mangaId: MangaIdentifier) -> Int {
         getMangaSourceReadingMode(mangaId: mangaId, context: context)
