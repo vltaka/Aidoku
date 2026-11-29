@@ -90,6 +90,15 @@ enum Settings {
             }
         }() + [
             .init(
+                key: "Translation",
+                title: "翻译",
+                value: .page(.init(
+                    items: [],
+                    inlineTitle: true,
+                    icon: .system(name: "character.bubble", color: "indigo")
+                ))
+            ),
+            .init(
                 key: "Tracking",
                 title: NSLocalizedString("TRACKING"),
                 value: .page(.init(
