@@ -165,6 +165,11 @@ struct HomeChapterListView: View {
                     }
                 }
                 Spacer()
+                TitleTranslateButton(
+                    sourceKey: source.key,
+                    mangaKey: entry.manga.key,
+                    originalTitle: entry.manga.title
+                )
             }
             .padding(.horizontal)
         }
