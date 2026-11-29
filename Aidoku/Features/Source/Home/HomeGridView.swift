@@ -126,6 +126,12 @@ struct HomeGridView: View {
                 SystemTranslationHost()
             }
         }
+        .task {
+            AutoTitleTranslator.enqueue(
+                sourceKey: source.key,
+                entries: entries.map { (mangaKey: $0.key, title: $0.title) }
+            )
+        }
     }
 
     private var waterfallBody: some View {
@@ -203,7 +209,9 @@ struct HomeGridView: View {
                 tagFontSize: 11 * gridTitleSize / 15,
                 translateSourceKey: source.key,
                 translateMangaKey: entry.key,
-                translateOriginalTitle: entry.title
+                translateOriginalTitle: entry.title,
+                translateTranslated: titleStore.isTranslated(sourceKey: source.key, mangaKey: entry.key),
+                translateBusy: titleStore.isTranslating(sourceKey: source.key, mangaKey: entry.key)
             )
         }
         .buttonStyle(MangaGridButtonStyle())
@@ -270,8 +278,11 @@ struct HomeGridView: View {
                 TitleTranslateButton(
                     sourceKey: source.key,
                     mangaKey: entry.key,
-                    originalTitle: entry.title
+                    originalTitle: entry.title,
+                    translated: titleStore.isTranslated(sourceKey: source.key, mangaKey: entry.key),
+                    busy: titleStore.isTranslating(sourceKey: source.key, mangaKey: entry.key)
                 )
+                .equatable()
                 .padding(5)
             }
         }
