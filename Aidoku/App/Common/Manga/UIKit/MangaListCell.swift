@@ -90,6 +90,9 @@ class MangaListCell: UICollectionViewCell {
     private lazy var selectionView = SelectionCheckView()
     private lazy var badgeView = DoubleBadgeView()
 
+    private let translateBadge = TitleTranslateBadgeButton()
+    private var hasTranslateBadge = false
+
     private var coverLeadingConstraint: NSLayoutConstraint?
     private var textTrailingConstraint: NSLayoutConstraint?
     private var badgeWidthConstraint: NSLayoutConstraint?
@@ -108,6 +111,13 @@ class MangaListCell: UICollectionViewCell {
         selectionView.isHidden = true // not editing by default
 
         coverImageView.addSubview(bookmarkImageView)
+
+        // the translate badge sits on the cover's bottom-right corner;
+        // the cover needs interaction enabled for the button to take
+        // taps (taps elsewhere on the cover still select the cell)
+        coverImageView.isUserInteractionEnabled = true
+        translateBadge.isHidden = true
+        coverImageView.addSubview(translateBadge)
 
         titleStackView.addArrangedSubview(titleLabel)
         titleStackView.addArrangedSubview(subtitleLabel)
@@ -129,6 +139,7 @@ class MangaListCell: UICollectionViewCell {
         coverLeadingConstraint = coverImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor)
         textTrailingConstraint = titleStackView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         badgeWidthConstraint = badgeView.widthAnchor.constraint(equalToConstant: badgeView.intrinsicContentSize.width)
+        translateBadge.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
             selectionView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -145,6 +156,11 @@ class MangaListCell: UICollectionViewCell {
             bookmarkImageView.topAnchor.constraint(equalTo: coverImageView.topAnchor),
             bookmarkImageView.widthAnchor.constraint(equalToConstant: 17),
             bookmarkImageView.heightAnchor.constraint(equalToConstant: 27),
+
+            translateBadge.trailingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: -4),
+            translateBadge.bottomAnchor.constraint(equalTo: coverImageView.bottomAnchor, constant: -4),
+            translateBadge.widthAnchor.constraint(equalToConstant: 22),
+            translateBadge.heightAnchor.constraint(equalToConstant: 22),
 
             textTrailingConstraint!,
             titleStackView.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 12),
@@ -164,6 +180,21 @@ class MangaListCell: UICollectionViewCell {
         imageTask = nil
         setBadgeVisible(false)
         alpha = 1
+        hasTranslateBadge = false
+        translateBadge.configure(sourceKey: nil, mangaKey: nil, originalTitle: nil)
+        translateBadge.isHidden = true
+    }
+
+    /// Point the translate badge at a manga and swap the shown title
+    /// for its translation when one is remembered.
+    private func updateTranslateBadge(sourceKey: String, mangaKey: String, originalTitle: String) {
+        hasTranslateBadge = true
+        titleLabel.text = TitleTranslationStore.shared.translatedTitle(
+            sourceKey: sourceKey,
+            mangaKey: mangaKey
+        ) ?? originalTitle
+        translateBadge.configure(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
+        translateBadge.isHidden = isEditing
     }
 
     private func setBadgeVisible(_ visible: Bool) {
@@ -194,6 +225,7 @@ extension MangaListCell {
     func setEditing(_ editing: Bool, animated: Bool = true) {
         guard isEditing != editing else { return }
         isEditing = editing
+        translateBadge.isHidden = !hasTranslateBadge || editing
         if editing {
             selectionView.setSelected(false, animated: false)
         }
@@ -237,6 +269,7 @@ extension MangaListCell {
     func configure(with manga: AidokuRunner.Manga, isBookmarked: Bool = false) {
         identifier = MangaIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key)
         titleLabel.text = manga.title
+        updateTranslateBadge(sourceKey: manga.sourceKey, mangaKey: manga.key, originalTitle: manga.title)
         subtitleLabel.text = manga.authors?.joined(separator: ", ")
         subtitleLabel.isHidden = subtitleLabel.text?.isEmpty ?? true
         setBookmarked(isBookmarked)
@@ -262,6 +295,7 @@ extension MangaListCell {
     func configure(with info: MangaInfo) {
         identifier = info.id
         titleLabel.text = info.title
+        updateTranslateBadge(sourceKey: info.id.sourceKey, mangaKey: info.id.mangaKey, originalTitle: info.title ?? "")
         subtitleLabel.text = info.author
         subtitleLabel.isHidden = subtitleLabel.text?.isEmpty ?? true
 
