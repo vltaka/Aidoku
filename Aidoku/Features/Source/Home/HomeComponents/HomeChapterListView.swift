@@ -148,6 +148,18 @@ struct HomeChapterListView: View {
                     downsampleWidth: 200,
                     bookmarked: bookmarkedItems.contains(entry.manga.key)
                 )
+                // the badge floats over the cover's bottom trailing
+                // corner, like on every other surface; two attempts at
+                // placing it on the row itself (in the layout flow, then
+                // floating over the row's trailing edge) never showed up
+                .overlay(alignment: .bottomTrailing) {
+                    TitleTranslateButton(
+                        sourceKey: source.key,
+                        mangaKey: entry.manga.key,
+                        originalTitle: entry.manga.title
+                    )
+                    .padding(4)
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(titleStore.displayTitle(sourceKey: source.key, manga: entry.manga))
@@ -167,20 +179,6 @@ struct HomeChapterListView: View {
                 Spacer()
             }
             .padding(.horizontal)
-            // reserve the badge's zone so a long chapter title truncates
-            // before it can slide underneath the floating badge
-            .padding(.trailing, 28)
-            // the badge floats over the row's trailing edge like the
-            // ranking badge floats over its cover; sitting in the layout
-            // flow inside this button's label it never showed up at all
-            .overlay(alignment: .trailing) {
-                TitleTranslateButton(
-                    sourceKey: source.key,
-                    mangaKey: entry.manga.key,
-                    originalTitle: entry.manga.title
-                )
-                .padding(.trailing, 16)
-            }
         }
         .foregroundStyle(.primary)
         .multilineTextAlignment(.leading)
