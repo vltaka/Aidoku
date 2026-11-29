@@ -96,7 +96,13 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
                 self?.scheduleWaterfallRelayout()
             }
         }
-        addObserver(forName: TitleTranslationStore.didChangeNotification) { [weak self] _ in
+        // reload only when a stored translation actually changes (a
+        // displayed title can differ afterwards), not on translation
+        // start/finish: a reload resets every visible cell's cover to
+        // the placeholder and restarts its image load, so reloading on
+        // start made the cover of the manga being translated vanish
+        // until the translation finished
+        addObserver(forName: TitleTranslationStore.contentDidChangeNotification) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.collectionView.reloadData()
