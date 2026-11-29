@@ -23,6 +23,8 @@ struct HomeBigScrollerView: View {
     @State private var bookmarkedItems: Set<String> = .init()
     @State private var loadedBookmarks = false
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
     @EnvironmentObject private var path: NavigationCoordinator
 
     init(
@@ -76,9 +78,20 @@ struct HomeBigScrollerView: View {
                                     bookmarked: bookmarkedItems.contains(entry.key)
                                 )
                                 .id(entry.cover ?? "") // fixes cover not updating when view is reused
+                                .overlay(alignment: .bottomTrailing) {
+                                    TitleTranslateButton(
+                                        sourceKey: source.key,
+                                        mangaKey: entry.key,
+                                        originalTitle: entry.title,
+                                        translated: titleStore.isTranslated(sourceKey: source.key, mangaKey: entry.key),
+                                        busy: titleStore.isTranslating(sourceKey: source.key, mangaKey: entry.key)
+                                    )
+                                    .equatable()
+                                    .padding(4)
+                                }
 
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Text(entry.title)
+                                    Text(titleStore.displayTitle(sourceKey: source.key, manga: entry))
                                         .font(.title3)
                                         .fontWeight(.semibold)
                                         .lineLimit(3)
@@ -150,6 +163,12 @@ struct HomeBigScrollerView: View {
                     if !loadedBookmarks {
                         await loadBookmarked()
                     }
+                }
+                .task {
+                    AutoTitleTranslator.enqueue(
+                        sourceKey: source.key,
+                        entries: entries.map { (mangaKey: $0.key, title: $0.title) }
+                    )
                 }
                 .onChange(of: entries) { _ in
                     Task {
