@@ -217,6 +217,24 @@ struct HomeListView: View {
                 SystemTranslationHost()
             }
         }
+        .task {
+            enqueueAutoTranslations()
+        }
+        .onChange(of: entries) { _ in
+            enqueueAutoTranslations()
+        }
+    }
+
+    private func enqueueAutoTranslations() {
+        AutoTitleTranslator.enqueue(
+            sourceKey: source.key,
+            entries: entries.compactMap { entry in
+                if case .manga(let manga) = entry.value {
+                    return (mangaKey: manga.key, title: manga.title)
+                }
+                return nil
+            }
+        )
     }
 
     @ContentBuilder
@@ -278,8 +296,11 @@ struct HomeListView: View {
                             TitleTranslateButton(
                                 sourceKey: source.key,
                                 mangaKey: manga.key,
-                                originalTitle: manga.title
+                                originalTitle: manga.title,
+                                translated: titleStore.isTranslated(sourceKey: source.key, mangaKey: manga.key),
+                                busy: titleStore.isTranslating(sourceKey: source.key, mangaKey: manga.key)
                             )
+                            .equatable()
                             .padding(4)
                         }
                     }
