@@ -432,6 +432,9 @@ extension MangaView.ViewModel {
                     manga = newManga
                     chapters = filteredChapters()
                 }
+                // write the fresh details back to the stored manga, as
+                // refresh() does; no-op when nothing is stored
+                await CoreDataManager.shared.updateMangaDetails(manga: newManga.toOld())
             } catch {
                 withAnimation {
                     self.manga.chapters = []
@@ -594,6 +597,15 @@ extension MangaView.ViewModel {
                 }
 
                 NotificationCenter.default.post(name: .updateManga, object: newManga.identifier)
+            } else {
+                // not in the library: without this, the fetched details
+                // live only in memory and surfaces that read the stored
+                // manga (history above all) keep showing whatever was
+                // stored when the manga was first seen — a broken cover
+                // url included — forever. Write the fresh details back
+                // so opening the detail page once heals them. No-op
+                // when no stored manga exists.
+                await CoreDataManager.shared.updateMangaDetails(manga: newManga.toOld())
             }
 
             await loadHistory()
