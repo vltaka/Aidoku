@@ -4,6 +4,7 @@
 //
 //  Created by Skitty on 10/13/23.
 //
+
 import AidokuRunner
 import SafariServices
 import SwiftUI
@@ -56,6 +57,23 @@ struct HomeListView: View {
     @State private var coverFit: Bool = false
     @State private var titleCellSize: CGFloat = 19
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
+    // the two horizontal lines under the vertical title (image count and
+    // tag chips) scale along with the vertical title size, anchored so
+    // the default 19 reproduces the sizes they shipped with (17 and 11)
+    private var subtitleFontSize: CGFloat {
+        max(1, titleCellSize - 2)
+    }
+
+    private var tagFontSize: CGFloat {
+        max(1, titleCellSize * 11 / 19)
+    }
+
+    private var tagRowHeight: CGFloat {
+        max(8, 20 * titleCellSize / 19)
+    }
+
     @EnvironmentObject private var path: NavigationCoordinator
 
     init(
@@ -93,8 +111,8 @@ struct HomeListView: View {
         self._titleCellSize = State(initialValue: CGFloat(AppSettings.appearance.verticalTitleSize.get()))
     }
 
-    // fingerprint of everything the cells display, so the
-    // collection view can skip reloading when nothing actually changed
+    // fingerprint of everything the cells display, so the collection
+    // view can skip reloading when nothing actually changed
     private var itemsToken: Int {
         var hasher = Hasher()
         for identity in homeEntryIdentities(entries) {
@@ -103,6 +121,7 @@ struct HomeListView: View {
         hasher.combine(coverHeight)
         hasher.combine(coverFit)
         hasher.combine(titleCellSize)
+        hasher.combine(titleStore.revision)
         let bookmarks = usesBookmarksState ? bookmarkedItemsState : bookmarkedItems
         for key in bookmarks.sorted() {
             hasher.combine(key)
@@ -193,6 +212,11 @@ struct HomeListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.verticalTitleSize.key))) { _ in
             titleCellSize = CGFloat(AppSettings.appearance.verticalTitleSize.get())
         }
+        .background {
+            if #available(iOS 18.0, *) {
+                SystemTranslationHost()
+            }
+        }
     }
 
     @ContentBuilder
@@ -214,14 +238,14 @@ struct HomeListView: View {
     func view(for entry: HomeComponent.Value.Link, position: Int) -> some View {
         if let value = entry.value {
             // the row's width is measured outright and the title column's
-            // share of it is computed as a numberbelow: leaving the claim
+            // share of it is computed as a number below: leaving the claim
             // to stack flexibility left the title at one column twice,
-            // because the leftover after cover, rank`and spacings sits
+            // because the leftover after cover, rank and spacings sits
             // only a couple of points over the two-column threshold
             GeometryReader { geo in
                 let coverWidth = coverHeight * 2 / 3
-                // bold rank digits run about 9pt each a preserve only
-                // has to be close, since the titleWidth derives from it
+                // bold rank digits run about 9pt each; the reserve only
+                // has to be close, since the title width derives from it
                 let rankReserve: CGFloat = ranking
                     ? CGFloat(String(position + 1).count) * 9 + 2
                     : 0
@@ -253,14 +277,19 @@ struct HomeListView: View {
                     // the text column is exactly as tall as the cover: the title
                     // runs vertically down it (columns flowing left to right),
                     // and the subtitle and tag lines stay horizontal at the
-                    // bottom — one reserved line each, so with ro tags the
+                    // bottom — one reserved line each, so with no tags the
                     // title simply gets that line's height too
+                    let displayTitle: String = switch entry.value {
+                        case .manga(let manga): titleStore.displayTitle(sourceKey: source.key, manga: manga)
+                        default: entry.title
+                    }
                     let titleStack = VStack(alignment: .leading, spacing: 4) {
-                        VerticalTitleView(text: entry.title, cellSize: titleCellSize)
+                        VerticalTitleView(text: displayTitle, cellSize: titleCellSize)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
                         if let subtitle = entry.subtitle {
                             Text(subtitle)
+                                .font(.system(size: subtitleFontSize))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -274,19 +303,19 @@ struct HomeListView: View {
 
                                         if tagCount > 0 {
                                             ForEach(tags.prefix(tagCount), id: \.self) { tag in
-                                                LabelView(text: tag)
+                                                LabelView(text: tag, fontSize: tagFontSize)
                                             }
                                         }
 
                                         Spacer(minLength: 0)
                                     }
                                 }
-                                .frame(height: 20)
+                                .frame(height: tagRowHeight)
                             } else {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 4) {
                                         ForEach(tags, id: \.self) { tag in
-                                            LabelView(text: tag)
+                                            LabelView(text: tag, fontSize: tagFontSize)
                                         }
                                     }
                                     .padding(.vertical, 2)
@@ -337,6 +366,11 @@ struct HomeListView: View {
                 }
                 .foregroundStyle(.primary)
                 .buttonStyle(.borderless)
+                .contextMenu {
+                    if case .manga(let manga) = entry.value {
+                        TitleTranslationMenuItems(sourceKey: source.key, manga: manga)
+                    }
+                }
             }
             .frame(height: coverHeight)
         }
@@ -373,7 +407,7 @@ struct HomeListView: View {
             // padding of 8 on both sides, plus 8 for the spacing in between
             let padding: CGFloat = 8 + 8 + 8
             let itemWidth = item
-                .size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .caption2)])
+                .size(withAttributes: [.font: UIFont.systemFont(ofSize: tagFontSize)])
                 .width + padding
             if totalWidth + itemWidth > availableWidth {
                 break
