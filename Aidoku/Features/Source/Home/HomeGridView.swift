@@ -17,6 +17,9 @@ struct HomeGridView: View {
     var onSelect: ((AidokuRunner.Manga) -> Void)?
 
     @State private var loadingMore = false
+    @State private var gridTitleSize: CGFloat = 15
+
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
     // the width the layout is actually computed from. it only follows
     // containerWidth while the app is active: in the app switcher the
     // system reports a transient size/orientation for this window, and
@@ -48,6 +51,7 @@ struct HomeGridView: View {
         self.loadMore = loadMore
         self.onSelect = onSelect
         self._columns = State(initialValue: Self.getColumns(itemsPerRow: 1))
+        self._gridTitleSize = State(initialValue: CGFloat(AppSettings.appearance.gridTitleSize.get()))
     }
 
     private static var isLandscape: Bool {
@@ -111,8 +115,16 @@ struct HomeGridView: View {
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.customLandscapeRows.key))) { _ in
             updateItemsPerRow()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.gridTitleSize.key))) { _ in
+            gridTitleSize = CGFloat(AppSettings.appearance.gridTitleSize.get())
+        }
         .onChange(of: itemsPerRow) { newValue in
             columns = Self.getColumns(itemsPerRow: newValue)
+        }
+        .background {
+            if #available(iOS 18.0, *) {
+                SystemTranslationHost()
+            }
         }
     }
 
@@ -131,7 +143,7 @@ struct HomeGridView: View {
         // that are already on screen
         var signatureHasher = Hasher()
         for entry in entries { signatureHasher.combine(entry.key) }
-        let signature = "\(entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(signatureHasher.finalize())"
+        let signature = "\(entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(gridTitleSize)|\(titleStore.revision)|\(signatureHasher.finalize())"
         let distribution = distributionCache.distribution(key: "home-\(source.key)", signature: signature) {
             var ratios: [String: CGFloat] = [:]
             let result = WaterfallDistributor.distribute(count: entries.count, columns: columnCount) { index in
@@ -139,9 +151,10 @@ struct HomeGridView: View {
                 let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
                 ratios[entry.key] = ratio
                 return itemWidth / ratio + WaterfallItemMetrics.textHeight(
-                    title: entry.title,
+                    title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
                     tags: entry.tags ?? [],
-                    width: itemWidth
+                    width: itemWidth,
+                    scale: gridTitleSize / 15
                 )
             }
             distributionCache.setValues(ratios, for: "home-\(source.key)")
@@ -179,17 +192,20 @@ struct HomeGridView: View {
         } label: {
             MangaWaterfallGridItem(
                 source: source,
-                title: entry.title,
+                title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
                 coverImage: entry.cover ?? "",
                 bookmarked: inLibrary,
                 aspectRatio: aspectRatio,
                 tags: entry.tags ?? [],
                 language: CoverLanguageBadge.text(for: source),
-                itemWidth: itemWidth
+                itemWidth: itemWidth,
+                titleFontSize: gridTitleSize,
+                tagFontSize: 11 * gridTitleSize / 15
             )
         }
         .buttonStyle(MangaGridButtonStyle())
         .contextMenu {
+            TitleTranslationMenuItems(sourceKey: source.key, manga: entry)
             if entry.isLocal() {
                 Button(role: .destructive) {
                     Task {
@@ -242,13 +258,15 @@ struct HomeGridView: View {
         } label: {
             MangaGridItem(
                 source: source,
-                title: entry.title,
+                title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
                 coverImage: entry.cover ?? "",
-                bookmarked: inLibrary
+                bookmarked: inLibrary,
+                titleFontSize: gridTitleSize
             )
         }
         .buttonStyle(MangaGridButtonStyle())
         .contextMenu {
+            TitleTranslationMenuItems(sourceKey: source.key, manga: entry)
             // add a remove button for manga from the local source
             if entry.isLocal() {
                 Button(role: .destructive) {
