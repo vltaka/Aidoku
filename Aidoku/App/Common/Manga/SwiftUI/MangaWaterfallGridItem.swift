@@ -148,6 +148,11 @@ struct MangaWaterfallGridItem: View {
     // other surfaces keep the shipped 15/caption2
     var titleFontSize: CGFloat = 15
     var tagFontSize: CGFloat?
+    // when all three are set, a translate badge sits on the cover's
+    // bottom-right corner; surfaces that don't pass them get no badge
+    var translateSourceKey: String? = nil
+    var translateMangaKey: String? = nil
+    var translateOriginalTitle: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -187,6 +192,10 @@ struct MangaWaterfallGridItem: View {
             .overlay(
                 trailingBadgeView,
                 alignment: .topTrailing
+            )
+            .overlay(
+                translateBadgeView,
+                alignment: .bottomTrailing
             )
             .contentShape(RoundedRectangle(cornerRadius: 5))
             .clipShape(RoundedRectangle(cornerRadius: 5))
@@ -232,6 +241,18 @@ struct MangaWaterfallGridItem: View {
                 .foregroundStyle(.tint)
                 .frame(width: 17, height: 27, alignment: .topTrailing)
                 .padding(.trailing, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var translateBadgeView: some View {
+        if let translateSourceKey, let translateMangaKey, let translateOriginalTitle {
+            TitleTranslateButton(
+                sourceKey: translateSourceKey,
+                mangaKey: translateMangaKey,
+                originalTitle: translateOriginalTitle
+            )
+            .padding(5)
         }
     }
 
