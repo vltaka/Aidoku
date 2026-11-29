@@ -273,6 +273,16 @@ struct HomeListView: View {
                         contentMode: coverFit ? .fit : .fill,
                         bookmarked: mangaKey.flatMap { (usesBookmarksState ? bookmarkedItemsState : bookmarkedItems).contains($0) } ?? false
                     )
+                    .overlay(alignment: .bottomTrailing) {
+                        if case .manga(let manga) = entry.value {
+                            TitleTranslateButton(
+                                sourceKey: source.key,
+                                mangaKey: manga.key,
+                                originalTitle: manga.title
+                            )
+                            .padding(4)
+                        }
+                    }
 
                     // the text column is exactly as tall as the cover: the title
                     // runs vertically down it (columns flowing left to right),
