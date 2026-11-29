@@ -24,6 +24,8 @@ struct HomeChapterListView: View {
     // chapter list rows share the manga list cover height slider
     @State private var coverHeight: CGFloat = 100
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
     init(
         source: AidokuRunner.Source,
         component: HomeComponent,
@@ -51,6 +53,7 @@ struct HomeChapterListView: View {
             hasher.combine(entry.chapter.formattedTitle())
         }
         hasher.combine(coverHeight)
+        hasher.combine(titleStore.revision)
         for key in bookmarkedItems.sorted() {
             hasher.combine(key)
         }
@@ -124,6 +127,11 @@ struct HomeChapterListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.listCoverHeight.key))) { _ in
             coverHeight = CGFloat(AppSettings.appearance.listCoverHeight.get())
         }
+        .background {
+            if #available(iOS 18.0, *) {
+                SystemTranslationHost()
+            }
+        }
     }
 
     @ContentBuilder
@@ -142,7 +150,7 @@ struct HomeChapterListView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.manga.title)
+                    Text(titleStore.displayTitle(sourceKey: source.key, manga: entry.manga))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
@@ -163,6 +171,9 @@ struct HomeChapterListView: View {
         .foregroundStyle(.primary)
         .multilineTextAlignment(.leading)
         .buttonStyle(.borderless)
+        .contextMenu {
+            TitleTranslationMenuItems(sourceKey: source.key, manga: entry.manga)
+        }
     }
 
     func loadBookmarked() async {
