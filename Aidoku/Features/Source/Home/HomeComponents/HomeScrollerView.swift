@@ -20,9 +20,18 @@ struct HomeScrollerView: View {
     private let hasSubtitles: Bool
 
     @State private var coverHeight: CGFloat = 180
+    @State private var titleSize: CGFloat = 17
     @State private var bookmarkedItems: Set<String> = .init()
     @State private var loadedBookmarks = false
     @State private var scrolledEntryIndex: Int?
+
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
+    // the subtitle line ("21張圖片" and friends) scales along with the
+    // title size, anchored so the default 17 keeps its shipped 13
+    private var subtitleFontSize: CGFloat {
+        max(1, 13 * titleSize / 17)
+    }
 
     @EnvironmentObject private var path: NavigationCoordinator
 
@@ -44,6 +53,7 @@ struct HomeScrollerView: View {
         self.listing = listing
         self.hasSubtitles = entries.contains(where: { $0.subtitle != nil })
         self._coverHeight = State(initialValue: CGFloat(AppSettings.appearance.scrollerCoverHeight.get()))
+        self._titleSize = State(initialValue: CGFloat(AppSettings.appearance.scrollerTitleSize.get()))
     }
 
     var body: some View {
@@ -84,33 +94,40 @@ struct HomeScrollerView: View {
                                     languageBadgeText: CoverLanguageBadge.text(for: source)
                                 )
 
+                                let displayTitle: String = switch entry.value {
+                                    case .manga(let manga): titleStore.displayTitle(sourceKey: source.key, manga: manga)
+                                    default: entry.title
+                                }
                                 VStack(alignment: .leading, spacing: 0) {
-                                    Text(entry.title)
+                                    Text(displayTitle)
+                                        .font(.system(size: titleSize))
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
 
                                     if let subtitle = entry.subtitle {
                                         Text(subtitle)
                                             .foregroundStyle(.secondary)
-                                            .font(.footnote)
+                                            .font(.system(size: subtitleFontSize))
                                             .lineLimit(1)
                                             .padding(.top, 2)
                                     } else if hasSubtitles {
                                         Text("empty")
-                                            .font(.footnote)
+                                            .font(.system(size: subtitleFontSize))
                                             .lineLimit(1)
                                             .opacity(0)
                                     }
 
                                     // Add empty line only when title shows 1 line
-                                    if shouldAddEmptyLine(for: entry.title) {
+                                    if shouldAddEmptyLine(for: displayTitle) {
                                         Text("empty")
+                                            .font(.system(size: titleSize))
                                             .lineLimit(1)
                                             .opacity(0)
 
                                         // add another empty line if the title is empty
-                                        if entry.title.isEmpty && entry.subtitle == nil {
+                                        if displayTitle.isEmpty && entry.subtitle == nil {
                                             Text("empty")
+                                                .font(.system(size: titleSize))
                                                 .lineLimit(1)
                                                 .opacity(0)
                                         }
@@ -176,7 +193,11 @@ struct HomeScrollerView: View {
                                                 }
                                         )
                                     } else {
-                                        button
+                                        button.contextMenu {
+                                            if case .manga(let manga) = entry.value {
+                                                TitleTranslationMenuItems(sourceKey: source.key, manga: manga)
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -212,6 +233,14 @@ struct HomeScrollerView: View {
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.scrollerCoverHeight.key))) { _ in
             coverHeight = CGFloat(AppSettings.appearance.scrollerCoverHeight.get())
         }
+        .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.scrollerTitleSize.key))) { _ in
+            titleSize = CGFloat(AppSettings.appearance.scrollerTitleSize.get())
+        }
+        .background {
+            if #available(iOS 18.0, *) {
+                SystemTranslationHost()
+            }
+        }
     }
 
     func loadBookmarked() async {
@@ -239,7 +268,7 @@ struct HomeScrollerView: View {
 
     private func shouldAddEmptyLine(for title: String) -> Bool {
         // Calculate if title fits in one line based on current font size
-        let font = UIFont.preferredFont(forTextStyle: .body)
+        let font = UIFont.systemFont(ofSize: titleSize)
         let maxWidth = coverHeight * 2/3 - 8 // subtract padding
         let titleWidth = title.size(withAttributes: [.font: font]).width
         return titleWidth <= maxWidth && !title.contains("\n")
