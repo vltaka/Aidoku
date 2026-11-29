@@ -198,8 +198,11 @@ struct MangaDetailsHeaderView: View {
                     TitleTranslateButton(
                         sourceKey: manga.sourceKey,
                         mangaKey: manga.key,
-                        originalTitle: manga.title
+                        originalTitle: manga.title,
+                        translated: titleStore.isTranslated(sourceKey: manga.sourceKey, mangaKey: manga.key),
+                        busy: titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key)
                     )
+                    .equatable()
                 }
             }
             .frame(height: 174)
