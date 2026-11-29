@@ -29,11 +29,20 @@ enum TitleTranslationKeys {
 final class TitleTranslationStore: ObservableObject {
     static let shared = TitleTranslationStore()
 
+    /// Posted on every change (translation stored or removed, and
+    /// translation start/finish), so UIKit surfaces that don't observe
+    /// the store can refresh their cells.
+    static let didChangeNotification = Notification.Name("TitleTranslationStore.didChange")
+
     @Published private(set) var translations: [String: String] = [:]
     @Published private(set) var inFlight: Set<String> = []
     @Published private(set) var revision: Int = 0
 
     private let defaultsKey = "TitleTranslation.translations"
+
+    private func postChange() {
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+    }
 
     init() {
         translations = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
@@ -55,39 +64,59 @@ final class TitleTranslationStore: ObservableObject {
         translations[Self.key(sourceKey: sourceKey, mangaKey: mangaKey)] = title
         revision += 1
         UserDefaults.standard.set(translations, forKey: defaultsKey)
+        postChange()
     }
 
     func removeTranslation(sourceKey: String, mangaKey: String) {
         translations.removeValue(forKey: Self.key(sourceKey: sourceKey, mangaKey: mangaKey))
         revision += 1
         UserDefaults.standard.set(translations, forKey: defaultsKey)
+        postChange()
     }
 
     func clearAll() {
         translations = [:]
         revision += 1
         UserDefaults.standard.removeObject(forKey: defaultsKey)
+        postChange()
     }
 
     func beginTranslating(_ key: String) {
         inFlight.insert(key)
+        postChange()
     }
 
     func endTranslating(_ key: String) {
         inFlight.remove(key)
+        postChange()
     }
 }
 
 enum TitleTranslator {
     static func translate(sourceKey: String, manga: AidokuRunner.Manga, force: Bool = false) {
+        translateTitle(sourceKey: sourceKey, mangaKey: manga.key, title: manga.title, force: force)
+    }
+
+    /// The toggle behind the translate badge buttons: a manga showing
+    /// its translation switches back to the original title, and one
+    /// showing the original starts translating.
+    static func toggle(sourceKey: String, mangaKey: String, originalTitle: String) {
         let store = TitleTranslationStore.shared
-        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: manga.key)
+        if store.translatedTitle(sourceKey: sourceKey, mangaKey: mangaKey) != nil {
+            store.removeTranslation(sourceKey: sourceKey, mangaKey: mangaKey)
+        } else {
+            translateTitle(sourceKey: sourceKey, mangaKey: mangaKey, title: originalTitle)
+        }
+    }
+
+    static func translateTitle(sourceKey: String, mangaKey: String, title: String, force: Bool = false) {
+        let store = TitleTranslationStore.shared
+        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
         guard !store.inFlight.contains(key) else { return }
         if store.translations[key] != nil {
             guard force else { return }
-            store.removeTranslation(sourceKey: sourceKey, mangaKey: manga.key)
+            store.removeTranslation(sourceKey: sourceKey, mangaKey: mangaKey)
         }
-        let title = manga.title
         guard !title.isEmpty else { return }
         store.beginTranslating(key)
         Task {
@@ -95,7 +124,7 @@ enum TitleTranslator {
             await MainActor.run {
                 store.endTranslating(key)
                 if let result {
-                    store.setTranslation(result, sourceKey: sourceKey, mangaKey: manga.key)
+                    store.setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
                 }
             }
         }
@@ -287,6 +316,132 @@ struct TitleTranslationMenuItems: View {
     }
 }
 
+/// The small translate badge that sits beside a manga wherever one is
+/// listed: tap once to translate the title, tap again (it turns red
+/// while a translation is showing) to switch back to the original.
+struct TitleTranslateButton: View {
+    let sourceKey: String
+    let mangaKey: String
+    let originalTitle: String
+    var size: CGFloat = 24
+
+    @ObservedObject private var store = TitleTranslationStore.shared
+
+    var body: some View {
+        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
+        let translated = store.translations[key] != nil
+        let busy = store.inFlight.contains(key)
+        Button {
+            TitleTranslator.toggle(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(translated ? Color.red : Color.black.opacity(0.55))
+                if busy {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        .controlSize(.mini)
+                } else {
+                    Text("A文")
+                        .font(.system(size: size * 0.42, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+}
+
+/// The UIKit twin of `TitleTranslateButton`, for the collection view
+/// cells. A cell configures it with the manga's identity and original
+/// title; it keeps its own appearance in sync with the store.
+final class TitleTranslateBadgeButton: UIButton {
+    private var sourceKey: String?
+    private var mangaKey: String?
+    private var originalTitle: String?
+    private var changeObserver: NSObjectProtocol?
+    private let spinner = UIActivityIndicatorView(style: .medium)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.cornerRadius = 6
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
+        clipsToBounds = true
+        setTitle("A文", for: .normal)
+        setTitleColor(.white, for: .normal)
+        titleLabel?.font = .systemFont(ofSize: 10, weight: .bold)
+        spinner.color = .white
+        spinner.transform = CGAffineTransform(scaleX: 0.65, y: 0.65)
+        spinner.hidesWhenStopped = true
+        spinner.isUserInteractionEnabled = false
+        addSubview(spinner)
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+        changeObserver = NotificationCenter.default.addObserver(
+            forName: TitleTranslationStore.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshAppearance()
+        }
+        refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let changeObserver {
+            NotificationCenter.default.removeObserver(changeObserver)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    func configure(sourceKey: String?, mangaKey: String?, originalTitle: String?) {
+        self.sourceKey = sourceKey
+        self.mangaKey = mangaKey
+        self.originalTitle = originalTitle
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        guard let sourceKey, let mangaKey else {
+            backgroundColor = UIColor.black.withAlphaComponent(0.55)
+            return
+        }
+        let store = TitleTranslationStore.shared
+        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
+        let busy = store.inFlight.contains(key)
+        if busy {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+        setTitle(busy ? "" : "A文", for: .normal)
+        backgroundColor = store.translations[key] != nil
+            ? .systemRed
+            : UIColor.black.withAlphaComponent(0.55)
+        isEnabled = !busy
+    }
+
+    @objc private func handleTap() {
+        guard let sourceKey, let mangaKey, let originalTitle else { return }
+        TitleTranslator.toggle(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
+    }
+}
+
 /// The "翻译" settings page: engine choice (system / keyless /
 /// self-filled API), the keyless service picker, the custom API
 /// fields, and clearing every remembered translation.
@@ -316,7 +471,7 @@ struct TitleTranslationSettingsView: View {
                     }
                 }
             } footer: {
-                Text("在封面上长按，选「翻译标题」，只翻那一本。译名会记住，再长按可以切回原文。")
+                Text("点漫画旁边的翻译小按钮，只翻那一本；再点一次切回原文。译名会记住。长按封面选「翻译标题」也可以。")
             }
 
             if engine == "custom" {
