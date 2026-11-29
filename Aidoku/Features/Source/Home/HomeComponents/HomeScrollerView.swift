@@ -93,6 +93,16 @@ struct HomeScrollerView: View {
                                     bookmarked: mangaKey.flatMap { bookmarkedItems.contains($0) } ?? false,
                                     languageBadgeText: CoverLanguageBadge.text(for: source)
                                 )
+                                .overlay(alignment: .bottomTrailing) {
+                                    if case .manga(let manga) = entry.value {
+                                        TitleTranslateButton(
+                                            sourceKey: source.key,
+                                            mangaKey: manga.key,
+                                            originalTitle: manga.title
+                                        )
+                                        .padding(4)
+                                    }
+                                }
 
                                 let displayTitle: String = switch entry.value {
                                     case .manga(let manga): titleStore.displayTitle(sourceKey: source.key, manga: manga)
