@@ -114,6 +114,12 @@ struct HomeChapterListView: View {
                         await loadBookmarked()
                     }
                 }
+                .task {
+                    AutoTitleTranslator.enqueue(
+                        sourceKey: source.key,
+                        entries: entries.map { (mangaKey: $0.manga.key, title: $0.manga.title) }
+                    )
+                }
                 .onChange(of: entries) { _ in
                     Task {
                         if !loadedBookmarks {
@@ -156,8 +162,11 @@ struct HomeChapterListView: View {
                     TitleTranslateButton(
                         sourceKey: source.key,
                         mangaKey: entry.manga.key,
-                        originalTitle: entry.manga.title
+                        originalTitle: entry.manga.title,
+                        translated: titleStore.isTranslated(sourceKey: source.key, mangaKey: entry.manga.key),
+                        busy: titleStore.isTranslating(sourceKey: source.key, mangaKey: entry.manga.key)
                     )
+                    .equatable()
                     .padding(4)
                 }
 
