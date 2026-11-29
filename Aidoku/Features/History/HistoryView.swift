@@ -536,8 +536,11 @@ struct HistoryView: View {
                             TitleTranslateButton(
                                 sourceKey: entry.chapterId.sourceKey,
                                 mangaKey: entry.chapterId.mangaKey,
-                                originalTitle: manga.title
+                                originalTitle: manga.title,
+                                translated: titleStore.isTranslated(sourceKey: entry.chapterId.sourceKey, mangaKey: entry.chapterId.mangaKey),
+                                busy: titleStore.isTranslating(sourceKey: entry.chapterId.sourceKey, mangaKey: entry.chapterId.mangaKey)
                             )
+                            .equatable()
                             .padding(5)
                         }
                     }
@@ -814,8 +817,11 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
                     TitleTranslateButton(
                         sourceKey: entry.chapterId.sourceKey,
                         mangaKey: entry.chapterId.mangaKey,
-                        originalTitle: manga.title
+                        originalTitle: manga.title,
+                        translated: titleStore.isTranslated(sourceKey: entry.chapterId.sourceKey, mangaKey: entry.chapterId.mangaKey),
+                        busy: titleStore.isTranslating(sourceKey: entry.chapterId.sourceKey, mangaKey: entry.chapterId.mangaKey)
                     )
+                    .equatable()
                 }
             }
         }
