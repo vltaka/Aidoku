@@ -200,7 +200,10 @@ struct HomeGridView: View {
                 language: CoverLanguageBadge.text(for: source),
                 itemWidth: itemWidth,
                 titleFontSize: gridTitleSize,
-                tagFontSize: 11 * gridTitleSize / 15
+                tagFontSize: 11 * gridTitleSize / 15,
+                translateSourceKey: source.key,
+                translateMangaKey: entry.key,
+                translateOriginalTitle: entry.title
             )
         }
         .buttonStyle(MangaGridButtonStyle())
@@ -263,6 +266,14 @@ struct HomeGridView: View {
                 bookmarked: inLibrary,
                 titleFontSize: gridTitleSize
             )
+            .overlay(alignment: .bottomTrailing) {
+                TitleTranslateButton(
+                    sourceKey: source.key,
+                    mangaKey: entry.key,
+                    originalTitle: entry.title
+                )
+                .padding(5)
+            }
         }
         .buttonStyle(MangaGridButtonStyle())
         .contextMenu {
