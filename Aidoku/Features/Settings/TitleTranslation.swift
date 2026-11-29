@@ -34,6 +34,17 @@ final class TitleTranslationStore: ObservableObject {
     /// the store can refresh their cells.
     static let didChangeNotification = Notification.Name("TitleTranslationStore.didChange")
 
+    /// Posted only when the stored translations themselves change
+    /// (stored, removed, or all cleared) — the moments a displayed
+    /// title can actually change. Collection view controllers reload
+    /// their data on this one only: reloading on translation start
+    /// and finish too reset every visible cell's cover to the
+    /// placeholder and restarted its image load, so the cover of the
+    /// manga being translated vanished for the whole translation.
+    /// The badges keep listening to didChangeNotification, which is
+    /// what carries the spinner state.
+    static let contentDidChangeNotification = Notification.Name("TitleTranslationStore.contentDidChange")
+
     @Published private(set) var translations: [String: String] = [:]
     @Published private(set) var inFlight: Set<String> = []
     @Published private(set) var revision: Int = 0
@@ -42,6 +53,11 @@ final class TitleTranslationStore: ObservableObject {
 
     private func postChange() {
         NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+    }
+
+    private func postContentChange() {
+        postChange()
+        NotificationCenter.default.post(name: Self.contentDidChangeNotification, object: nil)
     }
 
     init() {
@@ -64,21 +80,21 @@ final class TitleTranslationStore: ObservableObject {
         translations[Self.key(sourceKey: sourceKey, mangaKey: mangaKey)] = title
         revision += 1
         UserDefaults.standard.set(translations, forKey: defaultsKey)
-        postChange()
+        postContentChange()
     }
 
     func removeTranslation(sourceKey: String, mangaKey: String) {
         translations.removeValue(forKey: Self.key(sourceKey: sourceKey, mangaKey: mangaKey))
         revision += 1
         UserDefaults.standard.set(translations, forKey: defaultsKey)
-        postChange()
+        postContentChange()
     }
 
     func clearAll() {
         translations = [:]
         revision += 1
         UserDefaults.standard.removeObject(forKey: defaultsKey)
-        postChange()
+        postContentChange()
     }
 
     func beginTranslating(_ key: String) {
