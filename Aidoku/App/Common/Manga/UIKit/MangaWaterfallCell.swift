@@ -113,6 +113,8 @@ class MangaWaterfallCell: UICollectionViewCell {
     private let languageBadge = PaddedLabel()
     private let sourceBadge = PaddedLabel()
     private let highlightView = UIView()
+    private let translateBadge = TitleTranslateBadgeButton()
+    private var hasTranslateBadge = false
 
     private lazy var shadowOverlayView: UIView = {
         let shadowOverlayView = UIView()
@@ -178,6 +180,9 @@ class MangaWaterfallCell: UICollectionViewCell {
         sourceBadge.insets = UIEdgeInsets(top: 2, left: 5, bottom: 2, right: 5)
         coverContainer.addSubview(sourceBadge)
 
+        translateBadge.isHidden = true
+        coverContainer.addSubview(translateBadge)
+
         titleLabel.font = WaterfallItemMetrics.titleFont
         titleLabel.textColor = .label
         titleLabel.numberOfLines = WaterfallItemMetrics.titleMaxLines
@@ -201,12 +206,24 @@ class MangaWaterfallCell: UICollectionViewCell {
         language: String?,
         aspectRatio: CGFloat,
         bookmarked: Bool,
-        sourceName: String? = nil
+        sourceName: String? = nil,
+        translation: (sourceKey: String, mangaKey: String, originalTitle: String)? = nil
     ) {
         self.title = title
         self.tags = tags
         self.aspectRatio = aspectRatio
         titleLabel.text = title ?? NSLocalizedString("UNTITLED")
+        hasTranslateBadge = translation != nil
+        if let translation {
+            translateBadge.configure(
+                sourceKey: translation.sourceKey,
+                mangaKey: translation.mangaKey,
+                originalTitle: translation.originalTitle
+            )
+        } else {
+            translateBadge.configure(sourceKey: nil, mangaKey: nil, originalTitle: nil)
+        }
+        translateBadge.isHidden = !hasTranslateBadge || isEditing
         chipsView.tags = tags
         chipsView.isHidden = tags.isEmpty
         if let language, !language.isEmpty {
@@ -251,6 +268,7 @@ class MangaWaterfallCell: UICollectionViewCell {
             width: badgeSize.width,
             height: 20
         )
+        translateBadge.frame = CGRect(x: width - 5 - 24, y: coverHeight - 5 - 24, width: 24, height: 24)
         bookmarkView.frame = CGRect(x: width - 8 - 17, y: 0, width: 17, height: 27)
         let sourceBadgeWidth = sourceBadge.intrinsicContentSize.width
         sourceBadge.frame = CGRect(
@@ -311,6 +329,9 @@ class MangaWaterfallCell: UICollectionViewCell {
         sourceBadge.text = nil
         badgeView.badgeNumber = 0
         badgeView.badgeNumber2 = 0
+        hasTranslateBadge = false
+        translateBadge.configure(sourceKey: nil, mangaKey: nil, originalTitle: nil)
+        translateBadge.isHidden = true
     }
 }
 
@@ -328,6 +349,7 @@ extension MangaWaterfallCell {
     func setEditing(_ editing: Bool, animated: Bool = true) {
         guard isEditing != editing else { return }
         isEditing = editing
+        translateBadge.isHidden = !hasTranslateBadge || editing
         if editing {
             selectionView.setSelected(false, animated: false)
         }
