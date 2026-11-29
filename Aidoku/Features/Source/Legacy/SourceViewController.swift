@@ -152,7 +152,15 @@ class SourceViewController: OldMangaCollectionViewController {
 
     override func configure(cell: MangaGridCell, info: MangaInfo, indexPath: IndexPath) {
         cell.identifier = info.id
-        cell.title = info.title
+        cell.title = TitleTranslationStore.shared.translatedTitle(
+            sourceKey: info.id.sourceKey,
+            mangaKey: info.id.mangaKey
+        ) ?? info.title
+        cell.setTranslateBadge(
+            sourceKey: info.id.sourceKey,
+            mangaKey: info.id.mangaKey,
+            originalTitle: info.title ?? ""
+        )
         Task {
             let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { context in
                 CoreDataManager.shared.hasLibraryManga(
