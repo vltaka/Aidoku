@@ -18,7 +18,9 @@ struct AppearanceSettings: Sendable {
             listCoverHeight,
             scrollerCoverHeight,
             listCoverFit,
-            verticalTitleSize
+            verticalTitleSize,
+            gridTitleSize,
+            scrollerTitleSize
         ]
     }
 
@@ -35,4 +37,11 @@ struct AppearanceSettings: Sendable {
     let listCoverFit = SettingsKey<Bool>("Appearance.listCoverFit", default: false)
     // cell size (and with it the glyph size) of the vertical titles in home ranking lists
     let verticalTitleSize = SettingsKey<Double>("Appearance.verticalTitleSize", default: 19)
+    // title font size for the source listing grid (standard overlay title and
+    // waterfall title/tags below the cover); default matches the size the
+    // grid items shipped with
+    let gridTitleSize = SettingsKey<Double>("Appearance.gridTitleSize", default: 15)
+    // title font size for home scroller entries (the subtitle line scales
+    // along with it); default matches the inherited body size
+    let scrollerTitleSize = SettingsKey<Double>("Appearance.scrollerTitleSize", default: 17)
 }
