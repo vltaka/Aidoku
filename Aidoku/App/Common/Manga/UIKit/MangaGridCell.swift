@@ -66,6 +66,10 @@ class MangaGridCell: UICollectionViewCell {
 
     private lazy var selectionView = SelectionCheckView(style: .bordered)
 
+    private let translateBadge = TitleTranslateBadgeButton()
+    private var hasTranslateBadge = false
+    private var titleTrailingConstraint: NSLayoutConstraint?
+
     private var badgeConstraints: [NSLayoutConstraint] = []
 
     override init(frame: CGRect) {
@@ -118,6 +122,9 @@ class MangaGridCell: UICollectionViewCell {
         highlightView.layer.cornerRadius = layer.cornerRadius
         contentView.addSubview(highlightView)
 
+        translateBadge.isHidden = true
+        contentView.addSubview(translateBadge)
+
         selectionView.isHidden = true
 
         contentView.addSubview(shadowOverlayView)
@@ -132,6 +139,12 @@ class MangaGridCell: UICollectionViewCell {
         bookmarkView.translatesAutoresizingMaskIntoConstraints = false
         highlightView.translatesAutoresizingMaskIntoConstraints = false
         selectionView.translatesAutoresizingMaskIntoConstraints = false
+        translateBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        titleTrailingConstraint = titleLabel.trailingAnchor.constraint(
+            equalTo: contentView.trailingAnchor,
+            constant: -8
+        )
 
         NSLayoutConstraint.activate([
             imageView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -145,8 +158,13 @@ class MangaGridCell: UICollectionViewCell {
             overlayView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
             titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            titleTrailingConstraint!,
             titleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+
+            translateBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            translateBadge.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+            translateBadge.widthAnchor.constraint(equalToConstant: 24),
+            translateBadge.heightAnchor.constraint(equalToConstant: 24),
 
             badgeView.heightAnchor.constraint(equalToConstant: 20),
             badgeView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
@@ -185,6 +203,17 @@ class MangaGridCell: UICollectionViewCell {
         imageTask?.cancel()
         imageTask = nil
         highlightView.alpha = 0
+        setTranslateBadge(sourceKey: nil, mangaKey: nil, originalTitle: nil)
+    }
+
+    /// Wire the translate badge in the cover's bottom-right corner (or
+    /// clear it with nils). While it is shown, the title gives up the
+    /// corner's width so the two never overlap.
+    func setTranslateBadge(sourceKey: String?, mangaKey: String?, originalTitle: String?) {
+        hasTranslateBadge = sourceKey != nil && mangaKey != nil
+        translateBadge.configure(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
+        translateBadge.isHidden = !hasTranslateBadge || isEditing
+        titleTrailingConstraint?.constant = hasTranslateBadge ? -40 : -8
     }
 }
 
@@ -202,6 +231,7 @@ extension MangaGridCell {
     func setEditing(_ editing: Bool, animated: Bool = true) {
         guard isEditing != editing else { return }
         isEditing = editing
+        translateBadge.isHidden = !hasTranslateBadge || editing
         if editing {
             selectionView.setSelected(false, animated: false)
         }
