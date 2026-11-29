@@ -318,6 +318,8 @@ extension SettingsView {
             }
         } else if key == "Tracking" {
             SettingsTrackingView()
+        } else if key == "Translation" {
+            TitleTranslationSettingsView()
         } else if key == "About" {
             SettingsAboutView()
         } else if key == "Insights" {
@@ -604,12 +606,16 @@ private struct CoverSizeSettingView: View {
     @State private var scrollerCoverHeight: Double
     @State private var listCoverFit: Bool
     @State private var verticalTitleSize: Double
+    @State private var gridTitleSize: Double
+    @State private var scrollerTitleSize: Double
 
     init() {
         self._listCoverHeight = State(initialValue: AppSettings.appearance.listCoverHeight.get())
         self._scrollerCoverHeight = State(initialValue: AppSettings.appearance.scrollerCoverHeight.get())
         self._listCoverFit = State(initialValue: AppSettings.appearance.listCoverFit.get())
         self._verticalTitleSize = State(initialValue: AppSettings.appearance.verticalTitleSize.get())
+        self._gridTitleSize = State(initialValue: AppSettings.appearance.gridTitleSize.get())
+        self._scrollerTitleSize = State(initialValue: AppSettings.appearance.scrollerTitleSize.get())
     }
 
     var body: some View {
@@ -641,7 +647,27 @@ private struct CoverSizeSettingView: View {
                     Text("\(Int(verticalTitleSize))")
                         .foregroundStyle(.secondary)
                 }
-                Slider(value: $verticalTitleSize, in: 14...28, step: 1)
+                Slider(value: $verticalTitleSize, in: 1...30, step: 1)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("网格标题文字")
+                    Spacer()
+                    Text("\(Int(gridTitleSize))")
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $gridTitleSize, in: 1...30, step: 1)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("横滑标题文字")
+                    Spacer()
+                    Text("\(Int(scrollerTitleSize))")
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $scrollerTitleSize, in: 1...30, step: 1)
             }
 
             Toggle(isOn: $listCoverFit) {
@@ -668,6 +694,14 @@ private struct CoverSizeSettingView: View {
         .onChange(of: verticalTitleSize) { newValue in
             AppSettings.appearance.verticalTitleSize.set(newValue)
             NotificationCenter.default.post(name: .init(AppSettings.appearance.verticalTitleSize.key), object: newValue)
+        }
+        .onChange(of: gridTitleSize) { newValue in
+            AppSettings.appearance.gridTitleSize.set(newValue)
+            NotificationCenter.default.post(name: .init(AppSettings.appearance.gridTitleSize.key), object: newValue)
+        }
+        .onChange(of: scrollerTitleSize) { newValue in
+            AppSettings.appearance.scrollerTitleSize.set(newValue)
+            NotificationCenter.default.post(name: .init(AppSettings.appearance.scrollerTitleSize.key), object: newValue)
         }
     }
 }
