@@ -142,18 +142,26 @@ struct SourceImageView: View {
             // used to happen in the displayed image's onAppear, which
             // never ran, so the pin and the shared memory cache stayed
             // empty and every recreated cover view had to fade in from
-            // the placeholder again. Only record the image under the
-            // current url when the response really belongs to it: the
-            // response's own request url says which cover it is, and a
-            // request this view built itself also counts when it was
-            // built for the current url (its url can differ, e.g. for
-            // file urls). When this view is reused for another manga,
-            // a late success for the previous cover fails both checks
-            // and is dropped, so a cover can never be filed under
-            // another manga's url.
+            // the placeholder again. Only record the image when the
+            // response really belongs to the request this view is
+            // currently serving: the response carries the request it
+            // was loaded with, and that request's url must be the
+            // effective request's url. Comparing request urls (rather
+            // than the image url, which a source may legitimately
+            // rewrite while building the request) also admits covers
+            // loaded through the shared request cache. An earlier check
+            // only asked whether the response's url matched the image
+            // url, or whether the view had built a request for the
+            // current url — the second half let a late response for a
+            // previous manga through once this view had been reused
+            // for another manga and had built its request, filing the
+            // old cover under the new manga's url and pinning the cell
+            // onto it for good.
             guard case let .success(response) = result else { return }
-            let responseUrl = response.request.urlRequest?.url?.absoluteString
-            guard responseUrl == imageUrl || imageRequestUrl == imageUrl else { return }
+            guard
+                let currentRequestUrl = effectiveRequest?.urlRequest?.url,
+                response.request.urlRequest?.url == currentRequestUrl
+            else { return }
             pinnedImage = response.image
             pinnedImageUrl = imageUrl
             CoverImageMemoryCache.shared.store(
