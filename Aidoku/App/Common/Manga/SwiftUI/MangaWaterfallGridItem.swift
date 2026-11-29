@@ -20,7 +20,7 @@ enum WaterfallItemMetrics {
     static let textTopSpacing: CGFloat = 6
     static let titleFont = UIFont.systemFont(ofSize: 15, weight: .medium)
     static let titleLineHeight: CGFloat = 20
-    static let titleMaxLines = 2
+    static let titleMaxLines = 3
     static let tagsTopSpacing: CGFloat = 4
     static let tagFont = UIFont.systemFont(ofSize: 11)
     static let tagChipHeight: CGFloat = 21
