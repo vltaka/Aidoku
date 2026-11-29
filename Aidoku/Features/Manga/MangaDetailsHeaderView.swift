@@ -137,28 +137,19 @@ struct MangaDetailsHeaderView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Spacer(minLength: 0)
 
-                    HStack(alignment: .top, spacing: 8) {
-                        Button {
-                            onTitlePressed?()
-                        } label: {
-                            Text(titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga))
-                                .lineLimit(4)
-                                .font(.system(.title2).weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .minimumScaleFactor(0.75)
-                                .contentTransitionDisabledPlease()
-                                .multilineTextAlignment(.leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-
-                        TitleTranslateButton(
-                            sourceKey: manga.sourceKey,
-                            mangaKey: manga.key,
-                            originalTitle: manga.title
-                        )
-                        .padding(.top, 3)
+                    Button {
+                        onTitlePressed?()
+                    } label: {
+                        Text(titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga))
+                            .lineLimit(4)
+                            .font(.system(.title2).weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .minimumScaleFactor(0.75)
+                            .contentTransitionDisabledPlease()
+                            .multilineTextAlignment(.leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.borderless)
                     .padding(.bottom, 4)
 
                     if let authors = manga.authors, !authors.isEmpty {
@@ -196,6 +187,20 @@ struct MangaDetailsHeaderView: View {
                     buttonsView
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // the translate badge floats in the title column's top
+                // trailing corner instead of sharing the title's row:
+                // taking layout space narrowed the title, which shrank
+                // its text and made the whole bottom-anchored title
+                // block sit lower. the block is bottom-anchored, so
+                // this corner stays empty unless the block fills the
+                // whole header height
+                .overlay(alignment: .topTrailing) {
+                    TitleTranslateButton(
+                        sourceKey: manga.sourceKey,
+                        mangaKey: manga.key,
+                        originalTitle: manga.title
+                    )
+                }
             }
             .frame(height: 174)
             .padding(.bottom, 14)
