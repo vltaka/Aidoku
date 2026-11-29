@@ -44,6 +44,8 @@ struct MangaDetailsHeaderView: View {
 
     @EnvironmentObject private var path: NavigationCoordinator
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
     @State private var readButtonText = NSLocalizedString("LOADING_ELLIPSIS")
     @State private var readButtonDisabled = true
     @State private var animationTrigger = false
@@ -135,19 +137,28 @@ struct MangaDetailsHeaderView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Spacer(minLength: 0)
 
-                    Button {
-                        onTitlePressed?()
-                    } label: {
-                        Text(manga.title)
-                            .lineLimit(4)
-                            .font(.system(.title2).weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .minimumScaleFactor(0.75)
-                            .contentTransitionDisabledPlease()
-                            .multilineTextAlignment(.leading)
-                            .contentShape(Rectangle())
+                    HStack(alignment: .top, spacing: 8) {
+                        Button {
+                            onTitlePressed?()
+                        } label: {
+                            Text(titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga))
+                                .lineLimit(4)
+                                .font(.system(.title2).weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .minimumScaleFactor(0.75)
+                                .contentTransitionDisabledPlease()
+                                .multilineTextAlignment(.leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+
+                        TitleTranslateButton(
+                            sourceKey: manga.sourceKey,
+                            mangaKey: manga.key,
+                            originalTitle: manga.title
+                        )
+                        .padding(.top, 3)
                     }
-                    .buttonStyle(.borderless)
                     .padding(.bottom, 4)
 
                     if let authors = manga.authors, !authors.isEmpty {
