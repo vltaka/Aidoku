@@ -558,7 +558,7 @@ struct HistoryView: View {
                 Text(manga.map { titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0) } ?? "")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(WaterfallItemMetrics.titleMaxLines)
                     .multilineTextAlignment(.leading)
 
                 Text(historySubtitle(entry: entry, chapter: chapter))
