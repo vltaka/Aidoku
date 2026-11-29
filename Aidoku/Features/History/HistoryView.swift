@@ -773,6 +773,8 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
 
     var onPressed: (() -> Void)?
 
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+
     private static let coverImageWidth: CGFloat = 56
 
     var body: some View {
