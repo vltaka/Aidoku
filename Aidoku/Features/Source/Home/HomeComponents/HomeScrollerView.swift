@@ -98,8 +98,11 @@ struct HomeScrollerView: View {
                                         TitleTranslateButton(
                                             sourceKey: source.key,
                                             mangaKey: manga.key,
-                                            originalTitle: manga.title
+                                            originalTitle: manga.title,
+                                            translated: titleStore.isTranslated(sourceKey: source.key, mangaKey: manga.key),
+                                            busy: titleStore.isTranslating(sourceKey: source.key, mangaKey: manga.key)
                                         )
+                                        .equatable()
                                         .padding(4)
                                     }
                                 }
@@ -111,7 +114,7 @@ struct HomeScrollerView: View {
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(displayTitle)
                                         .font(.system(size: titleSize))
-                                        .lineLimit(2)
+                                        .lineLimit(3)
                                         .multilineTextAlignment(.leading)
 
                                     if let subtitle = entry.subtitle {
@@ -127,15 +130,11 @@ struct HomeScrollerView: View {
                                             .opacity(0)
                                     }
 
-                                    // Add empty line only when title shows 1 line
-                                    if shouldAddEmptyLine(for: displayTitle) {
-                                        Text("empty")
-                                            .font(.system(size: titleSize))
-                                            .lineLimit(1)
-                                            .opacity(0)
-
-                                        // add another empty line if the title is empty
-                                        if displayTitle.isEmpty && entry.subtitle == nil {
+                                    // Pad the title block out to three lines so
+                                    // every item in the row is the same height
+                                    let missingLines = 3 - titleLineCount(for: displayTitle)
+                                    if missingLines > 0 {
+                                        ForEach(0..<missingLines, id: \.self) { _ in
                                             Text("empty")
                                                 .font(.system(size: titleSize))
                                                 .lineLimit(1)
@@ -225,6 +224,17 @@ struct HomeScrollerView: View {
                         await loadBookmarked()
                     }
                 }
+                .task {
+                    AutoTitleTranslator.enqueue(
+                        sourceKey: source.key,
+                        entries: entries.compactMap { entry in
+                            if case .manga(let manga) = entry.value {
+                                return (mangaKey: manga.key, title: manga.title)
+                            }
+                            return nil
+                        }
+                    )
+                }
                 .onChange(of: entries) { _ in
                     Task {
                         await loadBookmarked()
@@ -276,12 +286,22 @@ struct HomeScrollerView: View {
         loadedBookmarks = true
     }
 
-    private func shouldAddEmptyLine(for title: String) -> Bool {
-        // Calculate if title fits in one line based on current font size
+    /// How many lines the title wraps to at the current title size,
+    /// measured with the same single-line test the empty-line padding
+    /// used before, generalized to the three-line title block. An
+    /// empty title counts as zero lines (an empty `Text` takes no
+    /// height), so it is padded with the full three lines.
+    private func titleLineCount(for title: String) -> Int {
+        guard !title.isEmpty else { return 0 }
         let font = UIFont.systemFont(ofSize: titleSize)
         let maxWidth = coverHeight * 2/3 - 8 // subtract padding
-        let titleWidth = title.size(withAttributes: [.font: font]).width
-        return titleWidth <= maxWidth && !title.contains("\n")
+        let height = (title as NSString).boundingRect(
+            with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font],
+            context: nil
+        ).height
+        return min(3, max(1, Int(ceil(height / font.lineHeight))))
     }
 }
 
