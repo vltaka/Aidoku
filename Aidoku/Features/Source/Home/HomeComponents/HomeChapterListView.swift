@@ -165,13 +165,22 @@ struct HomeChapterListView: View {
                     }
                 }
                 Spacer()
+            }
+            .padding(.horizontal)
+            // reserve the badge's zone so a long chapter title truncates
+            // before it can slide underneath the floating badge
+            .padding(.trailing, 28)
+            // the badge floats over the row's trailing edge like the
+            // ranking badge floats over its cover; sitting in the layout
+            // flow inside this button's label it never showed up at all
+            .overlay(alignment: .trailing) {
                 TitleTranslateButton(
                     sourceKey: source.key,
                     mangaKey: entry.manga.key,
                     originalTitle: entry.manga.title
                 )
+                .padding(.trailing, 16)
             }
-            .padding(.horizontal)
         }
         .foregroundStyle(.primary)
         .multilineTextAlignment(.leading)
