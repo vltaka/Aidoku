@@ -1628,6 +1628,24 @@ extension LibraryViewController {
                 self.present(viewController, animated: true)
             })
 
+            if mangaInfo.count == 1 {
+                let info = manga
+                let isTranslated = TitleTranslationStore.shared.translatedTitle(
+                    sourceKey: info.id.sourceKey,
+                    mangaKey: info.id.mangaKey
+                ) != nil
+                actions.append(UIAction(
+                    title: isTranslated ? "显示原文" : "翻译标题",
+                    image: UIImage(systemName: "character.bubble")
+                ) { _ in
+                    TitleTranslator.toggle(
+                        sourceKey: info.id.sourceKey,
+                        mangaKey: info.id.mangaKey,
+                        originalTitle: info.title ?? ""
+                    )
+                })
+            }
+
             var bottomMenuChildren: [UIMenuElement] = []
 
             bottomMenuChildren.append(UIMenu(title: NSLocalizedString("MARK_ALL"), image: nil, children: [
