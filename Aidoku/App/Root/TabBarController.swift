@@ -74,6 +74,27 @@ class TabBarController: UITabBarController {
 
         delegate = self
 
+        // keep a system-translation host alive at the root, so title
+        // translations requested on any page (detail, library, history)
+        // start right away. the only other hosts sit on the source home
+        // components, so requests made elsewhere used to queue up until
+        // a home page came back on screen and drained them all at once
+        if #available(iOS 18.0, *) {
+            let translationHost = UIHostingController(rootView: SystemTranslationHost())
+            addChild(translationHost)
+            translationHost.view.backgroundColor = .clear
+            translationHost.view.isUserInteractionEnabled = false
+            translationHost.view.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(translationHost.view)
+            NSLayoutConstraint.activate([
+                translationHost.view.topAnchor.constraint(equalTo: view.topAnchor),
+                translationHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                translationHost.view.widthAnchor.constraint(equalToConstant: 1),
+                translationHost.view.heightAnchor.constraint(equalToConstant: 1)
+            ])
+            translationHost.didMove(toParent: self)
+        }
+
         let libraryViewController = NavigationController(rootViewController: LibraryViewController())
         let browseViewController = NavigationController(rootViewController: BrowseViewController())
         let searchViewController = NavigationController(rootViewController: searchController)
