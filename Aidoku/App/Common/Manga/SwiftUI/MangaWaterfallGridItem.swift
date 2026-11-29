@@ -153,6 +153,8 @@ struct MangaWaterfallGridItem: View {
     var translateSourceKey: String? = nil
     var translateMangaKey: String? = nil
     var translateOriginalTitle: String? = nil
+    var translateTranslated: Bool = false
+    var translateBusy: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -250,8 +252,11 @@ struct MangaWaterfallGridItem: View {
             TitleTranslateButton(
                 sourceKey: translateSourceKey,
                 mangaKey: translateMangaKey,
-                originalTitle: translateOriginalTitle
+                originalTitle: translateOriginalTitle,
+                translated: translateTranslated,
+                busy: translateBusy
             )
+            .equatable()
             .padding(5)
         }
     }
