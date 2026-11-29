@@ -80,7 +80,10 @@ class TabBarController: UITabBarController {
         // components, so requests made elsewhere used to queue up until
         // a home page came back on screen and drained them all at once
         if #available(iOS 18.0, *) {
-            let translationHost = UIHostingController(rootView: SystemTranslationHost())
+            let translationHost = UIHostingController(rootView: ZStack {
+                SystemTranslationHost()
+                SystemBatchTranslationHosts()
+            })
             addChild(translationHost)
             translationHost.view.backgroundColor = .clear
             translationHost.view.isUserInteractionEnabled = false
