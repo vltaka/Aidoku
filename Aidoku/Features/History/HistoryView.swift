@@ -20,6 +20,10 @@ struct HistoryView: View {
     @State private var showClearHistoryConfirm = false
     @State private var showDeleteConfirm = false
 
+    // multi-select mode for deleting several history entries at once
+    @State private var selecting = false
+    @State private var selectedChapterIds: Set<ChapterIdentifier> = []
+
     @State private var triggerLoadMoreVisibleCheck = false
     @State private var loadTask: Task<(), Never>?
 
@@ -138,36 +142,55 @@ struct HistoryView: View {
         .navigationBarTitleDisplayMode(.automatic)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Picker("显示模式", selection: $displayMode) {
-                        Text("列表").tag(0)
-                        Text("网格").tag(1)
-                        Text("瀑布流").tag(2)
+                if selecting {
+                    Button(NSLocalizedString("CANCEL")) {
+                        exitSelection()
                     }
-                    if displayMode != 0 {
-                        Stepper("竖屏列数：\(effectivePortraitRows)", value: portraitRowsBinding, in: 2...12)
-                        Stepper("横屏列数：\(effectiveLandscapeRows)", value: landscapeRowsBinding, in: 2...12)
+                    Button(role: .destructive) {
+                        deleteSelected()
+                    } label: {
+                        Text(selectedChapterIds.isEmpty
+                            ? NSLocalizedString("DELETE")
+                            : "\(NSLocalizedString("DELETE"))（\(selectedChapterIds.count)）")
                     }
-                } label: {
-                    Image(systemName: displayMode == 0 ? "list.bullet" : displayMode == 1 ? "square.grid.2x2" : "square.grid.3x3")
-                }
-                if UserDefaults.standard.bool(forKey: "History.lockHistoryTab") {
-                    Button {
-                        if locked {
-                            Task {
-                                await unlock()
-                            }
-                        } else {
-                            locked = true
+                    .disabled(selectedChapterIds.isEmpty)
+                } else {
+                    Menu {
+                        Picker("显示模式", selection: $displayMode) {
+                            Text("列表").tag(0)
+                            Text("网格").tag(1)
+                            Text("瀑布流").tag(2)
+                        }
+                        if displayMode != 0 {
+                            Stepper("竖屏列数：\(effectivePortraitRows)", value: portraitRowsBinding, in: 2...12)
+                            Stepper("横屏列数：\(effectiveLandscapeRows)", value: landscapeRowsBinding, in: 2...12)
                         }
                     } label: {
-                        Image(systemName: locked ? "lock" : "lock.open")
+                        Image(systemName: displayMode == 0 ? "list.bullet" : displayMode == 1 ? "square.grid.2x2" : "square.grid.3x3")
                     }
-                }
-                Button {
-                    showClearHistoryConfirm = true
-                } label: {
-                    Image(systemName: "trash")
+                    if UserDefaults.standard.bool(forKey: "History.lockHistoryTab") {
+                        Button {
+                            if locked {
+                                Task {
+                                    await unlock()
+                                }
+                            } else {
+                                locked = true
+                            }
+                        } label: {
+                            Image(systemName: locked ? "lock" : "lock.open")
+                        }
+                    }
+                    Button {
+                        selecting = true
+                    } label: {
+                        Image(systemName: "checkmark.circle")
+                    }
+                    Button {
+                        showClearHistoryConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
                 }
             }
         }
@@ -250,13 +273,20 @@ struct HistoryView: View {
             chapter: viewModel.chapterCache[entry.chapterId],
             displayTitle: manga.map {
                 titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0)
-            } ?? ""
+            } ?? "",
+            selectionActive: selecting,
+            selected: selectedChapterIds.contains(entry.chapterId)
         ) {
-            if let manga {
+            if selecting {
+                toggleSelection(entry: entry)
+            } else if let manga {
                 path.push(MangaViewController(manga: manga, parent: path.rootViewController))
             }
         }
         .equatable()
+        .contextMenu {
+            historyContextMenu(entry: entry, manga: manga)
+        }
         .contentShape(Rectangle())
         .listRowSeparator(.hidden, edges: .top)
         .listRowSeparator(.visible, edges: .bottom)
@@ -450,7 +480,9 @@ struct HistoryView: View {
             ?? CoverLanguageBadge.text(for: source)
         let tags = manga?.tags ?? []
         return Button {
-            if let manga {
+            if selecting {
+                toggleSelection(entry: entry)
+            } else if let manga {
                 path.push(MangaViewController(manga: manga, parent: path.rootViewController))
             }
         } label: {
@@ -500,13 +532,26 @@ struct HistoryView: View {
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if let manga {
+                        if let manga, !selecting {
                             TitleTranslateButton(
                                 sourceKey: entry.chapterId.sourceKey,
                                 mangaKey: entry.chapterId.mangaKey,
                                 originalTitle: manga.title
                             )
                             .padding(5)
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if selecting {
+                            Image(systemName: selectedChapterIds.contains(entry.chapterId)
+                                ? "checkmark.circle.fill"
+                                : "circle")
+                                .font(.title3)
+                                .foregroundStyle(selectedChapterIds.contains(entry.chapterId)
+                                    ? Color.accentColor
+                                    : Color.secondary)
+                                .background(Circle().fill(Color(uiColor: .systemBackground)))
+                                .padding(5)
                         }
                     }
 
@@ -536,6 +581,51 @@ struct HistoryView: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            historyContextMenu(entry: entry, manga: manga)
+        }
+    }
+
+    // long-press menu for one history entry: translate entries plus
+    // delete, which goes through the same confirmation as the swipe
+    // action (this entry only, or the whole manga's history)
+    @ViewBuilder
+    private func historyContextMenu(entry: HistoryEntry, manga: AidokuRunner.Manga?) -> some View {
+        if let manga {
+            TitleTranslationMenuItems(sourceKey: entry.chapterId.sourceKey, manga: manga)
+        }
+        Button(role: .destructive) {
+            entryToDelete = entry
+            showDeleteConfirm = true
+        } label: {
+            Label(NSLocalizedString("DELETE"), systemImage: "trash")
+        }
+    }
+
+    private func toggleSelection(entry: HistoryEntry) {
+        if selectedChapterIds.contains(entry.chapterId) {
+            selectedChapterIds.remove(entry.chapterId)
+        } else {
+            selectedChapterIds.insert(entry.chapterId)
+        }
+    }
+
+    private func exitSelection() {
+        selecting = false
+        selectedChapterIds = []
+    }
+
+    private func deleteSelected() {
+        let ids = selectedChapterIds
+        let entries = viewModel.filteredHistory.values
+            .flatMap { $0.entries }
+            .filter { ids.contains($0.chapterId) }
+        exitSelection()
+        Task {
+            for entry in entries {
+                await viewModel.removeHistory(entry: entry)
+            }
+        }
     }
 
     private func historySubtitle(entry: HistoryEntry, chapter: AidokuRunner.Chapter?) -> String {
@@ -673,6 +763,11 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
     // the equatable shortcut
     var displayTitle: String = ""
 
+    // multi-select state; part of the equality for the same reason, so
+    // entering/leaving selection mode and toggling a row re-render it
+    var selectionActive: Bool = false
+    var selected: Bool = false
+
     var onPressed: (() -> Void)?
 
     private static let coverImageWidth: CGFloat = 56
@@ -711,7 +806,11 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
                     }
                 }
                 Spacer()
-                if let manga {
+                if selectionActive {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                } else if let manga {
                     TitleTranslateButton(
                         sourceKey: entry.chapterId.sourceKey,
                         mangaKey: entry.chapterId.mangaKey,
@@ -756,5 +855,6 @@ private struct HistoryEntryCell: View, @MainActor Equatable {
     static func == (lhs: HistoryEntryCell, rhs: HistoryEntryCell) -> Bool {
         lhs.entry == rhs.entry && lhs.manga == rhs.manga && lhs.chapter == rhs.chapter
             && lhs.displayTitle == rhs.displayTitle
+            && lhs.selectionActive == rhs.selectionActive && lhs.selected == rhs.selected
     }
 }
