@@ -20,6 +20,8 @@ enum TitleTranslationKeys {
     static let customBaseUrl = "Translation.customBaseUrl"
     static let customApiKey = "Translation.customApiKey"
     static let customModel = "Translation.customModel"
+    static let sourceLanguage = "Translation.sourceLanguage" // auto | ja | en | ko
+    static let autoTranslate = "Translation.autoTranslate" // bool
 }
 
 /// Translated titles, remembered across launches. The key is
@@ -44,6 +46,10 @@ final class TitleTranslationStore: ObservableObject {
     /// The badges keep listening to didChangeNotification, which is
     /// what carries the spinner state.
     static let contentDidChangeNotification = Notification.Name("TitleTranslationStore.contentDidChange")
+
+    /// Posted when a language-pack download attempt finishes, so the
+    /// settings page can re-check which packs are installed.
+    static let languageDownloadFinishedNotification = Notification.Name("TitleTranslationStore.languageDownloadFinished")
 
     @Published private(set) var translations: [String: String] = [:]
     @Published private(set) var inFlight: Set<String> = []
@@ -70,6 +76,14 @@ final class TitleTranslationStore: ObservableObject {
 
     func translatedTitle(sourceKey: String, mangaKey: String) -> String? {
         translations[Self.key(sourceKey: sourceKey, mangaKey: mangaKey)]
+    }
+
+    func isTranslated(sourceKey: String, mangaKey: String) -> Bool {
+        translations[Self.key(sourceKey: sourceKey, mangaKey: mangaKey)] != nil
+    }
+
+    func isTranslating(sourceKey: String, mangaKey: String) -> Bool {
+        inFlight.contains(Self.key(sourceKey: sourceKey, mangaKey: mangaKey))
     }
 
     func displayTitle(sourceKey: String, manga: AidokuRunner.Manga) -> String {
@@ -136,12 +150,39 @@ enum TitleTranslator {
         guard !title.isEmpty else { return }
         store.beginTranslating(key)
         Task {
-            let result = await translateText(title)
-            await MainActor.run {
-                store.endTranslating(key)
-                if let result {
-                    store.setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
-                }
+            await finishTranslation(key: key, sourceKey: sourceKey, mangaKey: mangaKey, title: title)
+        }
+    }
+
+    /// The awaitable form of `translateTitle`, for the auto-translate
+    /// pump, which needs to know when a translation finished before
+    /// starting the next one. The caller is responsible for the
+    /// concurrency cap.
+    static func translateTitleAwaiting(sourceKey: String, mangaKey: String, title: String) async {
+        let store = TitleTranslationStore.shared
+        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
+        let shouldStart = await MainActor.run { () -> Bool in
+            guard
+                !title.isEmpty,
+                store.translations[key] == nil,
+                !store.inFlight.contains(key)
+            else {
+                return false
+            }
+            store.beginTranslating(key)
+            return true
+        }
+        guard shouldStart else { return }
+        await finishTranslation(key: key, sourceKey: sourceKey, mangaKey: mangaKey, title: title)
+    }
+
+    private static func finishTranslation(key: String, sourceKey: String, mangaKey: String, title: String) async {
+        let result = await translateText(title)
+        await MainActor.run {
+            let store = TitleTranslationStore.shared
+            store.endTranslating(key)
+            if let result {
+                store.setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
             }
         }
     }
@@ -254,12 +295,29 @@ final class SystemTranslationBridge: ObservableObject {
     private var pending: [(text: String, continuation: CheckedContinuation<String?, Never>)] = []
     private var running = false
 
+    /// The source language picked on the translation settings page.
+    /// `nil` means the framework auto-detects — which asks the user to
+    /// pick a language whenever detection fails, so a pinned language
+    /// is what stops the repeated prompts.
+    static func configuredSourceLanguage() -> Locale.Language? {
+        switch UserDefaults.standard.string(forKey: TitleTranslationKeys.sourceLanguage) ?? "auto" {
+            case "ja":
+                return Locale.Language(identifier: "ja")
+            case "en":
+                return Locale.Language(identifier: "en")
+            case "ko":
+                return Locale.Language(identifier: "ko")
+            default:
+                return nil
+        }
+    }
+
     func translate(_ text: String) async -> String? {
         await withCheckedContinuation { continuation in
             pending.append((text: text, continuation: continuation))
             if configuration == nil {
                 configuration = TranslationSession.Configuration(
-                    source: nil,
+                    source: Self.configuredSourceLanguage(),
                     target: Locale.Language(identifier: "zh-Hans")
                 )
             } else {
@@ -300,6 +358,327 @@ struct SystemTranslationHost: View {
     }
 }
 
+/// One batch bridge per pinned source language, for automatic title
+/// translation. Unlike the manual bridge (one shared session whose
+/// source the framework auto-detects), each of these sessions has its
+/// language fixed up front, so nothing ever prompts the user, and
+/// queued titles are submitted to the framework as one batch instead
+/// of one at a time.
+@available(iOS 18.0, *)
+final class SystemBatchTranslationBridge: ObservableObject {
+    let sourceLanguage: Locale.Language
+
+    @Published var configuration: TranslationSession.Configuration?
+
+    private var pending: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)] = []
+    private var running = false
+
+    init(sourceLanguage: Locale.Language) {
+        self.sourceLanguage = sourceLanguage
+    }
+
+    func translate(id: String, text: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            pending.append((id: id, text: text, continuation: continuation))
+            if configuration == nil {
+                configuration = TranslationSession.Configuration(
+                    source: sourceLanguage,
+                    target: Locale.Language(identifier: "zh-Hans")
+                )
+            } else {
+                configuration?.invalidate()
+            }
+        }
+    }
+
+    func run(session: TranslationSession) async {
+        guard !running else { return }
+        running = true
+        defer { running = false }
+        while !pending.isEmpty {
+            let batch = Array(pending.prefix(24))
+            pending.removeFirst(batch.count)
+            await runBatch(session: session, batch: batch)
+        }
+    }
+
+    /// One batch with a hard time limit: if the framework stalls (a
+    /// stuck session must never jam the auto-translate queue), the
+    /// batch is abandoned, its titles keep their original text, and
+    /// the session is reset for the next batch.
+    private func runBatch(
+        session: TranslationSession,
+        batch: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)]
+    ) async {
+        actor Collector {
+            var results: [String: String] = [:]
+            func add(id: String, text: String) {
+                results[id] = text
+            }
+            func snapshot() -> [String: String] {
+                results
+            }
+        }
+        let collector = Collector()
+        let timedOut = await withTaskGroup(of: Bool.self) { group -> Bool in
+            group.addTask {
+                do {
+                    let requests = batch.map {
+                        TranslationSession.Request(sourceText: $0.text, clientIdentifier: $0.id)
+                    }
+                    let responses = try await session.translations(from: requests)
+                    for response in responses {
+                        if let id = response.clientIdentifier {
+                            await collector.add(id: id, text: response.targetText)
+                        }
+                    }
+                } catch {
+                    // partial results stay in the collector
+                }
+                return false
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                return true
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if timedOut {
+            configuration?.invalidate()
+        }
+        let results = await collector.snapshot()
+        for item in batch {
+            item.continuation.resume(returning: results[item.id])
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+enum SystemBatchTranslation {
+    static let japanese = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ja"))
+    static let english = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "en"))
+    static let korean = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ko"))
+
+    static func bridge(for code: String) -> SystemBatchTranslationBridge? {
+        switch code {
+            case "ja":
+                return japanese
+            case "en":
+                return english
+            case "ko":
+                return korean
+            default:
+                return nil
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+struct SystemBatchTranslationHost: View {
+    @ObservedObject var bridge: SystemBatchTranslationBridge
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .translationTask(bridge.configuration) { session in
+                await bridge.run(session: session)
+            }
+    }
+}
+
+/// The three batch hosts, mounted once at the app root next to the
+/// manual host so auto-translation works from anywhere.
+@available(iOS 18.0, *)
+struct SystemBatchTranslationHosts: View {
+    var body: some View {
+        ZStack {
+            SystemBatchTranslationHost(bridge: SystemBatchTranslation.japanese)
+            SystemBatchTranslationHost(bridge: SystemBatchTranslation.english)
+            SystemBatchTranslationHost(bridge: SystemBatchTranslation.korean)
+        }
+    }
+}
+
+/// Drives one language-pack download from the settings page: setting
+/// the configuration starts a session whose only job is
+/// `prepareTranslation()`, which is what makes the system show its
+/// download prompt. One bridge per language so configurations never
+/// have to switch languages mid-flight.
+@available(iOS 18.0, *)
+final class LanguageDownloadBridge: ObservableObject {
+    let sourceCode: String
+
+    @Published var configuration: TranslationSession.Configuration?
+    @Published private(set) var finishedTick = 0
+
+    init(sourceCode: String) {
+        self.sourceCode = sourceCode
+    }
+
+    func download() {
+        let config = TranslationSession.Configuration(
+            source: Locale.Language(identifier: sourceCode),
+            target: Locale.Language(identifier: "zh-Hans")
+        )
+        if configuration == nil {
+            configuration = config
+        } else {
+            configuration = config
+            configuration?.invalidate()
+        }
+    }
+
+    func run(session: TranslationSession) async {
+        try? await session.prepareTranslation()
+        configuration = nil
+        finishedTick += 1
+        NotificationCenter.default.post(
+            name: TitleTranslationStore.languageDownloadFinishedNotification,
+            object: nil
+        )
+    }
+}
+
+@available(iOS 18.0, *)
+enum LanguageDownloads {
+    static let japanese = LanguageDownloadBridge(sourceCode: "ja")
+    static let english = LanguageDownloadBridge(sourceCode: "en")
+    static let korean = LanguageDownloadBridge(sourceCode: "ko")
+
+    static func bridge(for code: String) -> LanguageDownloadBridge? {
+        switch code {
+            case "ja":
+                return japanese
+            case "en":
+                return english
+            case "ko":
+                return korean
+            default:
+                return nil
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+struct LanguageDownloadHost: View {
+    @ObservedObject var bridge: LanguageDownloadBridge
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .translationTask(bridge.configuration) { session in
+                await bridge.run(session: session)
+            }
+    }
+}
+
+@available(iOS 18.0, *)
+struct LanguageDownloadHosts: View {
+    var body: some View {
+        ZStack {
+            LanguageDownloadHost(bridge: LanguageDownloads.japanese)
+            LanguageDownloadHost(bridge: LanguageDownloads.english)
+            LanguageDownloadHost(bridge: LanguageDownloads.korean)
+        }
+    }
+}
+
+/// Automatic title translation, fed by the home components when the
+/// setting is on. Titles are routed by the script they are written
+/// in — kana goes to the Japanese session, hangul to Korean, latin
+/// letters to English — and a title with no recognizable script
+/// (pure kanji could be Japanese or Chinese) is left alone for
+/// manual translation. Nothing here can stall: the system path
+/// batches with a per-batch timeout, the API path runs at most
+/// three requests at a time, and a title that fails is not retried
+/// until the next launch.
+enum AutoTitleTranslator {
+    private static var attempted: Set<String> = []
+    private static var apiActive = 0
+    private static var apiPending: [(sourceKey: String, mangaKey: String, title: String)] = []
+    private static let apiLimit = 3
+
+    static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)]) {
+        guard UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate) else { return }
+        let store = TitleTranslationStore.shared
+        let engine = UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
+        for entry in entries {
+            let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
+            guard
+                !entry.title.isEmpty,
+                store.translations[key] == nil,
+                !store.inFlight.contains(key),
+                !attempted.contains(key),
+                let code = scriptLanguage(for: entry.title)
+            else {
+                continue
+            }
+            if engine == "system" {
+                guard
+                    #available(iOS 18.0, *),
+                    let bridge = SystemBatchTranslation.bridge(for: code)
+                else {
+                    continue
+                }
+                attempted.insert(key)
+                store.beginTranslating(key)
+                Task {
+                    let result = await bridge.translate(id: key, text: entry.title)
+                    await MainActor.run {
+                        store.endTranslating(key)
+                        if let result {
+                            store.setTranslation(result, sourceKey: sourceKey, mangaKey: entry.mangaKey)
+                        }
+                    }
+                }
+            } else {
+                attempted.insert(key)
+                apiPending.append((sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title))
+                pumpApi()
+            }
+        }
+    }
+
+    private static func pumpApi() {
+        while apiActive < apiLimit, !apiPending.isEmpty {
+            let item = apiPending.removeFirst()
+            apiActive += 1
+            Task {
+                await TitleTranslator.translateTitleAwaiting(
+                    sourceKey: item.sourceKey,
+                    mangaKey: item.mangaKey,
+                    title: item.title
+                )
+                await MainActor.run {
+                    apiActive -= 1
+                    pumpApi()
+                }
+            }
+        }
+    }
+
+    /// The language a title's own characters point to, or nil when
+    /// the script gives nothing away (pure kanji / symbols / digits).
+    private static func scriptLanguage(for title: String) -> String? {
+        var hasLatin = false
+        for scalar in title.unicodeScalars {
+            switch scalar.value {
+                case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
+                    return "ja" // hiragana / katakana settle it
+                case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
+                    return "ko" // hangul settles it
+                case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F:
+                    hasLatin = true
+                default:
+                    break
+            }
+        }
+        return hasLatin ? "en" : nil
+    }
+}
+
 /// The long-press menu entries for translating one entry's title.
 struct TitleTranslationMenuItems: View {
     let sourceKey: String
@@ -335,18 +714,33 @@ struct TitleTranslationMenuItems: View {
 /// The small translate badge that sits beside a manga wherever one is
 /// listed: tap once to translate the title, tap again (it turns red
 /// while a translation is showing) to switch back to the original.
-struct TitleTranslateButton: View {
+///
+/// The badge takes its two states as plain values from its parent
+/// (which observes the store) instead of observing the store itself,
+/// and call sites wrap it in `.equatable()`: a badge then only
+/// re-renders when its own manga's state changes. Observing the
+/// shared store directly made every badge on the page re-render on
+/// any translation's start/finish, and a badge in a hosted cell at a
+/// paging edge visibly flickered when a sheet dismissed at the same
+/// moment.
+struct TitleTranslateButton: View, Equatable {
     let sourceKey: String
     let mangaKey: String
     let originalTitle: String
     var size: CGFloat = 24
+    let translated: Bool
+    let busy: Bool
 
-    @ObservedObject private var store = TitleTranslationStore.shared
+    static func == (lhs: TitleTranslateButton, rhs: TitleTranslateButton) -> Bool {
+        lhs.sourceKey == rhs.sourceKey
+            && lhs.mangaKey == rhs.mangaKey
+            && lhs.originalTitle == rhs.originalTitle
+            && lhs.size == rhs.size
+            && lhs.translated == rhs.translated
+            && lhs.busy == rhs.busy
+    }
 
     var body: some View {
-        let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
-        let translated = store.translations[key] != nil
-        let busy = store.inFlight.contains(key)
         Button {
             TitleTranslator.toggle(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
         } label: {
@@ -467,8 +861,32 @@ struct TitleTranslationSettingsView: View {
     @AppStorage(TitleTranslationKeys.customBaseUrl) private var customBaseUrl = ""
     @AppStorage(TitleTranslationKeys.customApiKey) private var customApiKey = ""
     @AppStorage(TitleTranslationKeys.customModel) private var customModel = ""
+    @AppStorage(TitleTranslationKeys.sourceLanguage) private var sourceLanguage = "auto"
+    @AppStorage(TitleTranslationKeys.autoTranslate) private var autoTranslate = false
 
     @State private var showClearConfirm = false
+    @State private var languageStatuses: [String: LanguagePackState] = [:]
+
+    /// The settings page's own copy of the framework's language-pack
+    /// status, so the view doesn't have to store the iOS 18 type.
+    enum LanguagePackState {
+        case unknown
+        case installed
+        case supported
+        case unsupported
+    }
+
+    private struct DownloadableLanguage: Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+
+    private static let downloadableLanguages: [DownloadableLanguage] = [
+        DownloadableLanguage(code: "ja", name: "日语"),
+        DownloadableLanguage(code: "en", name: "英语"),
+        DownloadableLanguage(code: "ko", name: "韩语")
+    ]
 
     var body: some View {
         List {
@@ -486,8 +904,55 @@ struct TitleTranslationSettingsView: View {
                         Text("AI Horde（匿名）").tag("horde")
                     }
                 }
+
+                if engine == "system" {
+                    Picker("源语言", selection: $sourceLanguage) {
+                        Text("自动检测").tag("auto")
+                        Text("日语").tag("ja")
+                        Text("英语").tag("en")
+                        Text("韩语").tag("ko")
+                    }
+                }
             } footer: {
                 Text("点漫画旁边的翻译小按钮，只翻那一本；再点一次切回原文。译名会记住。长按封面选「翻译标题」也可以。")
+            }
+
+            if engine == "system" {
+                Section {
+                    ForEach(Self.downloadableLanguages) { language in
+                        HStack {
+                            Text(language.name)
+                            Spacer()
+                            switch languageStatuses[language.code] ?? .unknown {
+                                case .installed:
+                                    Text("已下载")
+                                        .foregroundStyle(.secondary)
+                                case .supported:
+                                    Button("下载") {
+                                        if #available(iOS 18.0, *) {
+                                            LanguageDownloads.bridge(for: language.code)?.download()
+                                        }
+                                    }
+                                case .unsupported:
+                                    Text("不支持")
+                                        .foregroundStyle(.secondary)
+                                case .unknown:
+                                    Text("…")
+                                        .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("语言包")
+                } footer: {
+                    Text("系统翻译要先下好语言包。自动检测认不出语言时会弹窗让你选，把源语言定死、并在这里下好语言包，就不会再弹。")
+                }
+            }
+
+            Section {
+                Toggle("自动翻译标题", isOn: $autoTranslate)
+            } footer: {
+                Text("打开后，列表里的标题会自动翻译：按标题文字判断语言（带假名按日语、带韩文按韩语、英文字母按英语），判断不出的（纯汉字等）跳过。翻不动的保留原文，不会卡住。")
             }
 
             if engine == "custom" {
@@ -518,11 +983,48 @@ struct TitleTranslationSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("翻译")
+        .background {
+            if #available(iOS 18.0, *) {
+                LanguageDownloadHosts()
+            }
+        }
+        .task(id: engine) {
+            await loadLanguageStatuses()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.languageDownloadFinishedNotification)) { _ in
+            Task {
+                await loadLanguageStatuses()
+            }
+        }
         .confirmationDialog("清除全部译名？", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("清除", role: .destructive) {
                 TitleTranslationStore.shared.clearAll()
             }
             Button("取消", role: .cancel) {}
         }
+    }
+
+    private func loadLanguageStatuses() async {
+        guard engine == "system", #available(iOS 18.0, *) else { return }
+        let availability = LanguageAvailability()
+        let target = Locale.Language(identifier: "zh-Hans")
+        var statuses: [String: LanguagePackState] = [:]
+        for language in Self.downloadableLanguages {
+            let status = await availability.status(
+                from: Locale.Language(identifier: language.code),
+                to: target
+            )
+            switch status {
+                case .installed:
+                    statuses[language.code] = .installed
+                case .supported:
+                    statuses[language.code] = .supported
+                case .unsupported:
+                    statuses[language.code] = .unsupported
+                @unknown default:
+                    statuses[language.code] = .unknown
+            }
+        }
+        languageStatuses = statuses
     }
 }
