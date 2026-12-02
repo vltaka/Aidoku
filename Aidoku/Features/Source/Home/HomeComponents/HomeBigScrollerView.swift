@@ -134,6 +134,11 @@ struct HomeBigScrollerView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }
+                                    // title flush with the cover's top,
+                                    // the description block (image count
+                                    // and date on the wnacg rankings)
+                                    // flush with its bottom (glak)
+                                    Spacer(minLength: 0)
                                     if let description = entry.description {
                                         Text(description)
                                             .foregroundStyle(.secondary)
@@ -141,10 +146,8 @@ struct HomeBigScrollerView: View {
                                             .lineLimit(3)
                                             .multilineTextAlignment(.leading)
                                     }
-                                    Spacer()
                                 }
-                                .padding(.vertical, 8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                             }
                             .frame(height: coverHeight)
                             .padding(.bottom, hasTags ? 16 : 0)
