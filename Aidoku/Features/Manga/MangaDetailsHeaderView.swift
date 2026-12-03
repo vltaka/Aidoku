@@ -189,29 +189,24 @@ struct MangaDetailsHeaderView: View {
                                 label
                             }
                             .buttonStyle(.borderless)
-                            .contextMenu {
-                                FavoriteNameMenuItems(
+                            .favoriteNameMenu(
+                                items: FavoriteNameMenuItems(
                                     kind: .author,
                                     sourceKey: manga.sourceKey,
                                     name: authors.first ?? ""
-                                )
-                            } preview: {
-                                // without an explicit preview the system
-                                // snapshots the whole header row of the
-                                // list and the menu lands in a corner
-                                label
-                            }
+                                ),
+                                preview: { label }
+                            )
                         } else {
                             label
-                                .contextMenu {
-                                    FavoriteNameMenuItems(
+                                .favoriteNameMenu(
+                                    items: FavoriteNameMenuItems(
                                         kind: .author,
                                         sourceKey: manga.sourceKey,
                                         name: authors.first ?? ""
-                                    )
-                                } preview: {
-                                    label
-                                }
+                                    ),
+                                    preview: { label }
+                                )
                         }
                     }
 
@@ -459,18 +454,16 @@ struct MangaDetailsHeaderView: View {
                             } label: {
                                 label
                             }
-                            .contextMenu {
-                                FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
-                            } preview: {
-                                TagView(text: displayTag)
-                            }
+                            .favoriteNameMenu(
+                                items: FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag),
+                                preview: { TagView(text: displayTag) }
+                            )
                         } else {
                             label
-                                .contextMenu {
-                                    FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
-                                } preview: {
-                                    TagView(text: displayTag)
-                                }
+                                .favoriteNameMenu(
+                                    items: FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag),
+                                    preview: { TagView(text: displayTag) }
+                                )
                         }
                     }
                 }
@@ -579,6 +572,32 @@ struct LabelView: View {
             return .system(size: fontSize)
         }
         return .caption2
+    }
+}
+
+private extension View {
+    /// The favorite/translate menu for an author name or a tag. On
+    /// iOS 16+ the menu gets a compact preview (the name itself) —
+    /// without one the system snapshots the whole header row of the
+    /// details list and the menu lands in a corner. The preview API
+    /// needs iOS 16 while the app still targets iOS 15, so older
+    /// systems get the plain menu.
+    @ViewBuilder
+    func favoriteNameMenu<Preview: View>(
+        items: FavoriteNameMenuItems,
+        @ViewBuilder preview: () -> Preview
+    ) -> some View {
+        if #available(iOS 16.0, *) {
+            contextMenu {
+                items
+            } preview: {
+                preview()
+            }
+        } else {
+            contextMenu {
+                items
+            }
+        }
     }
 }
 
