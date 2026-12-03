@@ -195,6 +195,11 @@ struct MangaDetailsHeaderView: View {
                                     sourceKey: manga.sourceKey,
                                     name: authors.first ?? ""
                                 )
+                            } preview: {
+                                // without an explicit preview the system
+                                // snapshots the whole header row of the
+                                // list and the menu lands in a corner
+                                label
                             }
                         } else {
                             label
@@ -204,6 +209,8 @@ struct MangaDetailsHeaderView: View {
                                         sourceKey: manga.sourceKey,
                                         name: authors.first ?? ""
                                     )
+                                } preview: {
+                                    label
                                 }
                         }
                     }
@@ -438,9 +445,8 @@ struct MangaDetailsHeaderView: View {
                         // shown translated when a name translation is
                         // stored; the long-press menu (favorite /
                         // translate) works on the original tag (glak)
-                        let label = TagView(
-                            text: nameStore.displayName(kind: .tag, sourceKey: manga.sourceKey, name: tag)
-                        )
+                        let displayTag = nameStore.displayName(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                        let label = TagView(text: displayTag)
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
@@ -455,11 +461,15 @@ struct MangaDetailsHeaderView: View {
                             }
                             .contextMenu {
                                 FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                            } preview: {
+                                TagView(text: displayTag)
                             }
                         } else {
                             label
                                 .contextMenu {
                                     FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                                } preview: {
+                                    TagView(text: displayTag)
                                 }
                         }
                     }

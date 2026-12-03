@@ -5,12 +5,12 @@
 //  Favorited authors and tags (glak). Layout, top to bottom: a row of
 //  favorited authors (sideways scroll, expandable), a row of favorited
 //  tags (same), the search page's filter bar, and a results area. The
-//  two rows are always fully shown; the filters govern the results:
-//  tapping an author or tag shows its content only while the filters
-//  let it through — above all, its source has to be picked in the
-//  source filter, otherwise there is no content. Results are laid out
-//  by the global appearance settings (the source home's grid view).
-//  A manage mode (toolbar) selects entries for deletion.
+//  two rows are always fully shown; the filters govern the results the
+//  way the search page works: the picked sources are the ones searched
+//  for the tapped name — one picked source shows its results as a grid
+//  (laid out by the global appearance settings), several picked
+//  sources group their results per source, and no picked source means
+//  no content. A manage mode (toolbar) selects entries for deletion.
 //
 
 import AidokuRunner
@@ -29,14 +29,20 @@ struct FavoritesView: View {
     @State private var tagsExpanded = false
 
     @State private var selection: FavoriteStore.Item?
-    @State private var resultSource: AidokuRunner.Source?
-    @State private var resultEntries: [AidokuRunner.Manga] = []
-    @State private var resultPage = 1
-    @State private var resultHasNextPage = false
+    @State private var resultGroups: [ResultGroup] = []
     @State private var resultLoading = false
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
+
+    private struct ResultGroup: Identifiable {
+        let source: AidokuRunner.Source
+        var entries: [AidokuRunner.Manga] = []
+        var page: Int = 1
+        var hasNextPage: Bool = false
+
+        var id: String { source.key }
+    }
 
     // MARK: - Rows (never filtered)
 
@@ -52,7 +58,7 @@ struct FavoritesView: View {
             .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
     }
 
-    // MARK: - Result gating by the filters
+    // MARK: - Which sources a favorite is searched in
 
     /// Whether a loaded source passes the header filters. Same semantics
     /// as the search page: included values must match, excluded must not.
@@ -93,19 +99,43 @@ struct FavoritesView: View {
         return true
     }
 
-    /// Content only exists for a favorite while its source is actually
-    /// picked in the source filter — no source picked, no content — and
-    /// the rest of the filters let the source through.
-    private func canShowResults(for item: FavoriteStore.Item) -> Bool {
-        var sourcePicked = false
+    /// The sources the tapped name gets searched in: the ones picked in
+    /// the source filter (none picked, none searched), minus the ones
+    /// the other filters rule out, and only those that can answer the
+    /// query at all — an author search needs author support, a tag
+    /// needs a matching genre filter in that source.
+    private func eligibleSources(for item: FavoriteStore.Item) -> [AidokuRunner.Source] {
+        var picked: [String]?
+        var excluded: Set<String> = []
         for filter in filters {
-            if case let .multiselect(id, included, excluded) = filter, id == "sources" {
-                sourcePicked = included.contains(item.sourceKey) && !excluded.contains(item.sourceKey)
+            if case let .multiselect(id, included, excludedValues) = filter, id == "sources" {
+                picked = included
+                excluded = Set(excludedValues)
             }
         }
-        guard sourcePicked else { return false }
-        guard let source = sources.first(where: { $0.key == item.sourceKey }) else { return false }
-        return sourcePassesFilters(source)
+        guard let picked, !picked.isEmpty else { return [] }
+        return sources.filter { source in
+            guard picked.contains(source.key), !excluded.contains(source.key) else { return false }
+            guard sourcePassesFilters(source) else { return false }
+            switch item.kind {
+                case .author:
+                    return source.supportsAuthorSearch
+                case .tag:
+                    return source.matchingGenreFilter(for: item.name) != nil
+            }
+        }
+    }
+
+    private static func fetch(source: AidokuRunner.Source, item: FavoriteStore.Item, page: Int) async -> AidokuRunner.MangaPageResult? {
+        switch item.kind {
+            case .author:
+                return try? await source.getSearchMangaList(query: nil, page: page, filters: [
+                    .text(id: "author", value: item.name)
+                ])
+            case .tag:
+                guard let filter = source.matchingGenreFilter(for: item.name) else { return nil }
+                return try? await source.getSearchMangaList(query: nil, page: page, filters: [filter])
+        }
     }
 
     // MARK: - Body
@@ -356,97 +386,135 @@ struct FavoritesView: View {
 
     @ViewBuilder
     private func resultsSection(containerWidth: CGFloat) -> some View {
-        if resultLoading && resultEntries.isEmpty {
+        if resultLoading && resultGroups.isEmpty {
             HStack {
                 Spacer()
                 ProgressView()
                 Spacer()
             }
             .padding(.top, 24)
-        } else if let resultSource, !resultEntries.isEmpty {
+        } else if resultGroups.count == 1, let group = resultGroups.first {
+            // one source searched: the plain grid, as before
             HomeGridView(
-                source: resultSource,
-                entries: resultEntries,
+                source: group.source,
+                entries: group.entries,
                 containerWidth: containerWidth,
-                loadMore: resultHasNextPage ? { await loadResults(reset: false) } : nil
+                loadMore: group.hasNextPage ? { await loadMore(groupId: group.id) } : nil
             )
+        } else if resultGroups.count > 1 {
+            // several sources searched: a headed grid per source, like
+            // the search page groups its results
+            VStack(alignment: .leading, spacing: 20) {
+                ForEach(resultGroups) { group in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(group.source.name)
+                            .font(.headline)
+                            .padding(.horizontal, 20)
+                        HomeGridView(
+                            source: group.source,
+                            entries: group.entries,
+                            containerWidth: containerWidth,
+                            loadMore: group.hasNextPage ? { await loadMore(groupId: group.id) } : nil
+                        )
+                    }
+                }
+            }
         }
     }
 
     private func clearSelection() {
         selection = nil
-        resultEntries = []
-        resultSource = nil
-        resultHasNextPage = false
+        resultGroups = []
     }
 
     private func select(_ item: FavoriteStore.Item) {
         selection = item
-        resultEntries = []
-        resultSource = nil
-        resultPage = 1
-        resultHasNextPage = false
-        guard canShowResults(for: item) else { return }
+        resultGroups = []
+        guard !eligibleSources(for: item).isEmpty else { return }
         Task {
-            await loadResults(reset: true)
+            await loadResults()
         }
     }
 
     /// After the filters change, the selected favorite's content follows
-    /// them: allowed again reloads it, blocked empties the results area
-    /// (the rows and the selection stay).
+    /// them: a changed set of searched sources reloads it, an emptied
+    /// set clears the results (the rows and the selection stay).
     private func refreshResultsForFilters() {
         guard let selection else { return }
-        if canShowResults(for: selection) {
-            if resultEntries.isEmpty && !resultLoading {
-                Task {
-                    await loadResults(reset: true)
-                }
+        let eligibleKeys = eligibleSources(for: selection).map { $0.key }
+        if eligibleKeys.isEmpty {
+            resultGroups = []
+            return
+        }
+        if resultGroups.map({ $0.source.key }) != eligibleKeys {
+            Task {
+                await loadResults()
             }
-        } else {
-            resultEntries = []
-            resultSource = nil
-            resultHasNextPage = false
         }
     }
 
-    private func loadResults(reset: Bool) async {
+    private func loadResults() async {
         guard let selection else { return }
-        if reset {
-            resultLoading = true
+        let eligible = eligibleSources(for: selection)
+        guard !eligible.isEmpty else {
+            resultGroups = []
+            return
         }
-        defer {
-            if reset {
-                resultLoading = false
-            }
-        }
-        guard let source = await SourceManager.shared.source(for: selection.sourceKey) else { return }
-        let page = reset ? 1 : resultPage + 1
-        let result: AidokuRunner.MangaPageResult?
-        switch selection.kind {
-            case .author:
-                result = try? await source.getSearchMangaList(query: nil, page: page, filters: [
-                    .text(id: "author", value: selection.name)
-                ])
-            case .tag:
-                if let filter = source.matchingGenreFilter(for: selection.name) {
-                    result = try? await source.getSearchMangaList(query: nil, page: page, filters: [filter])
-                } else {
-                    result = nil
+        resultLoading = true
+        defer { resultLoading = false }
+
+        // sources freeze if too many are queried at once (the search
+        // page caps at three), so go in small batches
+        var groups: [ResultGroup] = []
+        var index = 0
+        while index < eligible.count {
+            let chunk = Array(eligible[index ..< min(index + 3, eligible.count)])
+            let fetched: [(String, AidokuRunner.MangaPageResult?)] = await withTaskGroup(
+                of: (String, AidokuRunner.MangaPageResult?).self
+            ) { group in
+                for source in chunk {
+                    group.addTask {
+                        (source.key, await Self.fetch(source: source, item: selection, page: 1))
+                    }
                 }
+                var collected: [(String, AidokuRunner.MangaPageResult?)] = []
+                for await pair in group {
+                    collected.append(pair)
+                }
+                return collected
+            }
+            for source in chunk {
+                if let result = fetched.first(where: { $0.0 == source.key })?.1, !result.entries.isEmpty {
+                    groups.append(ResultGroup(
+                        source: source,
+                        entries: result.entries,
+                        page: 1,
+                        hasNextPage: result.hasNextPage
+                    ))
+                }
+            }
+            index += 3
         }
-        guard let result else { return }
+
         // the user may have tapped another favorite while this loaded
         guard self.selection == selection else { return }
-        resultSource = source
-        resultPage = page
-        resultHasNextPage = result.hasNextPage
-        if reset {
-            resultEntries = result.entries
-        } else {
-            let known = Set(resultEntries.map { $0.identifier })
-            resultEntries += result.entries.filter { !known.contains($0.identifier) }
-        }
+        resultGroups = groups
+    }
+
+    private func loadMore(groupId: String) async {
+        guard
+            let selection,
+            let index = resultGroups.firstIndex(where: { $0.id == groupId }),
+            resultGroups[index].hasNextPage
+        else { return }
+        let group = resultGroups[index]
+        let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1)
+        guard let result, self.selection == selection else { return }
+        guard let newIndex = resultGroups.firstIndex(where: { $0.id == groupId }) else { return }
+        let known = Set(resultGroups[newIndex].entries.map { $0.identifier })
+        resultGroups[newIndex].entries += result.entries.filter { !known.contains($0.identifier) }
+        resultGroups[newIndex].page = group.page + 1
+        resultGroups[newIndex].hasNextPage = result.hasNextPage
     }
 
     // MARK: - Sources & filter definitions
