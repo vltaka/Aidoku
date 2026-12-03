@@ -99,6 +99,7 @@ struct ReaderSettingsView: View {
                             Text("\(Int(menuTapPercent))%")
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            Text(NSLocalizedString("MENU_TAP_AREA_FOLLOWS_IMAGE"))
                             Toggle("", isOn: $menuTapFollowsImage)
                                 .labelsHidden()
                                 .onChange(of: menuTapFollowsImage) { newValue in
@@ -107,7 +108,6 @@ struct ReaderSettingsView: View {
                                         forKey: ReaderSettings.MenuTapArea.followsImageKey
                                     )
                                 }
-                            Text(NSLocalizedString("MENU_TAP_AREA_FOLLOWS_IMAGE"))
                         }
                         Slider(value: $menuTapPercent, in: 10...100, step: 2)
                             .onChange(of: menuTapPercent) { newValue in

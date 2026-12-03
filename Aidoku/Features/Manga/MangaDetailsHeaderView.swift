@@ -156,13 +156,21 @@ struct MangaDetailsHeaderView: View {
                     .padding(.bottom, 4)
 
                     if let authors = manga.authors, !authors.isEmpty {
+                        // long-press favorites the (first) author, with a
+                        // heart popping up on the name as confirmation
+                        // (glak). text selection is dropped from this
+                        // label: its long-press would fight the gesture
                         let label = Text(authors.joined(separator: ", "))
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
                             .font(.callout)
                             .padding(.bottom, 6)
-                            .textSelection(.enabled)
                             .transition(.opacity)
+                            .favoriteBurst(
+                                kind: .author,
+                                sourceKey: manga.sourceKey,
+                                name: authors.first ?? ""
+                            )
 
                         if let source, source.supportsAuthorSearch {
                             Button {
@@ -412,7 +420,10 @@ struct MangaDetailsHeaderView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(manga.tags ?? [], id: \.self) { tag in
+                        // long-press favorites the tag, with a heart
+                        // popping up on it as confirmation (glak)
                         let label = TagView(text: tag)
+                            .favoriteBurst(kind: .tag, sourceKey: manga.sourceKey, name: tag)
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
@@ -548,7 +559,6 @@ private struct TagView: View {
             .font(.footnote)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .textSelection(.enabled)
             .background(Color(UIColor.tertiarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 100))
     }

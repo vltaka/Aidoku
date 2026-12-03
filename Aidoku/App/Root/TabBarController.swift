@@ -110,6 +110,14 @@ class TabBarController: UITabBarController {
         let historyViewController = NavigationController(rootViewController: historyHostingController)
         historyNavigationController = historyViewController
 
+        // favorites tab (glak): favorited authors and tags, between
+        // browse and history
+        let favoritesPath = NavigationCoordinator(rootViewController: nil)
+        let favoritesHostingController = UIHostingController(rootView: FavoritesView()
+            .environmentObject(favoritesPath))
+        favoritesPath.rootViewController = favoritesHostingController
+        let favoritesViewController = NavigationController(rootViewController: favoritesHostingController)
+
         let settingsPath = NavigationCoordinator(rootViewController: nil)
         let settingsViewController: UIViewController
         if #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom != .pad {
@@ -134,6 +142,7 @@ class TabBarController: UITabBarController {
         libraryViewController.navigationBar.prefersLargeTitles = true
         browseViewController.navigationBar.prefersLargeTitles = true
         historyViewController.navigationBar.prefersLargeTitles = true
+        favoritesViewController.navigationBar.prefersLargeTitles = true
         searchViewController.navigationBar.prefersLargeTitles = true
 
         if #available(iOS 26.0, *) {
@@ -157,16 +166,23 @@ class TabBarController: UITabBarController {
                     browseViewController
                 },
                 UITab(
+                    title: NSLocalizedString("FAVORITES"),
+                    image: UIImage(systemName: "heart.fill"),
+                    identifier: "2"
+                ) { _ in
+                    favoritesViewController
+                },
+                UITab(
                     title: NSLocalizedString("HISTORY"),
                     image: UIImage(systemName: "clock.fill"),
-                    identifier: "2"
+                    identifier: "3"
                 ) { _ in
                     historyViewController
                 },
                 UITab(
                     title: NSLocalizedString("SETTINGS"),
                     image: UIImage(systemName: "gear"),
-                    identifier: "3"
+                    identifier: "4"
                 ) { _ in
                     settingsViewController
                 }
@@ -187,22 +203,28 @@ class TabBarController: UITabBarController {
                 image: UIImage(systemName: "globe"),
                 tag: 1
             )
+            favoritesViewController.tabBarItem = UITabBarItem(
+                title: NSLocalizedString("FAVORITES"),
+                image: UIImage(systemName: "heart.fill"),
+                tag: 2
+            )
             historyViewController.tabBarItem = UITabBarItem(
                 tabBarSystemItem: .history,
-                tag: 2
+                tag: 3
             )
             searchViewController.tabBarItem = UITabBarItem(
                 tabBarSystemItem: .search,
-                tag: 3
+                tag: 4
             )
             settingsViewController.tabBarItem = UITabBarItem(
                 title: NSLocalizedString("SETTINGS"),
                 image: UIImage(systemName: "gear"),
-                tag: 4
+                tag: 5
             )
             viewControllers = [
                 libraryViewController,
                 browseViewController,
+                favoritesViewController,
                 historyViewController,
                 searchViewController,
                 settingsViewController

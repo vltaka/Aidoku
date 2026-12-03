@@ -127,6 +127,11 @@
 
 // History
 "HISTORY" = "历史";
+"FAVORITES" = "收藏";
+"AUTHORS" = "作者";
+"TAGS" = "标签";
+"EXPAND" = "展开";
+"COLLAPSE" = "收起";
 "%@_AGO" = "%@前";
 "REMOVE_ALL_MANGA_HISTORY" = "删除所有漫画历史";
 "HISTORY_LOCKED" = "历史已锁定。";

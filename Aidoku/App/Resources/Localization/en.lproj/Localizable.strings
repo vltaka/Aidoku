@@ -403,6 +403,11 @@
 
 // History
 "HISTORY" = "History";
+"FAVORITES" = "Favorites";
+"AUTHORS" = "Authors";
+"TAGS" = "Tags";
+"EXPAND" = "Expand";
+"COLLAPSE" = "Collapse";
 "%@_AGO" = "%@ ago";
 "PAGE_X" = "Page %i";
 "REMOVE_CHAPTER_HISTORY_TEXT" = "This will remove history for this chapter. Are you sure you want to continue?";
