@@ -290,6 +290,17 @@ enum TitleTranslator {
         }
     }
 
+    /// Translates an arbitrary short string (an author name, a tag)
+    /// through the same engine and settings as title translation. An
+    /// engine result identical to the input means it handed the text
+    /// straight back, which counts as no translation.
+    static func translateName(_ text: String) async -> String? {
+        guard !text.isEmpty else { return nil }
+        let result = await translateText(text)
+        guard let result, result != text else { return nil }
+        return result
+    }
+
     static func translateTitle(sourceKey: String, mangaKey: String, title: String, force: Bool = false) {
         let store = TitleTranslationStore.shared
         let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)

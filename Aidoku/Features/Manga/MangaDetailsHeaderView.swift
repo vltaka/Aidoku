@@ -45,6 +45,7 @@ struct MangaDetailsHeaderView: View {
     @EnvironmentObject private var path: NavigationCoordinator
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @ObservedObject private var nameStore = NameTranslationStore.shared
 
     @State private var readButtonText = NSLocalizedString("LOADING_ELLIPSIS")
     @State private var readButtonDisabled = true
@@ -156,21 +157,21 @@ struct MangaDetailsHeaderView: View {
                     .padding(.bottom, 4)
 
                     if let authors = manga.authors, !authors.isEmpty {
-                        // long-press favorites the (first) author, with a
-                        // heart popping up on the name as confirmation
-                        // (glak). text selection is dropped from this
-                        // label: its long-press would fight the gesture
-                        let label = Text(authors.joined(separator: ", "))
+                        // the first author is shown translated when a
+                        // name translation is stored for it; the long-press
+                        // menu (favorite / translate) also acts on the
+                        // first author, like the tap does (glak)
+                        let displayAuthors = authors.enumerated().map { index, author in
+                            index == 0
+                                ? nameStore.displayName(kind: .author, sourceKey: manga.sourceKey, name: author)
+                                : author
+                        }
+                        let label = Text(displayAuthors.joined(separator: ", "))
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
                             .font(.callout)
                             .padding(.bottom, 6)
                             .transition(.opacity)
-                            .favoriteBurst(
-                                kind: .author,
-                                sourceKey: manga.sourceKey,
-                                name: authors.first ?? ""
-                            )
 
                         if let source, source.supportsAuthorSearch {
                             Button {
@@ -188,8 +189,22 @@ struct MangaDetailsHeaderView: View {
                                 label
                             }
                             .buttonStyle(.borderless)
+                            .contextMenu {
+                                FavoriteNameMenuItems(
+                                    kind: .author,
+                                    sourceKey: manga.sourceKey,
+                                    name: authors.first ?? ""
+                                )
+                            }
                         } else {
                             label
+                                .contextMenu {
+                                    FavoriteNameMenuItems(
+                                        kind: .author,
+                                        sourceKey: manga.sourceKey,
+                                        name: authors.first ?? ""
+                                    )
+                                }
                         }
                     }
 
@@ -420,10 +435,12 @@ struct MangaDetailsHeaderView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(manga.tags ?? [], id: \.self) { tag in
-                        // long-press favorites the tag, with a heart
-                        // popping up on it as confirmation (glak)
-                        let label = TagView(text: tag)
-                            .favoriteBurst(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                        // shown translated when a name translation is
+                        // stored; the long-press menu (favorite /
+                        // translate) works on the original tag (glak)
+                        let label = TagView(
+                            text: nameStore.displayName(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                        )
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
@@ -436,8 +453,14 @@ struct MangaDetailsHeaderView: View {
                             } label: {
                                 label
                             }
+                            .contextMenu {
+                                FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                            }
                         } else {
                             label
+                                .contextMenu {
+                                    FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag)
+                                }
                         }
                     }
                 }

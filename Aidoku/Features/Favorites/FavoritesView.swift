@@ -4,11 +4,13 @@
 //
 //  Favorited authors and tags (glak). Layout, top to bottom: a row of
 //  favorited authors (sideways scroll, expandable), a row of favorited
-//  tags (same), the search page's filter bar (the source picked there is
-//  the page's source switch), and a results area that stays empty until
-//  an author or tag is tapped — then it shows that author's works or the
-//  manga carrying that tag, laid out by the global appearance settings
-//  (it reuses the source home's grid view).
+//  tags (same), the search page's filter bar, and a results area. The
+//  two rows are always fully shown; the filters govern the results:
+//  tapping an author or tag shows its content only while the filters
+//  let it through — above all, its source has to be picked in the
+//  source filter, otherwise there is no content. Results are laid out
+//  by the global appearance settings (the source home's grid view).
+//  A manage mode (toolbar) selects entries for deletion.
 //
 
 import AidokuRunner
@@ -16,6 +18,7 @@ import SwiftUI
 
 struct FavoritesView: View {
     @ObservedObject private var store = FavoriteStore.shared
+    @ObservedObject private var nameStore = NameTranslationStore.shared
     @EnvironmentObject private var path: NavigationCoordinator
 
     @State private var sources: [AidokuRunner.Source] = []
@@ -32,7 +35,24 @@ struct FavoritesView: View {
     @State private var resultHasNextPage = false
     @State private var resultLoading = false
 
-    // MARK: - Filtering
+    @State private var managing = false
+    @State private var manageSelection: Set<FavoriteStore.Item> = []
+
+    // MARK: - Rows (never filtered)
+
+    private var allAuthors: [FavoriteStore.Item] {
+        store.items
+            .filter { $0.kind == .author }
+            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+    }
+
+    private var allTags: [FavoriteStore.Item] {
+        store.items
+            .filter { $0.kind == .tag }
+            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: - Result gating by the filters
 
     /// Whether a loaded source passes the header filters. Same semantics
     /// as the search page: included values must match, excluded must not.
@@ -73,25 +93,19 @@ struct FavoritesView: View {
         return true
     }
 
-    private func itemIsVisible(_ item: FavoriteStore.Item) -> Bool {
-        guard let source = sources.first(where: { $0.key == item.sourceKey }) else {
-            // a favorite whose source is gone (or not loaded yet) only
-            // shows when nothing is being filtered out
-            return filters.isEmpty
+    /// Content only exists for a favorite while its source is actually
+    /// picked in the source filter — no source picked, no content — and
+    /// the rest of the filters let the source through.
+    private func canShowResults(for item: FavoriteStore.Item) -> Bool {
+        var sourcePicked = false
+        for filter in filters {
+            if case let .multiselect(id, included, excluded) = filter, id == "sources" {
+                sourcePicked = included.contains(item.sourceKey) && !excluded.contains(item.sourceKey)
+            }
         }
+        guard sourcePicked else { return false }
+        guard let source = sources.first(where: { $0.key == item.sourceKey }) else { return false }
         return sourcePassesFilters(source)
-    }
-
-    private var visibleAuthors: [FavoriteStore.Item] {
-        store.items
-            .filter { $0.kind == .author && itemIsVisible($0) }
-            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
-    }
-
-    private var visibleTags: [FavoriteStore.Item] {
-        store.items
-            .filter { $0.kind == .tag && itemIsVisible($0) }
-            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
     }
 
     // MARK: - Body
@@ -113,20 +127,45 @@ struct FavoritesView: View {
             }
         }
         .navigationTitle(NSLocalizedString("FAVORITES"))
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if managing {
+                    HStack {
+                        Button(role: .destructive) {
+                            deleteManagedSelection()
+                        } label: {
+                            Text(
+                                NSLocalizedString("DELETE") + (manageSelection.isEmpty
+                                    ? ""
+                                    : " \(manageSelection.count)")
+                            )
+                        }
+                        .disabled(manageSelection.isEmpty)
+
+                        Button(NSLocalizedString("DONE")) {
+                            managing = false
+                            manageSelection = []
+                        }
+                    }
+                } else {
+                    Button(NSLocalizedString("MANAGE")) {
+                        managing = true
+                    }
+                }
+            }
+        }
         .task {
             await loadSources()
         }
         .onChange(of: filters) { _ in
-            // the selection may have been filtered out of the rows above
-            if let selection, !itemIsVisible(selection) {
-                clearSelection()
-            }
+            refreshResultsForFilters()
         }
         .onChange(of: store.items) { _ in
             // the selected favorite may have just been removed
             if let selection, !store.items.contains(selection) {
                 clearSelection()
             }
+            manageSelection.formIntersection(Set(store.items))
         }
     }
 
@@ -159,12 +198,12 @@ struct FavoritesView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionHeader(
                 title: NSLocalizedString("AUTHORS"),
-                expandable: visibleAuthors.count > 5,
+                expandable: allAuthors.count > 5,
                 expanded: $authorsExpanded
             )
             if authorsExpanded {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 16) {
-                    ForEach(visibleAuthors) { item in
+                    ForEach(allAuthors) { item in
                         authorChip(item)
                     }
                 }
@@ -172,7 +211,7 @@ struct FavoritesView: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 16) {
-                        ForEach(visibleAuthors) { item in
+                        ForEach(allAuthors) { item in
                             authorChip(item)
                         }
                     }
@@ -184,46 +223,51 @@ struct FavoritesView: View {
 
     private func authorChip(_ item: FavoriteStore.Item) -> some View {
         let selected = selection == item
+        let displayName = nameStore.displayName(kind: .author, sourceKey: item.sourceKey, name: item.name)
         return Button {
-            select(item)
+            tap(item)
         } label: {
             VStack(spacing: 5) {
                 ZStack {
                     Circle()
                         .fill(Self.color(for: item.name))
                         .frame(width: 52, height: 52)
-                    Text(String(item.name.prefix(1)).uppercased())
+                    Text(String(displayName.prefix(1)).uppercased())
                         .font(.title3)
                         .fontWeight(.semibold)
                         .foregroundStyle(.white)
                 }
                 .overlay {
-                    if selected {
+                    if selected && !managing {
                         Circle()
                             .strokeBorder(Color.accentColor, lineWidth: 2.5)
                     }
                 }
-                Text(item.name)
+                .overlay(alignment: .topTrailing) {
+                    if managing {
+                        manageCheckmark(item)
+                    }
+                }
+                Text(displayName)
                     .font(.caption)
                     .lineLimit(1)
-                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                    .foregroundStyle(selected && !managing ? Color.accentColor : Color.primary)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .favoriteBurst(kind: .author, sourceKey: item.sourceKey, name: item.name)
     }
 
     private var tagsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionHeader(
                 title: NSLocalizedString("TAGS"),
-                expandable: visibleTags.count > 6,
+                expandable: allTags.count > 6,
                 expanded: $tagsExpanded
             )
             if tagsExpanded {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 10)], spacing: 10) {
-                    ForEach(visibleTags) { item in
+                    ForEach(allTags) { item in
                         tagChip(item)
                     }
                 }
@@ -231,7 +275,7 @@ struct FavoritesView: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(visibleTags) { item in
+                        ForEach(allTags) { item in
                             tagChip(item)
                         }
                     }
@@ -243,20 +287,38 @@ struct FavoritesView: View {
 
     private func tagChip(_ item: FavoriteStore.Item) -> some View {
         let selected = selection == item
+        let displayName = nameStore.displayName(kind: .tag, sourceKey: item.sourceKey, name: item.name)
         return Button {
-            select(item)
+            tap(item)
         } label: {
-            Text(item.name)
-                .lineLimit(1)
-                .font(.footnote)
-                .foregroundStyle(selected ? Color.white : Color.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(selected ? Color.accentColor : Color(UIColor.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 100))
+            HStack(spacing: 5) {
+                if managing {
+                    manageCheckmark(item)
+                }
+                Text(displayName)
+                    .lineLimit(1)
+                    .font(.footnote)
+            }
+            .foregroundStyle(selected && !managing ? Color.white : Color.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(selected && !managing ? Color.accentColor : Color(UIColor.tertiarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 100))
+            .overlay {
+                if managing && manageSelection.contains(item) {
+                    RoundedRectangle(cornerRadius: 100)
+                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                }
+            }
         }
         .buttonStyle(.plain)
-        .favoriteBurst(kind: .tag, sourceKey: item.sourceKey, name: item.name)
+    }
+
+    private func manageCheckmark(_ item: FavoriteStore.Item) -> some View {
+        Image(systemName: manageSelection.contains(item) ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 18))
+            .foregroundStyle(manageSelection.contains(item) ? Color.accentColor : Color.secondary)
+            .background(Circle().fill(Color(UIColor.systemBackground)))
     }
 
     /// A stable color per name (String.hashValue changes per launch, so
@@ -267,6 +329,27 @@ struct FavoritesView: View {
             hash = hash &* 33 &+ UInt64(scalar.value)
         }
         return Color(hue: Double(hash % 360) / 360.0, saturation: 0.45, brightness: 0.62)
+    }
+
+    // MARK: - Selection & manage mode
+
+    private func tap(_ item: FavoriteStore.Item) {
+        if managing {
+            if manageSelection.contains(item) {
+                manageSelection.remove(item)
+            } else {
+                manageSelection.insert(item)
+            }
+        } else {
+            select(item)
+        }
+    }
+
+    private func deleteManagedSelection() {
+        for item in manageSelection {
+            store.remove(item)
+        }
+        manageSelection = []
     }
 
     // MARK: - Results
@@ -303,8 +386,27 @@ struct FavoritesView: View {
         resultSource = nil
         resultPage = 1
         resultHasNextPage = false
+        guard canShowResults(for: item) else { return }
         Task {
             await loadResults(reset: true)
+        }
+    }
+
+    /// After the filters change, the selected favorite's content follows
+    /// them: allowed again reloads it, blocked empties the results area
+    /// (the rows and the selection stay).
+    private func refreshResultsForFilters() {
+        guard let selection else { return }
+        if canShowResults(for: selection) {
+            if resultEntries.isEmpty && !resultLoading {
+                Task {
+                    await loadResults(reset: true)
+                }
+            }
+        } else {
+            resultEntries = []
+            resultSource = nil
+            resultHasNextPage = false
         }
     }
 
@@ -403,5 +505,9 @@ struct FavoritesView: View {
         }
 
         filterDefinitions = definitions
+
+        // sources are known now; a favorite tapped before they loaded
+        // may have content to show after all
+        refreshResultsForFilters()
     }
 }

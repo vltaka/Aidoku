@@ -407,6 +407,7 @@
 "AUTHORS" = "Authors";
 "TAGS" = "Tags";
 "EXPAND" = "Expand";
+"MANAGE" = "Manage";
 "COLLAPSE" = "Collapse";
 "%@_AGO" = "%@ ago";
 "PAGE_X" = "Page %i";

@@ -58,6 +58,10 @@ final class FavoriteStore: ObservableObject {
         return true
     }
 
+    func remove(_ item: Item) {
+        items.removeAll { $0 == item }
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)

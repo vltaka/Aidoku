@@ -131,6 +131,7 @@
 "AUTHORS" = "作者";
 "TAGS" = "标签";
 "EXPAND" = "展开";
+"MANAGE" = "管理";
 "COLLAPSE" = "收起";
 "%@_AGO" = "%@前";
 "REMOVE_ALL_MANGA_HISTORY" = "删除所有漫画历史";
