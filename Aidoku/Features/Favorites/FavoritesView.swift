@@ -5,12 +5,13 @@
 //  Favorited authors and tags (glak). Layout, top to bottom: a row of
 //  favorited authors (sideways scroll, expandable), a row of favorited
 //  tags (same), the search page's filter bar, and a results area. The
-//  two rows are always fully shown; the filters govern the results the
-//  way the search page works: the picked sources are the ones searched
-//  for the tapped name — one picked source shows its results as a grid
-//  (laid out by the global appearance settings), several picked
-//  sources group their results per source, and no picked source means
-//  no content. A manage mode (toolbar) selects entries for deletion.
+//  two rows are always fully shown; the filters govern the results:
+//  the one source picked in the source filter (single pick, mutually
+//  exclusive — glak dropped the search page's multi-source grouping)
+//  is searched for the tapped name and shows its results as a grid
+//  (laid out by the global appearance settings); no picked source
+//  means no content. A manage mode (toolbar) selects entries for
+//  deletion.
 //
 
 import AidokuRunner
@@ -34,6 +35,10 @@ struct FavoritesView: View {
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
+
+    /// the source filter's picked values as of the last filter change,
+    /// so a second pick can replace the first (single pick)
+    @State private var lastPickedSources: [String] = []
 
     private struct ResultGroup: Identifiable {
         let source: AidokuRunner.Source
@@ -188,6 +193,7 @@ struct FavoritesView: View {
             await loadSources()
         }
         .onChange(of: filters) { _ in
+            enforceSingleSource()
             refreshResultsForFilters()
         }
         .onChange(of: store.items) { _ in
@@ -393,32 +399,14 @@ struct FavoritesView: View {
                 Spacer()
             }
             .padding(.top, 24)
-        } else if resultGroups.count == 1, let group = resultGroups.first {
-            // one source searched: the plain grid, as before
+        } else if let group = resultGroups.first {
+            // the one picked source's results as a grid
             HomeGridView(
                 source: group.source,
                 entries: group.entries,
                 containerWidth: containerWidth,
                 loadMore: group.hasNextPage ? { await loadMore(groupId: group.id) } : nil
             )
-        } else if resultGroups.count > 1 {
-            // several sources searched: a headed grid per source, like
-            // the search page groups its results
-            VStack(alignment: .leading, spacing: 20) {
-                ForEach(resultGroups) { group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(group.source.name)
-                            .font(.headline)
-                            .padding(.horizontal, 20)
-                        HomeGridView(
-                            source: group.source,
-                            entries: group.entries,
-                            containerWidth: containerWidth,
-                            loadMore: group.hasNextPage ? { await loadMore(groupId: group.id) } : nil
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -433,6 +421,33 @@ struct FavoritesView: View {
         guard !eligibleSources(for: item).isEmpty else { return }
         Task {
             await loadResults()
+        }
+    }
+
+    /// The source filter is a single pick (glak): when a second source
+    /// gets picked, the new pick replaces the old one instead of
+    /// adding up. Unpicking the only source stays possible (and means
+    /// no content).
+    private func enforceSingleSource() {
+        guard let index = filters.firstIndex(where: { value in
+            if case let .multiselect(id, _, _) = value {
+                return id == "sources"
+            }
+            return false
+        }) else {
+            lastPickedSources = []
+            return
+        }
+        guard case let .multiselect(id, included, excluded) = filters[index] else { return }
+        if included.count > 1 {
+            let added = included.filter { !lastPickedSources.contains($0) }
+            let keep = added.first ?? included.last ?? ""
+            lastPickedSources = [keep]
+            // writing the binding fires onChange again; that pass sees
+            // a single pick and just refreshes the results
+            filters[index] = .multiselect(id: id, included: [keep], excluded: excluded)
+        } else {
+            lastPickedSources = included
         }
     }
 
@@ -564,7 +579,7 @@ struct FavoritesView: View {
                     id: "sources",
                     title: NSLocalizedString("SOURCES"),
                     value: .multiselect(.init(
-                        canExclude: true,
+                        canExclude: false,
                         options: sources.map { $0.name },
                         ids: sources.map { $0.key }
                     ))

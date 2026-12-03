@@ -166,12 +166,15 @@ struct MangaDetailsHeaderView: View {
                                 ? nameStore.displayName(kind: .author, sourceKey: manga.sourceKey, name: author)
                                 : author
                         }
-                        let label = Text(displayAuthors.joined(separator: ", "))
-                            .lineLimit(1)
-                            .foregroundStyle(.secondary)
-                            .font(.callout)
-                            .padding(.bottom, 6)
-                            .transition(.opacity)
+                        let label = NameMenuLabel(
+                            text: displayAuthors.joined(separator: ", "),
+                            style: .author,
+                            kind: .author,
+                            sourceKey: manga.sourceKey,
+                            name: authors.first ?? ""
+                        )
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
 
                         if let source, source.supportsAuthorSearch {
                             Button {
@@ -189,24 +192,8 @@ struct MangaDetailsHeaderView: View {
                                 label
                             }
                             .buttonStyle(.borderless)
-                            .favoriteNameMenu(
-                                items: FavoriteNameMenuItems(
-                                    kind: .author,
-                                    sourceKey: manga.sourceKey,
-                                    name: authors.first ?? ""
-                                ),
-                                preview: { label }
-                            )
                         } else {
                             label
-                                .favoriteNameMenu(
-                                    items: FavoriteNameMenuItems(
-                                        kind: .author,
-                                        sourceKey: manga.sourceKey,
-                                        name: authors.first ?? ""
-                                    ),
-                                    preview: { label }
-                                )
                         }
                     }
 
@@ -441,7 +428,13 @@ struct MangaDetailsHeaderView: View {
                         // stored; the long-press menu (favorite /
                         // translate) works on the original tag (glak)
                         let displayTag = nameStore.displayName(kind: .tag, sourceKey: manga.sourceKey, name: tag)
-                        let label = TagView(text: displayTag)
+                        let label = NameMenuLabel(
+                            text: displayTag,
+                            style: .tag,
+                            kind: .tag,
+                            sourceKey: manga.sourceKey,
+                            name: tag
+                        )
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
@@ -454,16 +447,8 @@ struct MangaDetailsHeaderView: View {
                             } label: {
                                 label
                             }
-                            .favoriteNameMenu(
-                                items: FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag),
-                                preview: { TagView(text: displayTag) }
-                            )
                         } else {
                             label
-                                .favoriteNameMenu(
-                                    items: FavoriteNameMenuItems(kind: .tag, sourceKey: manga.sourceKey, name: tag),
-                                    preview: { TagView(text: displayTag) }
-                                )
                         }
                     }
                 }
@@ -575,44 +560,197 @@ struct LabelView: View {
     }
 }
 
-private extension View {
-    /// The favorite/translate menu for an author name or a tag. On
-    /// iOS 16+ the menu gets a compact preview (the name itself) —
-    /// without one the system snapshots the whole header row of the
-    /// details list and the menu lands in a corner. The preview API
-    /// needs iOS 16 while the app still targets iOS 15, so older
-    /// systems get the plain menu.
-    @ViewBuilder
-    func favoriteNameMenu<Preview: View>(
-        items: FavoriteNameMenuItems,
-        @ViewBuilder preview: () -> Preview
-    ) -> some View {
-        if #available(iOS 16.0, *) {
-            contextMenu {
-                items
-            } preview: {
-                preview()
+/// A name label (the author name, or a tag chip) carrying its own
+/// context menu. SwiftUI's contextMenu inside the details list
+/// anchors to the whole header row — the menu shows up in the middle
+/// of the screen and the row jumps while it is pressed — so the menu
+/// is a UIKit interaction on the label itself, anchored exactly
+/// where the press lands (glak).
+private struct NameMenuLabel: UIViewRepresentable {
+    enum Style {
+        case author
+        case tag
+    }
+
+    let text: String
+    let style: Style
+    let kind: FavoriteStore.Kind
+    let sourceKey: String
+    /// the original name the menu acts on (the label may be showing
+    /// its translation)
+    let name: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(kind: kind, sourceKey: sourceKey, name: name)
+    }
+
+    func makeUIView(context: Context) -> MenuLabel {
+        let label = MenuLabel()
+        label.isUserInteractionEnabled = true
+        label.adjustsFontForContentSizeCategory = true
+        label.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+        apply(to: label)
+        return label
+    }
+
+    func updateUIView(_ uiView: MenuLabel, context: Context) {
+        context.coordinator.kind = kind
+        context.coordinator.sourceKey = sourceKey
+        context.coordinator.name = name
+        apply(to: uiView)
+    }
+
+    private func apply(to label: MenuLabel) {
+        label.text = text
+        label.textColor = .secondaryLabel
+        switch style {
+            case .author:
+                label.font = .preferredFont(forTextStyle: .callout)
+                label.backgroundColor = nil
+                label.horizontalInset = 0
+                label.verticalInset = 0
+                label.rounded = false
+            case .tag:
+                label.font = .preferredFont(forTextStyle: .footnote)
+                label.backgroundColor = .tertiarySystemFill
+                label.horizontalInset = 12
+                label.verticalInset = 5
+                label.rounded = true
+        }
+        label.invalidateIntrinsicContentSize()
+        label.setNeedsLayout()
+    }
+
+    final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+        var kind: FavoriteStore.Kind
+        var sourceKey: String
+        var name: String
+
+        init(kind: FavoriteStore.Kind, sourceKey: String, name: String) {
+            self.kind = kind
+            self.sourceKey = sourceKey
+            self.name = name
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            let kind = kind
+            let sourceKey = sourceKey
+            let name = name
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(children: Self.menuActions(kind: kind, sourceKey: sourceKey, name: name))
             }
-        } else {
-            contextMenu {
-                items
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? {
+            guard let view = interaction.view else { return nil }
+            return UITargetedPreview(view: view)
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? {
+            guard let view = interaction.view else { return nil }
+            return UITargetedPreview(view: view)
+        }
+
+        /// The favorite/translate items, built from the name's state
+        /// at the moment the menu opens.
+        private static func menuActions(
+            kind: FavoriteStore.Kind,
+            sourceKey: String,
+            name: String
+        ) -> [UIMenuElement] {
+            let favorites = FavoriteStore.shared
+            let nameStore = NameTranslationStore.shared
+            let key = NameTranslationStore.key(kind: kind, sourceKey: sourceKey, name: name)
+            let isFavorite = favorites.isFavorite(kind: kind, sourceKey: sourceKey, name: name)
+
+            var actions: [UIMenuElement] = [
+                UIAction(
+                    title: isFavorite ? "取消收藏" : "收藏",
+                    image: UIImage(systemName: isFavorite ? "heart.fill" : "heart")
+                ) { _ in
+                    favorites.toggle(kind: kind, sourceKey: sourceKey, name: name)
+                }
+            ]
+
+            if nameStore.inFlight.contains(key) {
+                let translating = UIAction(title: "翻译中…") { _ in }
+                translating.attributes = .disabled
+                actions.append(translating)
+            } else if nameStore.translations[key] != nil && !nameStore.hidden.contains(key) {
+                actions.append(UIAction(
+                    title: "显示原文",
+                    image: UIImage(systemName: "arrow.uturn.backward")
+                ) { _ in
+                    nameStore.showOriginal(kind: kind, sourceKey: sourceKey, name: name)
+                })
+                actions.append(translateAgainAction(nameStore: nameStore, kind: kind, sourceKey: sourceKey, name: name))
+            } else if nameStore.translations[key] != nil {
+                actions.append(UIAction(
+                    title: "显示译名",
+                    image: UIImage(systemName: "character.bubble")
+                ) { _ in
+                    nameStore.showTranslation(kind: kind, sourceKey: sourceKey, name: name)
+                })
+                actions.append(translateAgainAction(nameStore: nameStore, kind: kind, sourceKey: sourceKey, name: name))
+            } else {
+                actions.append(UIAction(
+                    title: "翻译",
+                    image: UIImage(systemName: "character.bubble")
+                ) { _ in
+                    nameStore.translate(kind: kind, sourceKey: sourceKey, name: name)
+                })
+            }
+            return actions
+        }
+
+        private static func translateAgainAction(
+            nameStore: NameTranslationStore,
+            kind: FavoriteStore.Kind,
+            sourceKey: String,
+            name: String
+        ) -> UIAction {
+            UIAction(
+                title: "重新翻译",
+                image: UIImage(systemName: "character.bubble")
+            ) { _ in
+                nameStore.translate(kind: kind, sourceKey: sourceKey, name: name, force: true)
             }
         }
     }
 }
 
-private struct TagView: View {
-    let text: String
+/// A label with text insets, so the tag style can pad its chip
+/// background the way the SwiftUI tag did.
+private final class MenuLabel: UILabel {
+    var horizontalInset: CGFloat = 0
+    var verticalInset: CGFloat = 0
+    var rounded = false
 
-    var body: some View {
-        Text(text)
-            .lineLimit(1)
-            .foregroundStyle(.secondary)
-            .font(.footnote)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(Color(UIColor.tertiarySystemFill))
-            .clipShape(RoundedRectangle(cornerRadius: 100))
+    override var intrinsicContentSize: CGSize {
+        let size = super.intrinsicContentSize
+        return CGSize(
+            width: size.width + horizontalInset * 2,
+            height: size.height + verticalInset * 2
+        )
+    }
+
+    override func drawText(in rect: CGRect) {
+        super.drawText(in: rect.insetBy(dx: horizontalInset, dy: verticalInset))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = rounded ? bounds.height / 2 : 0
+        layer.masksToBounds = rounded
     }
 }
 
