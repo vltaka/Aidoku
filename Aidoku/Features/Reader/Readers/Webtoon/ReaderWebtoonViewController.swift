@@ -457,6 +457,21 @@ extension ReaderWebtoonViewController {
             // restore the anchor against the final bounds, rather than relying on the collection view
             // to have asked for a target offset (it may not, or may ask before the size settles)
             collectionNode.view.layoutIfNeeded()
+
+            // a size change can leave page nodes holding a layout measured for
+            // the previous size (e.g. pillarboxing applied before rotating away
+            // isn't re-applied when rotating back); re-apply it at the new size
+            for section in 0..<collectionNode.numberOfSections {
+                for item in 0..<collectionNode.numberOfItems(inSection: section) {
+                    let indexPath = IndexPath(item: item, section: section)
+                    if let pageNode = collectionNode.nodeForItem(at: indexPath) as? ReaderWebtoonPageNode {
+                        pageNode.refreshPillarboxLayout()
+                    } else {
+                        collectionNode.nodeForItem(at: indexPath)?.setNeedsLayout()
+                    }
+                }
+            }
+
             let offset = layout?.preservedContentOffset() ?? collectionNode.contentOffset
             pendingSizeTransitions -= 1
             if pendingSizeTransitions == 0 {

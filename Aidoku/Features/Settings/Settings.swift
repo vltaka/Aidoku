@@ -637,24 +637,12 @@ extension Settings {
                         requires: "Reader.pillarbox",
                         value: .stepper(.init(minimumValue: 5, maximumValue: 95, stepValue: 5))
                     ),
+                    // one orientation row for both pillarbox modes: only disabled
+                    // when both modes are off
                     .init(
                         key: "Reader.pillarboxOrientation",
                         title: NSLocalizedString("PILLARBOX_ORIENTATION"),
-                        requires: "Reader.pillarbox",
-                        value: .select(.init(
-                            values: ["both", "portrait", "landscape"],
-                            titles: [
-                                NSLocalizedString("BOTH"),
-                                NSLocalizedString("PORTRAIT"),
-                                NSLocalizedString("LANDSCAPE")
-                            ]
-                        ))
-                    ),
-                    // same orientation setting, shown in auto pillarbox mode instead
-                    .init(
-                        key: "Reader.pillarboxOrientation",
-                        title: NSLocalizedString("PILLARBOX_ORIENTATION"),
-                        requires: "Reader.pillarboxAuto",
+                        requiresFalse: "Reader.pillarbox == 0 && Reader.pillarboxAuto == 0",
                         value: .select(.init(
                             values: ["both", "portrait", "landscape"],
                             titles: [

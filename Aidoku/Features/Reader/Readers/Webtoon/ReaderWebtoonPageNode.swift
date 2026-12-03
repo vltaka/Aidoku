@@ -250,7 +250,7 @@ extension ReaderWebtoonPageNode {
     /// nil when it doesn't. Manual mode uses the stored amount; auto mode
     /// derives the fraction from the chapter's image sizes, falling back to
     /// full width until the first page image has been measured.
-    private func pillarboxPercent(maxWidth: CGFloat) -> CGFloat? {
+    func pillarboxPercent(maxWidth: CGFloat) -> CGFloat? {
         guard pillarbox || pillarboxAuto, isPillarboxOrientation() else { return nil }
         if pillarbox {
             return (100 - pillarboxAmount) / 100
@@ -591,6 +591,12 @@ extension ReaderWebtoonPageNode {
     private func clearDisplayedImage() {
         imageNode.reset()
         image = nil
+    }
+
+    /// Re-applies the current pillarbox layout after a size change (e.g.
+    /// rotation) left this node holding a layout measured for the old size.
+    func refreshPillarboxLayout() {
+        transition()
     }
 
     private func transition() {

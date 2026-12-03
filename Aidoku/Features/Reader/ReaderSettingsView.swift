@@ -96,7 +96,7 @@ struct ReaderSettingsView: View {
                             Text("\(Int(menuTapPercent))%")
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $menuTapPercent, in: 10...100, step: 5)
+                        Slider(value: $menuTapPercent, in: 10...100, step: 2)
                             .onChange(of: menuTapPercent) { newValue in
                                 UserDefaults.standard.set(newValue, forKey: ReaderSettings.MenuTapArea.percentKey)
                             }
@@ -593,29 +593,13 @@ extension ReaderSettingsView {
                     value: .stepper(.init(minimumValue: 5, maximumValue: 95, stepValue: 5))
                 )
             )
+            // one orientation row for both pillarbox modes: it applies in either
+            // mode, so it's only disabled when both modes are off
             SettingView(
                 setting: .init(
                     key: "Reader.pillarboxOrientation",
                     title: NSLocalizedString("PILLARBOX_ORIENTATION"),
-                    requires: "Reader.pillarbox",
-                    value: .select(.init(
-                        values: ["both", "portrait", "landscape"],
-                        titles: [
-                            NSLocalizedString("BOTH"),
-                            NSLocalizedString("PORTRAIT"),
-                            NSLocalizedString("LANDSCAPE")
-                        ]
-                    ))
-                )
-            )
-            // the orientation applies to auto pillarboxing too; shown only in that
-            // mode (the row above covers manual mode, and the two modes are
-            // mutually exclusive so they never appear at the same time)
-            SettingView(
-                setting: .init(
-                    key: "Reader.pillarboxOrientation",
-                    title: NSLocalizedString("PILLARBOX_ORIENTATION"),
-                    requires: "Reader.pillarboxAuto",
+                    requiresFalse: "Reader.pillarbox == 0 && Reader.pillarboxAuto == 0",
                     value: .select(.init(
                         values: ["both", "portrait", "landscape"],
                         titles: [
