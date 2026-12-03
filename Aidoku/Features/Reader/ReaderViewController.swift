@@ -1451,6 +1451,12 @@ extension ReaderViewController {
     /// Whether a tap at this point counts for showing or hiding the bars, honoring the menu tap
     /// area setting. The active band is centered horizontally; taps on either side of it don't count.
     private func isMenuToggleTapZone(_ point: CGPoint) -> Bool {
+        // when the tap area follows the image, only taps on a page image itself
+        // count, not taps on the empty space beside a pillarboxed page
+        if ReaderSettings.MenuTapArea.followsImage,
+           let webtoonReader = reader as? ReaderWebtoonViewController {
+            return webtoonReader.isTapOnPageImage(point, in: view)
+        }
         let percent = ReaderSettings.MenuTapArea.currentPercent
         guard percent < 100 else { return true }
         let fraction = CGFloat(percent) / 100

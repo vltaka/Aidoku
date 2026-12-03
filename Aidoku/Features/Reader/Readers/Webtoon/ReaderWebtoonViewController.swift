@@ -482,6 +482,30 @@ extension ReaderWebtoonViewController {
             collectionNode.contentOffset = offset
         }
     }
+
+    /// Whether a tap at this point (in the given view's coordinates) lands on a
+    /// page's displayed image area, as opposed to the empty space beside a
+    /// pillarboxed page. Backs the "menu tap area follows image" setting.
+    func isTapOnPageImage(_ point: CGPoint, in view: UIView) -> Bool {
+        let point = collectionNode.view.convert(point, from: view)
+        guard
+            let indexPath = collectionNode.indexPathForItem(at: point),
+            let frame = collectionNode.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame
+        else { return false }
+
+        let percent: CGFloat?
+        if let pageNode = collectionNode.nodeForItem(at: indexPath) as? ReaderWebtoonPageNode {
+            percent = pageNode.pillarboxPercent(maxWidth: frame.width)
+        } else if let transitionNode = collectionNode.nodeForItem(at: indexPath) as? ReaderWebtoonTransitionNode {
+            percent = transitionNode.pillarboxPercent(maxWidth: frame.width)
+        } else {
+            return false
+        }
+
+        let imageWidth = frame.width * (percent ?? 1)
+        let minX = frame.minX + (frame.width - imageWidth) / 2
+        return point.x >= minX && point.x <= minX + imageWidth
+    }
 }
 
 // MARK: - Context Menu

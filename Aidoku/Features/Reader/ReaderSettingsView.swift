@@ -18,6 +18,7 @@ struct ReaderSettingsView: View {
     @State private var readingMode: ReadingMode?
     @State private var tapZones: DefaultTapZones
     @State private var menuTapPercent: Double
+    @State private var menuTapFollowsImage: Bool
     @State private var lookupGestureLocksQuickActions: Bool
     @State private var lookupGestureLocksDoubleTap: Bool
     @StateObject private var downsampleImages = UserDefaultsBool(key: "Reader.downsampleImages")
@@ -53,6 +54,9 @@ struct ReaderSettingsView: View {
         )
         self._menuTapPercent = State(
             initialValue: ReaderSettings.MenuTapArea.currentPercent
+        )
+        self._menuTapFollowsImage = State(
+            initialValue: ReaderSettings.MenuTapArea.followsImage
         )
         self._lookupGestureLocksQuickActions = State(
             initialValue: Self.lookupGestureLocksQuickActions(chapterLanguage: chapterLanguage)
@@ -90,15 +94,28 @@ struct ReaderSettingsView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(NSLocalizedString("MENU_TAP_AREA"))
-                            Spacer()
                             Text("\(Int(menuTapPercent))%")
                                 .foregroundStyle(.secondary)
+                            Spacer()
+                            Toggle("", isOn: $menuTapFollowsImage)
+                                .labelsHidden()
+                                .onChange(of: menuTapFollowsImage) { newValue in
+                                    UserDefaults.standard.set(
+                                        newValue,
+                                        forKey: ReaderSettings.MenuTapArea.followsImageKey
+                                    )
+                                }
+                            Text(NSLocalizedString("MENU_TAP_AREA_FOLLOWS_IMAGE"))
                         }
                         Slider(value: $menuTapPercent, in: 10...100, step: 2)
                             .onChange(of: menuTapPercent) { newValue in
                                 UserDefaults.standard.set(newValue, forKey: ReaderSettings.MenuTapArea.percentKey)
+                                // dragging the slider takes manual control back
+                                if menuTapFollowsImage {
+                                    menuTapFollowsImage = false
+                                }
                             }
                     }
 

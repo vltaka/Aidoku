@@ -33,5 +33,13 @@ extension ReaderSettings {
         }
 
         static let percentKey = "Reader.menuTapAreaPercent"
+
+        static let followsImageKey = "Reader.menuTapAreaFollowsImage"
+
+        /// When on, the webtoon reader only counts taps that land on a page's
+        /// displayed image area, instead of the percentage band.
+        static var followsImage: Bool {
+            UserDefaults.standard.bool(forKey: followsImageKey)
+        }
     }
 }

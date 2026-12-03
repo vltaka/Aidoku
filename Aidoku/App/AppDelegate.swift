@@ -136,6 +136,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 "Reader.pillarboxAmount": 15,
                 "Reader.pillarboxOrientation": "both",
                 "Reader.pillarboxAuto": false,
+                "Reader.menuTapAreaFollowsImage": false,
                 "Reader.autoScroll": false,
                 "Reader.autoScrollSpeed": 5,
                 "Reader.orientation": "device",
