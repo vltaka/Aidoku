@@ -173,6 +173,7 @@ struct MangaDetailsHeaderView: View {
                             sourceKey: manga.sourceKey,
                             name: authors.first ?? ""
                         )
+                        .fixedSize()
                         .padding(.bottom, 6)
                         .transition(.opacity)
 
@@ -435,6 +436,7 @@ struct MangaDetailsHeaderView: View {
                             sourceKey: manga.sourceKey,
                             name: tag
                         )
+                        .fixedSize()
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
@@ -588,6 +590,13 @@ private struct NameMenuLabel: UIViewRepresentable {
         let label = MenuLabel()
         label.isUserInteractionEnabled = true
         label.adjustsFontForContentSizeCategory = true
+        // keep the label at its text size: left flexible, the header
+        // column stretches it into a full-width slab (which then also
+        // rendered black on device)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .vertical)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
         label.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
         apply(to: label)
         return label
@@ -606,7 +615,7 @@ private struct NameMenuLabel: UIViewRepresentable {
         switch style {
             case .author:
                 label.font = .preferredFont(forTextStyle: .callout)
-                label.backgroundColor = nil
+                label.backgroundColor = .clear
                 label.horizontalInset = 0
                 label.verticalInset = 0
                 label.rounded = false
@@ -709,6 +718,14 @@ private struct NameMenuLabel: UIViewRepresentable {
                     nameStore.translate(kind: kind, sourceKey: sourceKey, name: name)
                 })
             }
+
+            // copy the original name (glak)
+            actions.append(UIAction(
+                title: "复制",
+                image: UIImage(systemName: "doc.on.doc")
+            ) { _ in
+                UIPasteboard.general.string = name
+            })
             return actions
         }
 
