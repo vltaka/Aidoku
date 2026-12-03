@@ -12,23 +12,26 @@ extension ReaderSettings {
         case half
         case twoThirds
 
-        var title: String {
+        /// Width of the active center band as a percentage of the view width.
+        /// Only used to migrate the legacy preset to the free-form percentage.
+        var percent: Double {
             switch self {
-                case .full: NSLocalizedString("TAP_AREA_FULL")
-                case .third: NSLocalizedString("TAP_AREA_THIRD")
-                case .half: NSLocalizedString("TAP_AREA_HALF")
-                case .twoThirds: NSLocalizedString("TAP_AREA_TWO_THIRDS")
+                case .full: 100
+                case .third: 35
+                case .half: 50
+                case .twoThirds: 65
             }
         }
 
-        /// Width of the active center band as a fraction of the view width, or nil when taps anywhere count.
-        var centerFraction: CGFloat? {
-            switch self {
-                case .full: nil
-                case .third: 1.0 / 3.0
-                case .half: 1.0 / 2.0
-                case .twoThirds: 2.0 / 3.0
+        /// The free-form percentage stored under `percentKey` when the user has
+        /// set one, otherwise the percentage equivalent of the legacy preset.
+        static var currentPercent: Double {
+            if let stored = UserDefaults.standard.object(forKey: percentKey) as? Double {
+                return min(100, max(10, stored))
             }
+            return AppSettings.reader.menuTapArea.get().percent
         }
+
+        static let percentKey = "Reader.menuTapAreaPercent"
     }
 }

@@ -318,6 +318,7 @@
 "ALL_CHAPTERS_READ" = "所有章节已读";
 "DEFAULT_READING_MODE" = "默认阅读模式";
 "PILLARBOX_AMOUNT" = "填充比例";
+"PILLARBOX_AUTO" = "自动填充";
 "BOTH" = "全部";
 "PILLARBOX" = "黑边";
 "PILLARBOX_ORIENTATION" = "填充方向";

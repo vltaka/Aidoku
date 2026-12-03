@@ -26,6 +26,9 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         didSet {
             guard let image, image.size.width > 0 else { return }
             ratio = image.size.height / image.size.width
+            if pillarboxAuto {
+                pillarboxLayoutState.recordAutoPixelWidth(image.size.width * image.scale)
+            }
         }
     }
     var text: String?
@@ -59,6 +62,7 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
     var pillarbox = UserDefaults.standard.bool(forKey: "Reader.pillarbox")
     var pillarboxAmount = CGFloat(UserDefaults.standard.double(forKey: "Reader.pillarboxAmount"))
     var pillarboxOrientation = UserDefaults.standard.string(forKey: "Reader.pillarboxOrientation")
+    var pillarboxAuto = UserDefaults.standard.bool(forKey: "Reader.pillarboxAuto")
 
     static let defaultRatio: CGFloat = 1.435
 
@@ -112,6 +116,18 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         addObserver(forName: "Reader.pillarboxOrientation") { [weak self] notification in
             self?.pillarboxOrientation = notification.object as? String ?? "both"
             self?.transition()
+        }
+        addObserver(forName: "Reader.pillarboxAuto") { [weak self] notification in
+            guard let self else { return }
+            pillarboxAuto = notification.object as? Bool ?? false
+            if pillarboxAuto, let image, image.size.width > 0 {
+                pillarboxLayoutState.recordAutoPixelWidth(image.size.width * image.scale)
+            }
+            transition()
+        }
+        addObserver(forName: ReaderPillarboxLayoutState.autoPercentDidChange) { [weak self] _ in
+            guard let self, pillarboxAuto else { return }
+            transition()
         }
         addObserver(forName: UIApplication.didReceiveMemoryWarningNotification.rawValue) { [weak self] _ in
             self?.handleMemoryWarning()
@@ -230,10 +246,23 @@ extension ReaderWebtoonPageNode {
             || (pillarboxOrientation == "landscape" && !pillarboxLayoutState.isPortrait)
     }
 
+    /// The width fraction pages are displayed at when pillarboxing applies, or
+    /// nil when it doesn't. Manual mode uses the stored amount; auto mode
+    /// derives the fraction from the chapter's image sizes, falling back to
+    /// full width until the first page image has been measured.
+    private func pillarboxPercent(maxWidth: CGFloat) -> CGFloat? {
+        guard pillarbox || pillarboxAuto, isPillarboxOrientation() else { return nil }
+        if pillarbox {
+            return (100 - pillarboxAmount) / 100
+        }
+        return pillarboxLayoutState.autoPercent(
+            containerPixelWidth: maxWidth * UIScreen.main.scale
+        ) ?? 1
+    }
+
     override func layoutSpecThatFits(_ constrainedSize: ASSizeRange) -> ASLayoutSpec {
         if let image {
-            if pillarbox && isPillarboxOrientation() {
-                let percent = (100 - pillarboxAmount) / 100
+            if let percent = pillarboxPercent(maxWidth: constrainedSize.max.width) {
                 let height = getPillarboxHeight(percent: percent, maxWidth: constrainedSize.max.width)
 
                 imageNode.style.width = ASDimensionMakeWithFraction(percent)
@@ -254,8 +283,7 @@ extension ReaderWebtoonPageNode {
             }
         } else if text != nil {
             // todo: the text node should probably adjust its size based on the text
-            if pillarbox && isPillarboxOrientation() {
-                let percent = (100 - pillarboxAmount) / 100
+            if let percent = pillarboxPercent(maxWidth: constrainedSize.max.width) {
                 let ratio = percent * (ratio ?? Self.defaultRatio)
 
                 return ASRatioLayoutSpec(
@@ -269,8 +297,7 @@ extension ReaderWebtoonPageNode {
                 )
             }
         } else {
-            if pillarbox && isPillarboxOrientation() {
-                let percent = (100 - pillarboxAmount) / 100
+            if let percent = pillarboxPercent(maxWidth: constrainedSize.max.width) {
                 let ratio = percent * (ratio ?? Self.defaultRatio)
 
                 return ASRatioLayoutSpec(

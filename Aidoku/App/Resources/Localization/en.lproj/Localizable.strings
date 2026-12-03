@@ -846,6 +846,7 @@
 "DEFAULT_READING_MODE" = "Default Reading Mode";
 "PILLARBOX" = "Pillarbox";
 "PILLARBOX_AMOUNT" = "Pillarbox Amount";
+"PILLARBOX_AUTO" = "Auto Fill";
 "PILLARBOX_ORIENTATION" = "Pillarbox Orientation";
 "PILLARBOX_ORIENTATION_INFO" = "Pillarbox Orientation determines which orientations pillarboxing should be enabled for.";
 "AUTO_SCROLL" = "Auto Scroll";

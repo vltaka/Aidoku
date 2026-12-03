@@ -627,6 +627,11 @@ extension Settings {
                         value: .toggle(.init())
                     ),
                     .init(
+                        key: "Reader.pillarboxAuto",
+                        title: NSLocalizedString("PILLARBOX_AUTO"),
+                        value: .toggle(.init())
+                    ),
+                    .init(
                         key: "Reader.pillarboxAmount",
                         title: NSLocalizedString("PILLARBOX_AMOUNT"),
                         requires: "Reader.pillarbox",
@@ -636,6 +641,20 @@ extension Settings {
                         key: "Reader.pillarboxOrientation",
                         title: NSLocalizedString("PILLARBOX_ORIENTATION"),
                         requires: "Reader.pillarbox",
+                        value: .select(.init(
+                            values: ["both", "portrait", "landscape"],
+                            titles: [
+                                NSLocalizedString("BOTH"),
+                                NSLocalizedString("PORTRAIT"),
+                                NSLocalizedString("LANDSCAPE")
+                            ]
+                        ))
+                    ),
+                    // same orientation setting, shown in auto pillarbox mode instead
+                    .init(
+                        key: "Reader.pillarboxOrientation",
+                        title: NSLocalizedString("PILLARBOX_ORIENTATION"),
+                        requires: "Reader.pillarboxAuto",
                         value: .select(.init(
                             values: ["both", "portrait", "landscape"],
                             titles: [

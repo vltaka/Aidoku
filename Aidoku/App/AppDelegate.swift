@@ -22,6 +22,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     static let isSideloaded = Bundle.main.bundleIdentifier != canonicalID
 
     private var networkObserverId: UUID?
+    private var pillarboxExclusionObservers: [NSObjectProtocol] = []
 
     private lazy var loadingAlert: UIAlertController = {
         let loadingAlert = UIAlertController(
@@ -134,6 +135,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 "Reader.pillarbox": false,
                 "Reader.pillarboxAmount": 15,
                 "Reader.pillarboxOrientation": "both",
+                "Reader.pillarboxAuto": false,
                 "Reader.autoScroll": false,
                 "Reader.autoScrollSpeed": 5,
                 "Reader.orientation": "device",
@@ -148,6 +150,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             ]
         )
         AppSettings.registerDefaults()
+
+        // Manual pillarboxing and auto pillarboxing are mutually exclusive:
+        // turning one on turns the other off, wherever the toggle was flipped.
+        for (key, otherKey) in [
+            ("Reader.pillarbox", "Reader.pillarboxAuto"),
+            ("Reader.pillarboxAuto", "Reader.pillarbox")
+        ] {
+            let token = NotificationCenter.default.addObserver(
+                forName: Notification.Name(key),
+                object: nil,
+                queue: .main
+            ) { notification in
+                guard notification.object as? Bool == true else { return }
+                guard UserDefaults.standard.bool(forKey: otherKey) else { return }
+                UserDefaults.standard.set(false, forKey: otherKey)
+                NotificationCenter.default.post(name: Notification.Name(otherKey), object: false)
+            }
+            pillarboxExclusionObservers.append(token)
+        }
 
         // PlayCover fix: eagerly initialize the Core Data stack on the main thread
         // before any background migration task touches it. The `lazy var container`

@@ -17,6 +17,7 @@ struct ReaderSettingsView: View {
 
     @State private var readingMode: ReadingMode?
     @State private var tapZones: DefaultTapZones
+    @State private var menuTapPercent: Double
     @State private var lookupGestureLocksQuickActions: Bool
     @State private var lookupGestureLocksDoubleTap: Bool
     @StateObject private var downsampleImages = UserDefaultsBool(key: "Reader.downsampleImages")
@@ -49,6 +50,9 @@ struct ReaderSettingsView: View {
         self._tapZones = State(
             initialValue: UserDefaults.standard.string(forKey: "Reader.tapZones")
                 .flatMap(DefaultTapZones.init) ?? .disabled
+        )
+        self._menuTapPercent = State(
+            initialValue: ReaderSettings.MenuTapArea.currentPercent
         )
         self._lookupGestureLocksQuickActions = State(
             initialValue: Self.lookupGestureLocksQuickActions(chapterLanguage: chapterLanguage)
@@ -85,16 +89,18 @@ struct ReaderSettingsView: View {
                         )
                     )
 
-                    SettingView(
-                        setting: .init(
-                            key: AppSettings.reader.menuTapArea.key,
-                            title: NSLocalizedString("MENU_TAP_AREA"),
-                            value: .select(.init(
-                                values: ReaderSettings.MenuTapArea.allCases.map { $0.rawValue },
-                                titles: ReaderSettings.MenuTapArea.allCases.map { $0.title }
-                            ))
-                        )
-                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(NSLocalizedString("MENU_TAP_AREA"))
+                            Spacer()
+                            Text("\(Int(menuTapPercent))%")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $menuTapPercent, in: 10...100, step: 5)
+                            .onChange(of: menuTapPercent) { newValue in
+                                UserDefaults.standard.set(newValue, forKey: ReaderSettings.MenuTapArea.percentKey)
+                            }
+                    }
 
                     SettingView(
                         setting: .init(
@@ -574,6 +580,13 @@ extension ReaderSettingsView {
             )
             SettingView(
                 setting: .init(
+                    key: "Reader.pillarboxAuto",
+                    title: NSLocalizedString("PILLARBOX_AUTO"),
+                    value: .toggle(.init())
+                )
+            )
+            SettingView(
+                setting: .init(
                     key: "Reader.pillarboxAmount",
                     title: NSLocalizedString("PILLARBOX_AMOUNT"),
                     requires: "Reader.pillarbox",
@@ -585,6 +598,24 @@ extension ReaderSettingsView {
                     key: "Reader.pillarboxOrientation",
                     title: NSLocalizedString("PILLARBOX_ORIENTATION"),
                     requires: "Reader.pillarbox",
+                    value: .select(.init(
+                        values: ["both", "portrait", "landscape"],
+                        titles: [
+                            NSLocalizedString("BOTH"),
+                            NSLocalizedString("PORTRAIT"),
+                            NSLocalizedString("LANDSCAPE")
+                        ]
+                    ))
+                )
+            )
+            // the orientation applies to auto pillarboxing too; shown only in that
+            // mode (the row above covers manual mode, and the two modes are
+            // mutually exclusive so they never appear at the same time)
+            SettingView(
+                setting: .init(
+                    key: "Reader.pillarboxOrientation",
+                    title: NSLocalizedString("PILLARBOX_ORIENTATION"),
+                    requires: "Reader.pillarboxAuto",
                     value: .select(.init(
                         values: ["both", "portrait", "landscape"],
                         titles: [

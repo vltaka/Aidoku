@@ -1451,7 +1451,9 @@ extension ReaderViewController {
     /// Whether a tap at this point counts for showing or hiding the bars, honoring the menu tap
     /// area setting. The active band is centered horizontally; taps on either side of it don't count.
     private func isMenuToggleTapZone(_ point: CGPoint) -> Bool {
-        guard let fraction = AppSettings.reader.menuTapArea.get().centerFraction else { return true }
+        let percent = ReaderSettings.MenuTapArea.currentPercent
+        guard percent < 100 else { return true }
+        let fraction = CGFloat(percent) / 100
         let minX = view.bounds.width * (1 - fraction) / 2
         let maxX = view.bounds.width * (1 + fraction) / 2
         return point.x >= minX && point.x <= maxX
