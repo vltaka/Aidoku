@@ -6,12 +6,11 @@
 //  favorited authors (sideways scroll, expandable), a row of favorited
 //  tags (same), the search page's filter bar, and a results area. The
 //  two rows are always fully shown; the filters govern the results:
-//  the one source picked in the source filter (single pick, mutually
-//  exclusive — glak dropped the search page's multi-source grouping)
-//  is searched for the tapped name and shows its results as a grid
-//  (laid out by the global appearance settings); no picked source
-//  means no content. A manage mode (toolbar) selects entries for
-//  deletion.
+//  the source filter is a single-pick select (glak dropped the search
+//  page's multi-source grouping), and the picked source is searched
+//  for the tapped name, showing its results as a grid (laid out by
+//  the global appearance settings); no picked source means no
+//  content. A manage mode (toolbar) selects entries for deletion.
 //
 
 import AidokuRunner
@@ -35,10 +34,6 @@ struct FavoritesView: View {
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
-
-    /// the source filter's picked values as of the last filter change,
-    /// so a second pick can replace the first (single pick)
-    @State private var lastPickedSources: [String] = []
 
     private struct ResultGroup: Identifiable {
         let source: AidokuRunner.Source
@@ -88,12 +83,6 @@ struct FavoritesView: View {
                             } else if !excluded.isEmpty && sourceLanguages.contains(where: { excluded.contains($0) }) {
                                 return false
                             }
-                        case "sources":
-                            if !included.isEmpty && !included.contains(source.key) {
-                                return false
-                            } else if !excluded.isEmpty && excluded.contains(source.key) {
-                                return false
-                            }
                         default:
                             continue
                     }
@@ -104,23 +93,21 @@ struct FavoritesView: View {
         return true
     }
 
-    /// The sources the tapped name gets searched in: the ones picked in
-    /// the source filter (none picked, none searched), minus the ones
-    /// the other filters rule out, and only those that can answer the
-    /// query at all — an author search needs author support, a tag
-    /// needs a matching genre filter in that source.
+    /// The source the tapped name gets searched in: the one picked in
+    /// the source filter (none picked, none searched), if the other
+    /// filters don't rule it out and it can answer the query at all —
+    /// an author search needs author support, a tag needs a matching
+    /// genre filter in that source.
     private func eligibleSources(for item: FavoriteStore.Item) -> [AidokuRunner.Source] {
-        var picked: [String]?
-        var excluded: Set<String> = []
+        var picked: String?
         for filter in filters {
-            if case let .multiselect(id, included, excludedValues) = filter, id == "sources" {
-                picked = included
-                excluded = Set(excludedValues)
+            if case let .select(id, value) = filter, id == "sources", !value.isEmpty {
+                picked = value
             }
         }
-        guard let picked, !picked.isEmpty else { return [] }
+        guard let picked else { return [] }
         return sources.filter { source in
-            guard picked.contains(source.key), !excluded.contains(source.key) else { return false }
+            guard source.key == picked else { return false }
             guard sourcePassesFilters(source) else { return false }
             switch item.kind {
                 case .author:
@@ -193,7 +180,6 @@ struct FavoritesView: View {
             await loadSources()
         }
         .onChange(of: filters) { _ in
-            enforceSingleSource()
             refreshResultsForFilters()
         }
         .onChange(of: store.items) { _ in
@@ -424,33 +410,6 @@ struct FavoritesView: View {
         }
     }
 
-    /// The source filter is a single pick (glak): when a second source
-    /// gets picked, the new pick replaces the old one instead of
-    /// adding up. Unpicking the only source stays possible (and means
-    /// no content).
-    private func enforceSingleSource() {
-        guard let index = filters.firstIndex(where: { value in
-            if case let .multiselect(id, _, _) = value {
-                return id == "sources"
-            }
-            return false
-        }) else {
-            lastPickedSources = []
-            return
-        }
-        guard case let .multiselect(id, included, excluded) = filters[index] else { return }
-        if included.count > 1 {
-            let added = included.filter { !lastPickedSources.contains($0) }
-            let keep = added.first ?? included.last ?? ""
-            lastPickedSources = [keep]
-            // writing the binding fires onChange again; that pass sees
-            // a single pick and just refreshes the results
-            filters[index] = .multiselect(id: id, included: [keep], excluded: excluded)
-        } else {
-            lastPickedSources = included
-        }
-    }
-
     /// After the filters change, the selected favorite's content follows
     /// them: a changed set of searched sources reloads it, an emptied
     /// set clears the results (the rows and the selection stay).
@@ -578,10 +537,12 @@ struct FavoritesView: View {
                 .init(
                     id: "sources",
                     title: NSLocalizedString("SOURCES"),
-                    value: .multiselect(.init(
-                        canExclude: false,
-                        options: sources.map { $0.name },
-                        ids: sources.map { $0.key }
+                    // a single-pick select, not the search page's
+                    // multi-select: the first entry (empty value) is
+                    // the default "none picked" state
+                    value: .select(.init(
+                        options: [NSLocalizedString("NONE")] + sources.map { $0.name },
+                        ids: [""] + sources.map { $0.key }
                     ))
                 )
             )
