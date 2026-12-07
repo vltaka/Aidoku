@@ -55,6 +55,14 @@ struct MangaDetailsHeaderView: View {
     @State private var isTracking = false
     @State private var hasAvailableTrackers = false
     @State private var showLibraryRemoveConfirm = false
+    // the cover actually on screen. The manga object is swapped whole
+    // when the details arrive, and the details' own cover can be empty
+    // or unloadable where the list's cover loaded fine — adopting it
+    // unconditionally left the header blank. The displayed cover only
+    // follows a non-empty new one, and falls back to the cover that
+    // was showing if the new one fails to load.
+    @State private var displayedCover = ""
+    @State private var fallbackCover: String?
 
     static let coverWidth: CGFloat = 114
 
@@ -110,6 +118,7 @@ struct MangaDetailsHeaderView: View {
         self._isTracking = State(initialValue: TrackerManager.shared.isTracking(
             mangaId: manga.wrappedValue.identifier
         ))
+        self._displayedCover = State(initialValue: manga.wrappedValue.cover ?? "")
     }
 
     var body: some View {
@@ -124,11 +133,20 @@ struct MangaDetailsHeaderView: View {
                         // 2:3 aspect ratio
                         MangaCoverView(
                             source: source,
-                            coverImage: manga.cover ?? "",
+                            coverImage: displayedCover,
                             width: Self.coverWidth,
-                            height: Self.coverWidth * 3/2
+                            height: Self.coverWidth * 3/2,
+                            onLoadFailure: { failedUrl in
+                                if failedUrl == displayedCover,
+                                   let fallbackCover,
+                                   fallbackCover != displayedCover {
+                                    displayedCover = fallbackCover
+                                }
+                            }
                         )
-                        .id(manga.cover ?? "")
+                        .onChange(of: manga.cover) { newCover in
+                            adoptDetailCover(newCover)
+                        }
                     }
                     .buttonStyle(DarkOverlayButtonStyle())
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -533,6 +551,18 @@ struct MangaDetailsHeaderView: View {
             readButtonDisabled = false
         }
         readButtonText = title
+    }
+
+    /// Follows the manga's cover when the details land, without ever
+    /// blanking the header: an empty new cover is ignored, and the
+    /// cover that was on screen is remembered so a new cover that
+    /// fails to load can fall back to it.
+    private func adoptDetailCover(_ newCover: String?) {
+        guard let newCover, !newCover.isEmpty, newCover != displayedCover else { return }
+        if !displayedCover.isEmpty {
+            fallbackCover = displayedCover
+        }
+        displayedCover = newCover
     }
 }
 

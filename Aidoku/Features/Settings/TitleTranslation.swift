@@ -148,19 +148,18 @@ final class TitleTranslationStore: ObservableObject {
     /// doing it on every stored title makes an auto-translate wave
     /// serialize the dictionary once per title. The in-memory state
     /// updates immediately; the write is coalesced and lands once,
-    /// shortly after a burst settles. The generation guards against
-    /// a pending write resurrecting data after `clearAll`.
+    /// shortly after a burst settles. The write persists the live
+    /// state at fire time, never a snapshot: a clear-all inside the
+    /// window leaves the live state empty (nothing to resurrect),
+    /// and a title stored after the clear is still written.
     private var persistScheduled = false
-    private var persistGeneration = 0
 
     private func persistSoon() {
         guard !persistScheduled else { return }
         persistScheduled = true
-        let generation = persistGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             self.persistScheduled = false
-            guard generation == self.persistGeneration else { return }
             UserDefaults.standard.set(self.translations, forKey: self.defaultsKey)
             UserDefaults.standard.set(Array(self.manualKeys), forKey: self.manualKeysKey)
         }
@@ -248,7 +247,6 @@ final class TitleTranslationStore: ObservableObject {
     }
 
     func clearAll() {
-        persistGeneration += 1
         translations = [:]
         manualKeys = []
         bumpRevision()
@@ -307,7 +305,12 @@ enum TitleTranslator {
         guard !store.inFlight.contains(key) else { return }
         if store.translations[key] != nil {
             guard force else { return }
-            store.removeTranslation(sourceKey: sourceKey, mangaKey: mangaKey)
+            // a re-translation keeps the stored translation until the
+            // new one actually lands: deleting it first meant a failed
+            // or echoed attempt (rate limit, engine down) threw away a
+            // perfectly good translation for nothing. finishTranslation
+            // overwrites on success and leaves the old one otherwise —
+            // the same behavior the name translations already had.
         }
         guard !title.isEmpty else { return }
         store.beginTranslating(key)
@@ -488,15 +491,31 @@ final class SystemTranslationBridge: ObservableObject {
         }
     }
 
+    /// The source language the live configuration was created with.
+    /// The configuration used to be created once and only ever
+    /// invalidated afterwards, so changing the source-language
+    /// setting silently kept the old language until the app
+    /// relaunched; recreating it when the setting's value differs
+    /// makes the change take effect on the next translation.
+    private var configurationSource: Locale.Language?
+    private var configurationCreated = false
+
     func translate(_ text: String) async -> String? {
         await withCheckedContinuation { continuation in
             pending.append((text: text, continuation: continuation))
-            if configuration == nil {
+            let wantedSource = Self.configuredSourceLanguage()
+            if !configurationCreated || wantedSource != configurationSource {
+                configurationCreated = true
+                configurationSource = wantedSource
                 configuration = TranslationSession.Configuration(
-                    source: Self.configuredSourceLanguage(),
+                    source: wantedSource,
                     target: Locale.Language(identifier: "zh-Hans")
                 )
-            } else {
+            } else if !running {
+                // wake the idle session so it picks the item up. While
+                // a session is actively translating, invalidating would
+                // cancel the in-flight request and silently drop it —
+                // the running loop picks new items up on its own.
                 configuration?.invalidate()
             }
         }
@@ -759,6 +778,28 @@ struct SystemBatchTranslationHosts: View {
     }
 }
 
+/// Which language packs the settings page has asked the system to
+/// download and hasn't heard back about yet. The system gives no
+/// progress and no completion callback of its own — the only signals
+/// are `prepareTranslation()` returning and the availability status
+/// flipping to installed — so without this the download row sat on
+/// "下载" looking dead for the whole download. The bridges that drive
+/// the downloads are iOS 18 types; this small store is not, so the
+/// settings list can show the downloading state wherever it runs.
+final class LanguageDownloadState: ObservableObject {
+    static let shared = LanguageDownloadState()
+
+    @Published private(set) var downloading: Set<String> = []
+
+    func begin(_ code: String) {
+        downloading.insert(code)
+    }
+
+    func end(_ code: String) {
+        downloading.remove(code)
+    }
+}
+
 /// Drives one language-pack download from the settings page: setting
 /// the configuration starts a session whose only job is
 /// `prepareTranslation()`, which is what makes the system show its
@@ -776,6 +817,7 @@ final class LanguageDownloadBridge: ObservableObject {
     }
 
     func download() {
+        LanguageDownloadState.shared.begin(sourceCode)
         let config = TranslationSession.Configuration(
             source: Locale.Language(identifier: sourceCode),
             target: Locale.Language(identifier: "zh-Hans")
@@ -790,6 +832,7 @@ final class LanguageDownloadBridge: ObservableObject {
 
     func run(session: TranslationSession) async {
         try? await session.prepareTranslation()
+        LanguageDownloadState.shared.end(sourceCode)
         configuration = nil
         finishedTick += 1
         NotificationCenter.default.post(
@@ -869,7 +912,6 @@ enum AutoTitleTranslator {
     static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)]) {
         guard UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate) else { return }
         let store = TitleTranslationStore.shared
-        var added = false
         for entry in entries {
             let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
             guard
@@ -882,9 +924,15 @@ enum AutoTitleTranslator {
             }
             queued.insert(key)
             pending.append((sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title))
-            added = true
         }
-        guard added, !pumpRunning else { return }
+        // start the pump whenever anything is waiting, not only when
+        // this call added a new title: after the switch was turned off
+        // mid-queue, the remaining titles are still in `pending` with
+        // their keys already in `queued`, so re-enabling — which only
+        // re-enqueues the visible page — adds nothing new, and gating
+        // on that left the rest of the queue untranslated until the
+        // app relaunched
+        guard !pending.isEmpty, !pumpRunning else { return }
         pumpRunning = true
         Task { @MainActor in
             await runPump()
@@ -1249,10 +1297,26 @@ final class TitleTranslateBadgeButton: UIButton {
         refreshAppearance()
     }
 
+    /// Whether the cell wants the badge off it entirely (no
+    /// translation context, or the cell is editing). Auto-translate
+    /// hides badges on top of that. The two used to fight over
+    /// `isHidden`: the cell set it when configuring, the badge reset
+    /// it on every store change, and each side's writes undid the
+    /// other's — badges reappearing while auto-translate was on, or
+    /// appearing on cells with nothing to translate.
+    var cellHidden = true {
+        didSet { updateVisibility() }
+    }
+
+    private func updateVisibility() {
+        isHidden = cellHidden
+            || UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+    }
+
     private func refreshAppearance() {
         // while auto-translate is on, cover badges hide entirely;
         // they come back when it is switched off
-        isHidden = UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+        updateVisibility()
         guard let sourceKey, let mangaKey else {
             backgroundColor = UIColor.black.withAlphaComponent(0.55)
             return
@@ -1292,6 +1356,7 @@ struct TitleTranslationSettingsView: View {
 
     @State private var showClearConfirm = false
     @State private var languageStatuses: [String: LanguagePackState] = [:]
+    @ObservedObject private var downloadState = LanguageDownloadState.shared
 
     /// The settings page's own copy of the framework's language-pack
     /// status, so the view doesn't have to store the iOS 18 type.
@@ -1354,9 +1419,17 @@ struct TitleTranslationSettingsView: View {
                                     Text("已下载")
                                         .foregroundStyle(.secondary)
                                 case .supported:
-                                    Button("下载") {
-                                        if #available(iOS 18.0, *) {
-                                            LanguageDownloads.bridge(for: language.code)?.download()
+                                    if downloadState.downloading.contains(language.code) {
+                                        HStack(spacing: 6) {
+                                            ProgressView()
+                                            Text("下载中")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else {
+                                        Button("下载") {
+                                            if #available(iOS 18.0, *) {
+                                                LanguageDownloads.bridge(for: language.code)?.download()
+                                            }
                                         }
                                     }
                                 case .unsupported:
@@ -1420,6 +1493,15 @@ struct TitleTranslationSettingsView: View {
         .task(id: engine) {
             await loadLanguageStatuses()
         }
+        .onAppear {
+            // coming back to this page (the download may have finished
+            // while the user was elsewhere in settings, or the app was
+            // relaunched mid-download) re-checks the real statuses
+            // instead of showing whatever the page last saw
+            Task {
+                await loadLanguageStatuses()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.languageDownloadFinishedNotification)) { _ in
             Task {
                 await loadLanguageStatuses()
@@ -1446,6 +1528,10 @@ struct TitleTranslationSettingsView: View {
             switch status {
                 case .installed:
                     statuses[language.code] = .installed
+                    // the pack is here, so any in-flight marker for it
+                    // is stale (e.g. the app was relaunched mid-download
+                    // and the bridge's completion never ran)
+                    downloadState.end(language.code)
                 case .supported:
                     statuses[language.code] = .supported
                 case .unsupported:

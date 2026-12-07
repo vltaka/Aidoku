@@ -116,7 +116,7 @@ class MangaListCell: UICollectionViewCell {
         // the cover needs interaction enabled for the button to take
         // taps (taps elsewhere on the cover still select the cell)
         coverImageView.isUserInteractionEnabled = true
-        translateBadge.isHidden = true
+        translateBadge.cellHidden = true
         coverImageView.addSubview(translateBadge)
 
         titleStackView.addArrangedSubview(titleLabel)
@@ -178,11 +178,12 @@ class MangaListCell: UICollectionViewCell {
         coverImageView.image = UIImage(named: "MangaPlaceholder")
         imageTask?.cancel()
         imageTask = nil
+        url = nil
         setBadgeVisible(false)
         alpha = 1
         hasTranslateBadge = false
         translateBadge.configure(sourceKey: nil, mangaKey: nil, originalTitle: nil)
-        translateBadge.isHidden = true
+        translateBadge.cellHidden = true
     }
 
     /// Point the translate badge at a manga and swap the shown title
@@ -194,7 +195,7 @@ class MangaListCell: UICollectionViewCell {
             mangaKey: mangaKey
         ) ?? originalTitle
         translateBadge.configure(sourceKey: sourceKey, mangaKey: mangaKey, originalTitle: originalTitle)
-        translateBadge.isHidden = isEditing
+        translateBadge.cellHidden = isEditing
     }
 
     private func setBadgeVisible(_ visible: Bool) {
@@ -225,7 +226,7 @@ extension MangaListCell {
     func setEditing(_ editing: Bool, animated: Bool = true) {
         guard isEditing != editing else { return }
         isEditing = editing
-        translateBadge.isHidden = !hasTranslateBadge || editing
+        translateBadge.cellHidden = !hasTranslateBadge || editing
         if editing {
             selectionView.setSelected(false, animated: false)
         }
@@ -308,6 +309,13 @@ extension MangaListCell {
 extension MangaListCell {
     private func loadImage(url: URL?) async {
         guard let url else { return }
+        // the identity this load belongs to. prepareForReuse can't
+        // cancel a load that's suspended at one of the awaits below,
+        // so when it resumes after the cell was reused for another
+        // manga it must stand down instead of overwriting the new
+        // cell's url/task — which painted the previous manga's cover
+        // into the reused cell and discarded the new cell's own load
+        let expectedIdentifier = identifier
 
         if let imageTask, imageTask.state == .running {
             return
@@ -320,6 +328,7 @@ extension MangaListCell {
         } else {
             nil
         }
+        guard identifier == expectedIdentifier else { return }
 
         var urlRequest = URLRequest(url: url)
         var cached = ImagePipeline.shared.cache.containsCachedImage(for: .init(urlRequest: urlRequest))
@@ -331,6 +340,8 @@ extension MangaListCell {
                 urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
             }
         }
+
+        guard identifier == expectedIdentifier else { return }
 
         self.url = (urlRequest.url ?? url).absoluteString
 

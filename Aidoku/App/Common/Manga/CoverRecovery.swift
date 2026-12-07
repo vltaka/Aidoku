@@ -12,12 +12,24 @@ import Nuke
 enum CoverRecovery {
     private static let staleStatusCodes: Set<Int> = [403, 404, 410]
 
-    // dedupes recovery so a stale cover is only refetched once per manga per session
+    // dedupes recovery so a stale cover isn't refetched by every cell
+    // showing it at once. The claim used to be once per manga per
+    // session, burned before the attempt even ran: if the attempt
+    // itself failed — the source briefly unreachable while recovery
+    // refetched the details — the cover stayed broken until the app
+    // relaunched. A claim now only holds for a short window, so a
+    // failed attempt can be retried later while a burst of cells in
+    // the same moment still collapses into one attempt.
     private actor AttemptTracker {
-        private var attempted = Set<MangaIdentifier>()
+        private var lastAttempt: [MangaIdentifier: Date] = [:]
+        private let window: TimeInterval = 120
 
         func claim(_ identifier: MangaIdentifier) -> Bool {
-            attempted.insert(identifier).inserted
+            if let last = lastAttempt[identifier], Date().timeIntervalSince(last) < window {
+                return false
+            }
+            lastAttempt[identifier] = Date()
+            return true
         }
     }
 

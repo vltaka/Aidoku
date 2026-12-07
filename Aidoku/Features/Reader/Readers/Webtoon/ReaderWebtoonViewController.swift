@@ -493,11 +493,21 @@ extension ReaderWebtoonViewController {
             let frame = collectionNode.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame
         else { return false }
 
+        // the layout's frames are in zoom-scaled coordinates, while
+        // the auto pillarbox fraction is defined against the unscaled
+        // page width: feeding it the scaled width shrank the accepted
+        // band by the zoom factor and pushed it off-center, so taps
+        // on the visible image missed (and were swallowed as side
+        // taps). Manual mode's fraction doesn't depend on the width
+        // and was unaffected.
+        let layoutScale = (collectionNode.collectionViewLayout as? VerticalContentOffsetPreservingLayout)?.getScale() ?? 1
+        let unscaledWidth = layoutScale > 0 ? frame.width / layoutScale : frame.width
+
         let percent: CGFloat?
         if let pageNode = collectionNode.nodeForItem(at: indexPath) as? ReaderWebtoonPageNode {
-            percent = pageNode.pillarboxPercent(maxWidth: frame.width)
+            percent = pageNode.pillarboxPercent(maxWidth: unscaledWidth)
         } else if let transitionNode = collectionNode.nodeForItem(at: indexPath) as? ReaderWebtoonTransitionNode {
-            percent = transitionNode.pillarboxPercent(maxWidth: frame.width)
+            percent = transitionNode.pillarboxPercent(maxWidth: unscaledWidth)
         } else {
             return false
         }
@@ -894,6 +904,7 @@ extension ReaderWebtoonViewController {
             let pages = pages[safe: chapterIndex - 1]
         else { return }
         self.chapter = chapter
+        pillarboxLayoutState.setCurrentChapter(key: chapterKey(for: chapter))
         updateDoubleTapZoomSetting()
         delegate?.setChapter(chapter)
         delegate?.setPages(pages.filter({ $0.type == .imagePage }))
@@ -909,10 +920,17 @@ extension ReaderWebtoonViewController {
             let pages = pages[safe: chapterIndex + 1]
         else { return }
         self.chapter = chapter
+        pillarboxLayoutState.setCurrentChapter(key: chapterKey(for: chapter))
         updateDoubleTapZoomSetting()
         delegate?.setChapter(chapter)
         delegate?.setPages(pages.filter({ $0.type == .imagePage }))
         viewModel.setPages(chapter: chapter, pages: pages)
+    }
+
+    /// The key the auto-pillarbox samples for a chapter are stored
+    /// under; the page nodes build the same key from their pages.
+    private func chapterKey(for chapter: AidokuRunner.Chapter) -> String {
+        "\(viewModel.source?.key ?? viewModel.manga.sourceKey)|\(chapter.key)"
     }
 
     /// Refresh info page chapter info
@@ -1015,6 +1033,7 @@ extension ReaderWebtoonViewController: ReaderReaderDelegate {
 
     func setChapter(_ chapter: AidokuRunner.Chapter, startPage: Int) {
         self.chapter = chapter
+        pillarboxLayoutState.setCurrentChapter(key: chapterKey(for: chapter))
         updateDoubleTapZoomSetting()
         chapters = [chapter]
 

@@ -17,6 +17,7 @@ struct HomeGridView: View {
     var onSelect: ((AidokuRunner.Manga) -> Void)?
 
     @State private var loadingMore = false
+    @State private var loadMoreGeneration = 0
     @State private var gridTitleSize: CGFloat = 15
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
@@ -363,8 +364,23 @@ struct HomeGridView: View {
             Spacer()
                 .onAppear {
                     loadingMore = true
-                    Task {
+                    loadMoreGeneration += 1
+                    let generation = loadMoreGeneration
+                    Task { @MainActor in
                         await loadMore()
+                        // entries changing resets the flag right away
+                        // (see the onChange above); this is for the
+                        // failure path — a page load that added
+                        // nothing used to leave the flag set forever,
+                        // wedging pagination until the view was
+                        // rebuilt. The pause keeps a failing page from
+                        // being retried in a tight loop while the
+                        // spacer sits on screen, and the generation
+                        // keeps this from clearing a newer load's flag.
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if generation == loadMoreGeneration {
+                            loadingMore = false
+                        }
                     }
                 }
         } else {

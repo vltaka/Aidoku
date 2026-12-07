@@ -26,10 +26,31 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         didSet {
             guard let image, image.size.width > 0 else { return }
             ratio = image.size.height / image.size.width
-            if pillarboxAuto {
-                pillarboxLayoutState.recordAutoPixelWidth(image.size.width * image.scale)
+            if pillarboxAuto, !imageMayBeUpscaled {
+                pillarboxLayoutState.recordAutoPixelWidth(
+                    image.size.width * image.scale,
+                    chapterKey: chapterKey
+                )
             }
         }
+    }
+
+    /// The key the auto-pillarbox samples for this page's chapter are
+    /// stored under; the view controller builds the same key from the
+    /// chapter when it becomes current.
+    private var chapterKey: String {
+        "\(page.sourceId)|\(page.chapterId)"
+    }
+
+    /// Whether the image on this page may have been through the
+    /// upscale processor, which replaces the native width with the
+    /// model's (typically 2–4x). Sampling that width put the
+    /// chapter's median at the container's width, so auto-fill never
+    /// engaged while upscaling was on; such pages simply don't
+    /// contribute samples.
+    private var imageMayBeUpscaled: Bool {
+        UserDefaults.standard.bool(forKey: "Reader.upscaleImages")
+            && ModelManager.shared.getEnabledModelFileName() != nil
     }
     var text: String?
     var ratio: CGFloat?
@@ -120,8 +141,11 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         addObserver(forName: "Reader.pillarboxAuto") { [weak self] notification in
             guard let self else { return }
             pillarboxAuto = notification.object as? Bool ?? false
-            if pillarboxAuto, let image, image.size.width > 0 {
-                pillarboxLayoutState.recordAutoPixelWidth(image.size.width * image.scale)
+            if pillarboxAuto, let image, image.size.width > 0, !imageMayBeUpscaled {
+                pillarboxLayoutState.recordAutoPixelWidth(
+                    image.size.width * image.scale,
+                    chapterKey: chapterKey
+                )
             }
             transition()
         }
@@ -256,7 +280,8 @@ extension ReaderWebtoonPageNode {
             return (100 - pillarboxAmount) / 100
         }
         return pillarboxLayoutState.autoPercent(
-            containerPixelWidth: maxWidth * UIScreen.main.scale
+            containerPixelWidth: maxWidth * UIScreen.main.scale,
+            chapterKey: chapterKey
         ) ?? 1
     }
 

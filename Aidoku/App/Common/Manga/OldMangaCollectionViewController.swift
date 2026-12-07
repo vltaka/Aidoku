@@ -77,6 +77,12 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
         addObserver(forName: AppSettings.appearance.layout.key) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                // a controller with its own rows (the library) has its
+                // own display mode too: rebuilding its layout when the
+                // global layout changes throws away the waterfall
+                // layout object — and its pinned heights with it —
+                // for a setting that doesn't govern this page at all
+                guard self.gridRowsOverride == nil else { return }
                 self.collectionView.collectionViewLayout = self.makeCollectionViewLayout()
             }
         }
@@ -87,7 +93,8 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
         for key in keys {
             addObserver(forName: key) { [weak self] _ in
                 Task { @MainActor in
-                    self?.collectionView.collectionViewLayout.invalidateLayout()
+                    guard let self, self.gridRowsOverride == nil else { return }
+                    self.collectionView.collectionViewLayout.invalidateLayout()
                 }
             }
         }

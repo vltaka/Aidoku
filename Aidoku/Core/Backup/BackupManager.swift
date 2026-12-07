@@ -694,6 +694,13 @@ extension BackupManager {
                 UIApplication.shared.appDelegate?.migrateSettings()
             }
         }
+
+        // the direct writes above bypass the setting notifications
+        // the pillarbox mutual exclusion listens for; a backup holding
+        // both modes on would otherwise stay that way
+        await MainActor.run {
+            (UIApplication.shared.appDelegate as? AppDelegate)?.reconcilePillarboxExclusion()
+        }
     }
 
     private func confirmExternalSourceRestore(keys: Set<String>) async -> Bool {

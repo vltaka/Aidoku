@@ -15,7 +15,10 @@ class TabBarController: UITabBarController {
     private var cancellables: [AnyCancellable] = []
 
     private var settingsPath: NavigationCoordinator?
-    private var previousSelectedIndex: Int?
+    @available(iOS 18.0, *)
+    private var settingsTab: UITab?
+    private weak var settingsContentController: UIViewController?
+    private var settingsWasSelected = false
 
     private weak var historyNavigationController: UINavigationController?
     private weak var searchNavigationController: UINavigationController?
@@ -121,7 +124,7 @@ class TabBarController: UITabBarController {
         let settingsPath = NavigationCoordinator(rootViewController: nil)
         let settingsViewController: UIViewController
         if #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom != .pad {
-            settingsViewController = UIHostingController(
+            settingsViewController = SettingsHostingController(
                 rootView: NavigationStack {
                     SettingsView()
                         .environmentObject(settingsPath)
@@ -138,6 +141,7 @@ class TabBarController: UITabBarController {
             settingsViewController = entity
         }
         self.settingsPath = settingsPath
+        settingsContentController = settingsViewController
 
         libraryViewController.navigationBar.prefersLargeTitles = true
         browseViewController.navigationBar.prefersLargeTitles = true
@@ -192,6 +196,7 @@ class TabBarController: UITabBarController {
                 $0.preferredPlacement = .fixed
             }
             tabs = fixedTabs + [searchTab]
+            settingsTab = fixedTabs.first(where: { $0.identifier == "4" })
         } else {
             libraryViewController.tabBarItem = UITabBarItem(
                 title: NSLocalizedString("LIBRARY"),
@@ -389,16 +394,23 @@ extension TabBarController: UITabBarControllerDelegate {
     }
 
     private func checkForSettingsPop() {
-        let settingsIndex: Int
-        if #available(iOS 26.0, *) {
-            settingsIndex = 3
+        // compare tab/controller identity, not a hardcoded index: the
+        // favorites tab's insertion shifted every index after it, which
+        // left the old constants pointing at history/search — reselecting
+        // settings never popped it, and reselecting those tabs silently
+        // reset the settings stack instead
+        let isSettingsSelected: Bool
+        if #available(iOS 18.0, *), let settingsTab {
+            isSettingsSelected = selectedTab === settingsTab
+        } else if let settingsContentController {
+            isSettingsSelected = selectedViewController === settingsContentController
         } else {
-            settingsIndex = 4
+            isSettingsSelected = false
         }
-        if selectedIndex == previousSelectedIndex && previousSelectedIndex == settingsIndex {
+        if isSettingsSelected && settingsWasSelected {
             settingsPath?.navigationController?.popToRootViewController(animated: true)
         }
-        previousSelectedIndex = selectedIndex
+        settingsWasSelected = isSettingsSelected
     }
 }
 
@@ -428,4 +440,23 @@ extension TabBarController {
     }
 
     override var canBecomeFirstResponder: Bool { true }
+}
+
+// On iPhone the settings tab's content can be pushed onto the More
+// tab's navigation controller (when the tabs overflow into More), and
+// that controller draws its own back button over the one the settings
+// stack draws for its subpages — subpages end up with two back
+// buttons. Hide the outer bar while settings is on top: the settings
+// stack's own bar is the only one shown, and the outer bar comes back
+// when settings is popped or another tab is selected.
+private final class SettingsHostingController<Content: View>: UIHostingController<Content> {
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(true, animated: animated)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        navigationController?.setNavigationBarHidden(false, animated: animated)
+    }
 }

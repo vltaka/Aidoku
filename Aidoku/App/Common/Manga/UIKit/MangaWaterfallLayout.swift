@@ -25,10 +25,15 @@ protocol MangaWaterfallLayoutDelegate: AnyObject {
     ) -> CGFloat
 
     /// A stable identifier for the item, if the data source has one.
-    /// When provided, the layout pins the height it first computes for
-    /// that item (per column width) and never revises it: cover ratios
-    /// arriving later, or any other relayout, then can't move items
-    /// that are already placed.
+    /// When provided, the layout pins the height it computes for that
+    /// item (per column width) and keeps serving the pin while the
+    /// inputs stay the same, so an unrelated relayout can't move items
+    /// that are already placed. When the inputs genuinely change —
+    /// the cover's real aspect ratio arriving after the first layout
+    /// measured with the default, or the displayed title changing —
+    /// the pin is revised to match, because the cell renders from the
+    /// current inputs and a frozen height leaves its title tucked
+    /// under the next cover or spilling over it.
     func waterfallLayout(
         _ layout: MangaWaterfallLayout,
         itemIdentifierAt indexPath: IndexPath
@@ -68,9 +73,12 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
     private var headerAttributes: UICollectionViewLayoutAttributes?
     private var contentHeight: CGFloat = 0
 
-    /// Total item heights pinned by item identifier (and column width):
-    /// the first height computed for an item is the height it keeps.
+    /// Total item heights pinned by item identifier (and column width),
+    /// revised only when the inputs they were computed from change.
+    /// `pinOrder` tracks insertion order so a full cache evicts its
+    /// oldest entries instead of clearing everything at once.
     private var pinnedHeights: [AnyHashable: CGFloat] = [:]
+    private var pinOrder: [AnyHashable] = []
 
     override var collectionViewContentSize: CGSize {
         CGSize(width: collectionView?.bounds.width ?? 0, height: contentHeight)
@@ -116,22 +124,34 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
             }
             for item in 0..<collectionView.numberOfItems(inSection: section) {
                 let indexPath = IndexPath(item: item, section: section)
-                let height: CGFloat
                 let pinKey = delegate?.waterfallLayout(self, itemIdentifierAt: indexPath)
                     .map { AnyHashable("\($0)|\(Int(columnWidth.rounded()))") }
-                if let pinKey, let pinned = pinnedHeights[pinKey] {
+                let ratio = delegate?.waterfallLayout(self, aspectRatioForItemAt: indexPath) ?? (2.0 / 3.0)
+                let textHeight = delegate?.waterfallLayout(
+                    self,
+                    textHeightForItemAt: indexPath,
+                    width: columnWidth
+                ) ?? 0
+                let computed = columnWidth / min(max(ratio, 0.2), 5) + textHeight
+                let height: CGFloat
+                if let pinKey, let pinned = pinnedHeights[pinKey], abs(pinned - computed) < 1 {
+                    // inputs unchanged: keep the pin, so this relayout
+                    // doesn't move an already-placed item
                     height = pinned
                 } else {
-                    let ratio = delegate?.waterfallLayout(self, aspectRatioForItemAt: indexPath) ?? (2.0 / 3.0)
-                    let textHeight = delegate?.waterfallLayout(
-                        self,
-                        textHeightForItemAt: indexPath,
-                        width: columnWidth
-                    ) ?? 0
-                    height = columnWidth / min(max(ratio, 0.2), 5) + textHeight
+                    height = computed
                     if let pinKey {
-                        if pinnedHeights.count > 20000 { pinnedHeights.removeAll() }
-                        pinnedHeights[pinKey] = height
+                        if pinnedHeights[pinKey] == nil {
+                            pinOrder.append(pinKey)
+                        }
+                        pinnedHeights[pinKey] = computed
+                        if pinnedHeights.count > 20000 {
+                            let evictCount = min(5000, pinOrder.count)
+                            for key in pinOrder.prefix(evictCount) {
+                                pinnedHeights.removeValue(forKey: key)
+                            }
+                            pinOrder.removeFirst(evictCount)
+                        }
                     }
                 }
 

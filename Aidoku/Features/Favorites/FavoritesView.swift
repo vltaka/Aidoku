@@ -31,6 +31,14 @@ struct FavoritesView: View {
     @State private var selection: FavoriteStore.Item?
     @State private var resultGroups: [ResultGroup] = []
     @State private var resultLoading = false
+    // bumped whenever the results are thrown away or re-requested, so
+    // a load that finishes late can't write over newer state
+    @State private var resultsGeneration = 0
+    // the source keys the current results were loaded for — including
+    // sources that returned nothing. Comparing against the groups'
+    // keys instead re-fetched on every filter change whenever a
+    // source had no results, because its group never appears.
+    @State private var loadedEligibleKeys: [String]?
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
@@ -178,6 +186,11 @@ struct FavoritesView: View {
         }
         .task {
             await loadSources()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .updateSourceList)) { _ in
+            Task {
+                await loadSources()
+            }
         }
         .onChange(of: filters) { _ in
             refreshResultsForFilters()
@@ -397,11 +410,15 @@ struct FavoritesView: View {
     }
 
     private func clearSelection() {
+        resultsGeneration += 1
+        loadedEligibleKeys = nil
         selection = nil
         resultGroups = []
     }
 
     private func select(_ item: FavoriteStore.Item) {
+        resultsGeneration += 1
+        loadedEligibleKeys = nil
         selection = item
         resultGroups = []
         guard !eligibleSources(for: item).isEmpty else { return }
@@ -417,10 +434,12 @@ struct FavoritesView: View {
         guard let selection else { return }
         let eligibleKeys = eligibleSources(for: selection).map { $0.key }
         if eligibleKeys.isEmpty {
+            resultsGeneration += 1
+            loadedEligibleKeys = eligibleKeys
             resultGroups = []
             return
         }
-        if resultGroups.map({ $0.source.key }) != eligibleKeys {
+        if loadedEligibleKeys != eligibleKeys {
             Task {
                 await loadResults()
             }
@@ -429,13 +448,19 @@ struct FavoritesView: View {
 
     private func loadResults() async {
         guard let selection else { return }
+        let generation = resultsGeneration
         let eligible = eligibleSources(for: selection)
         guard !eligible.isEmpty else {
             resultGroups = []
+            loadedEligibleKeys = []
             return
         }
         resultLoading = true
-        defer { resultLoading = false }
+        defer {
+            if generation == resultsGeneration {
+                resultLoading = false
+            }
+        }
 
         // sources freeze if too many are queried at once (the search
         // page caps at three), so go in small batches
@@ -470,9 +495,14 @@ struct FavoritesView: View {
             index += 3
         }
 
-        // the user may have tapped another favorite while this loaded
-        guard self.selection == selection else { return }
+        // the user may have tapped another favorite or changed the
+        // filters while this loaded; a late result must not land on
+        // top of the newer state (the selection check alone let a
+        // slow load for the same favorite overwrite the results of
+        // the filters picked in the meantime)
+        guard generation == resultsGeneration, self.selection == selection else { return }
         resultGroups = groups
+        loadedEligibleKeys = eligible.map { $0.key }
     }
 
     private func loadMore(groupId: String) async {
@@ -482,9 +512,16 @@ struct FavoritesView: View {
             resultGroups[index].hasNextPage
         else { return }
         let group = resultGroups[index]
+        let generation = resultsGeneration
         let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1)
-        guard let result, self.selection == selection else { return }
+        guard let result, generation == resultsGeneration, self.selection == selection else { return }
         guard let newIndex = resultGroups.firstIndex(where: { $0.id == groupId }) else { return }
+        // the results may have been reloaded while this page was in
+        // flight; writing the captured page number into the fresh
+        // group would skip a page (its entries are only deduped,
+        // never backfilled). Only append when the group is still on
+        // the page this load started from.
+        guard resultGroups[newIndex].page == group.page else { return }
         let known = Set(resultGroups[newIndex].entries.map { $0.identifier })
         resultGroups[newIndex].entries += result.entries.filter { !known.contains($0.identifier) }
         resultGroups[newIndex].page = group.page + 1
@@ -494,7 +531,21 @@ struct FavoritesView: View {
     // MARK: - Sources & filter definitions
 
     private func loadSources() async {
-        sources = await SourceManager.shared.getLoadedSources(sorted: true)
+        let newSources = await SourceManager.shared.getLoadedSources(sorted: true)
+        // rebuilding the definitions resets the filter bar's state,
+        // so only do it when the sources actually changed. The view
+        // used to build them once at first appearance and never again:
+        // sources installed later — or still loading when the tab was
+        // first opened — left the source filter missing or stale
+        // until the app relaunched. The source list's own change
+        // notification (observed in the body) re-runs this.
+        let fingerprint = { (list: [AidokuRunner.Source]) in
+            list.map { "\($0.key)|\($0.name)|\($0.getSelectedLanguages().sorted().joined(separator: ","))" }
+        }
+        if fingerprint(newSources) == fingerprint(sources), !filterDefinitions.isEmpty {
+            return
+        }
+        sources = newSources
 
         var definitions: [AidokuRunner.Filter] = [
             .init(

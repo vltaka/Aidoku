@@ -14,12 +14,15 @@ extension ReaderSettings {
 
         /// Width of the active center band as a percentage of the view width.
         /// Only used to migrate the legacy preset to the free-form percentage.
+        /// The values sit on the settings slider's step grid (10–100 by 2):
+        /// the old folds (35/65) didn't, so the first slider touch after
+        /// migrating silently snapped the stored value to a different one.
         var percent: Double {
             switch self {
                 case .full: 100
-                case .third: 35
+                case .third: 34
                 case .half: 50
-                case .twoThirds: 65
+                case .twoThirds: 66
             }
         }
 

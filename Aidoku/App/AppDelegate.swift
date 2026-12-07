@@ -170,6 +170,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             }
             pillarboxExclusionObservers.append(token)
         }
+        reconcilePillarboxExclusion()
 
         // PlayCover fix: eagerly initialize the Core Data stack on the main thread
         // before any background migration task touches it. The `lazy var container`
@@ -277,6 +278,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         )
 
         return true
+    }
+
+    /// The pillarbox exclusion above only runs when a toggle's
+    /// notification posts — and that post is debounced in the settings
+    /// view, so quitting inside the window (or a backup restore,
+    /// which writes defaults directly and posts nothing) could leave
+    /// both modes on indefinitely: both switches show on, and the
+    /// reader silently follows the manual one, leaving auto a dead
+    /// setting that appears enabled. Reconcile the stored pair
+    /// directly, at launch and after a restore: manual wins, matching
+    /// the reader's own precedence.
+    func reconcilePillarboxExclusion() {
+        let defaults = UserDefaults.standard
+        guard
+            defaults.bool(forKey: "Reader.pillarbox"),
+            defaults.bool(forKey: "Reader.pillarboxAuto")
+        else { return }
+        defaults.set(false, forKey: "Reader.pillarboxAuto")
+        NotificationCenter.default.post(name: Notification.Name("Reader.pillarboxAuto"), object: false)
     }
 
     @objc private func handleNotifyNewChaptersToggle(_ note: Notification) {

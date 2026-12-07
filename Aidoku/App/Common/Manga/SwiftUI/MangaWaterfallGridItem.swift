@@ -89,8 +89,15 @@ enum WaterfallItemMetrics {
                 current.append(tag)
                 currentWidth = needed
             } else {
-                rows.append(current)
-                if rows.count == tagMaxRows { return rows }
+                // only close out the row if it holds anything: when the
+                // first tag alone is wider than the column, the old code
+                // appended the empty row anyway — a phantom blank row
+                // that also burned one of the capped rows, dropping the
+                // tags that followed it
+                if !current.isEmpty {
+                    rows.append(current)
+                    if rows.count == tagMaxRows { return rows }
+                }
                 current = [tag]
                 currentWidth = chipWidth
             }

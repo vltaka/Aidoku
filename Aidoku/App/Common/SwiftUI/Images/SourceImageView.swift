@@ -19,6 +19,10 @@ struct SourceImageView: View {
     var downsampleWidth: CGFloat?
     var contentMode: ContentMode = .fill
     var placeholder = "MangaPlaceholder"
+    // told (with the url) when the cover definitively failed to load,
+    // after the built-in retry below has also failed; the detail
+    // header uses it to fall back to the cover the list showed
+    var onLoadFailure: ((String) -> Void)?
 
     @State private var imageRequest: ImageRequest?
     // the url the current imageRequest was built for; the image on
@@ -36,6 +40,10 @@ struct SourceImageView: View {
     // it — the cover stayed wrong until the view was thrown away.
     @State private var pinnedImage: UIImage?
     @State private var pinnedImageUrl: String?
+    // a failed load gets exactly one retry with a freshly built
+    // request (see the failure branch in the lazy image below);
+    // reset whenever the url changes
+    @State private var retriedAfterFailure = false
 
     private var processors: [ImageProcessing] {
         var processors: [ImageProcessing] = []
@@ -65,6 +73,7 @@ struct SourceImageView: View {
                 imageRequestUrl = nil
                 pinnedImage = nil
                 pinnedImageUrl = nil
+                retriedAfterFailure = false
                 Task {
                     await loadImageRequest(url: newValue)
                 }
@@ -138,6 +147,18 @@ struct SourceImageView: View {
         }
         .processors(processors)
         .onCompletion { result in
+            if case let .failure(error) = result {
+                // a cancelled load (this view was reused for another
+                // cover mid-flight) is not a failure of the cover it
+                // shows now — only a real failure earns the retry
+                let nsError = error as NSError
+                let isCancellation = error is CancellationError
+                    || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
+                if !isCancellation {
+                    handleLoadFailure()
+                }
+                return
+            }
             // Record the cover the moment it has actually loaded. This
             // used to happen in the displayed image's onAppear, which
             // never ran, so the pin and the shared memory cache stayed
@@ -182,6 +203,28 @@ struct SourceImageView: View {
             Task {
                 await loadImageRequest(url: imageUrl)
             }
+        }
+    }
+
+    /// A failed cover used to sit on the placeholder until the view
+    /// was thrown away: the failure was ignored entirely, and the
+    /// shared request cache kept serving the request that had failed —
+    /// for a source handing out signed cover urls, one expired
+    /// signature poisoned every view of that cover for the cache's
+    /// whole ten minutes, scrolling and re-entering included. Evict
+    /// the shared request and retry once with a freshly built one;
+    /// only when the retry fails too is the failure reported.
+    private func handleLoadFailure() {
+        CoverRequestCache.shared.evict(sourceKey: source?.key, url: imageUrl)
+        guard !retriedAfterFailure else {
+            onLoadFailure?(imageUrl)
+            return
+        }
+        retriedAfterFailure = true
+        imageRequest = nil
+        imageRequestUrl = nil
+        Task {
+            await loadImageRequest(url: imageUrl)
         }
     }
 
@@ -244,5 +287,11 @@ final class CoverRequestCache {
         defer { lock.unlock() }
         if requests.count > 1000 { requests.removeAll() }
         requests[key(sourceKey: sourceKey, url: url)] = (request, Date())
+    }
+
+    func evict(sourceKey: String?, url: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        requests.removeValue(forKey: key(sourceKey: sourceKey, url: url))
     }
 }

@@ -20,6 +20,9 @@ struct MangaCoverView: View {
     var contentMode: ContentMode = .fill
     var placeholder = "MangaPlaceholder"
     var bookmarked: Bool = false
+    // forwarded to the image view: called with the cover url when it
+    // definitively failed to load (after its retry)
+    var onLoadFailure: ((String) -> Void)?
     // optional language badge for the cover's top-left corner, in the
     // same style as the waterfall items' badge; nil shows nothing
     var languageBadgeText: String? = nil
@@ -32,7 +35,8 @@ struct MangaCoverView: View {
             height: height,
             downsampleWidth: downsampleWidth,
             contentMode: contentMode,
-            placeholder: placeholder
+            placeholder: placeholder,
+            onLoadFailure: onLoadFailure
         )
         .overlay(
             bookmarkView,
