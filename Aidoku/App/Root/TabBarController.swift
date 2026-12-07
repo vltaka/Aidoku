@@ -15,8 +15,10 @@ class TabBarController: UITabBarController {
     private var cancellables: [AnyCancellable] = []
 
     private var settingsPath: NavigationCoordinator?
-    @available(iOS 18.0, *)
-    private var settingsTab: UITab?
+    // the settings tab (iOS 26 tabs API), held as AnyObject because a
+    // stored property can't carry an availability marker; compared by
+    // identity in checkForSettingsPop
+    private var settingsTabObject: AnyObject?
     private weak var settingsContentController: UIViewController?
     private var settingsWasSelected = false
 
@@ -142,6 +144,17 @@ class TabBarController: UITabBarController {
         }
         self.settingsPath = settingsPath
         settingsContentController = settingsViewController
+        // pushes from settings (search results, the log page) belong
+        // in the UIKit navigation controller the settings content
+        // itself sits in — on iPhone that's the More tab's — not in
+        // the SwiftUI stack's own controller; see the provider's note
+        // in NavigationCoordinator. When there is no such controller
+        // (or the else branch above, where the content controller is
+        // the navigation controller itself), the provider yields nil
+        // and pushes fall back to the coordinator's own controller.
+        settingsPath.pushNavigationControllerProvider = { [weak settingsViewController] in
+            settingsViewController?.navigationController
+        }
 
         libraryViewController.navigationBar.prefersLargeTitles = true
         browseViewController.navigationBar.prefersLargeTitles = true
@@ -196,7 +209,7 @@ class TabBarController: UITabBarController {
                 $0.preferredPlacement = .fixed
             }
             tabs = fixedTabs + [searchTab]
-            settingsTab = fixedTabs.first(where: { $0.identifier == "4" })
+            settingsTabObject = fixedTabs.first(where: { $0.identifier == "4" })
         } else {
             libraryViewController.tabBarItem = UITabBarItem(
                 title: NSLocalizedString("LIBRARY"),
@@ -400,7 +413,7 @@ extension TabBarController: UITabBarControllerDelegate {
         // settings never popped it, and reselecting those tabs silently
         // reset the settings stack instead
         let isSettingsSelected: Bool
-        if #available(iOS 18.0, *), let settingsTab {
+        if #available(iOS 18.0, *), let settingsTab = settingsTabObject as? UITab {
             isSettingsSelected = selectedTab === settingsTab
         } else if let settingsContentController {
             isSettingsSelected = selectedViewController === settingsContentController
