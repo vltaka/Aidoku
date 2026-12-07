@@ -235,6 +235,28 @@ class SearchViewController: UIViewController {
             containerView.alpha = 1
             containerView.isHidden = false
         }
+        // the history list lays out against a zero top inset until the
+        // search bar finishes activating, so for a moment it paints
+        // over the filter chips; keep it hidden until the transition
+        // is over, then fade it in at its settled position
+        if animated {
+            mainHostingController.view.alpha = 0
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if mainHostingController.view.alpha == 0 {
+            UIView.animate(withDuration: 0.15) {
+                self.mainHostingController.view.alpha = 1
+            }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // an interrupted transition must not leave the list invisible
+        mainHostingController.view.alpha = 1
     }
 
     func search(for query: String) {

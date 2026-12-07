@@ -635,9 +635,10 @@ extension NewSourceViewController {
 
         // the auto-translate switch lives in this menu too (below the
         // website item), bound to the same setting as the "翻译"
-        // settings page; the element is deferred so its checkmark is
-        // read fresh every time the menu opens
-        let autoTranslateElement = UIDeferredMenuElement { completion in
+        // settings page; the element must be uncached — a plain
+        // deferred element caches its first result, which froze the
+        // checkmark at whatever state the menu first opened with
+        let autoTranslateElement = UIDeferredMenuElement.uncached { completion in
             let isOn = UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
             let action = UIAction(
                 title: "自动翻译标题",

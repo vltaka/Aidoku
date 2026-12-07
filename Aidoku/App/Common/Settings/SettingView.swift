@@ -620,13 +620,35 @@ extension SettingView {
                 Text(String(format: "%g", doubleBinding))
                     .foregroundStyle(Color.secondaryLabel)
                     .lineLimit(1)
-                Stepper(
-                    "",
-                    value: $doubleBinding,
-                    in: value.minimumValue...value.maximumValue,
-                    step: value.stepValue ?? 1
-                )
-                .labelsHidden()
+                if setting.key == "Reader.autoScrollSpeed" {
+                    // variable step for the auto-scroll speed: whole
+                    // numbers above 1, 0.2 steps from 1 down to 0.2, so
+                    // the speeds tied to the existing numbers don't move
+                    Stepper(
+                        "",
+                        onIncrement: {
+                            doubleBinding = min(
+                                value.maximumValue,
+                                doubleBinding < 1 ? (doubleBinding * 10 + 2).rounded() / 10 : doubleBinding + 1
+                            )
+                        },
+                        onDecrement: {
+                            doubleBinding = max(
+                                value.minimumValue,
+                                doubleBinding <= 1 ? (doubleBinding * 10 - 2).rounded() / 10 : doubleBinding - 1
+                            )
+                        }
+                    )
+                    .labelsHidden()
+                } else {
+                    Stepper(
+                        "",
+                        value: $doubleBinding,
+                        in: value.minimumValue...value.maximumValue,
+                        step: value.stepValue ?? 1
+                    )
+                    .labelsHidden()
+                }
             } else {
                 Text("Error: Invalid stepper range")
             }

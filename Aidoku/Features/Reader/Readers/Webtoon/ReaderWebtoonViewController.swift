@@ -338,7 +338,7 @@ extension ReaderWebtoonViewController {
 
         restorePreloadRange()
 
-        let speed = max(UserDefaults.standard.integer(forKey: "Reader.autoScrollSpeed"), 1)
+        let speed = max(UserDefaults.standard.double(forKey: "Reader.autoScrollSpeed"), 0.2)
         let distance = CGFloat(speed * 100) * CGFloat(displayLink.timestamp - previousTimestamp)
         let minimumY = -scrollView.adjustedContentInset.top
         let maximumY = max(

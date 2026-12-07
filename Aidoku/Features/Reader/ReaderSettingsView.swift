@@ -565,7 +565,7 @@ extension ReaderSettingsView {
                         key: "Reader.autoScrollSpeed",
                         title: NSLocalizedString("AUTO_SCROLL_SPEED"),
                         requires: "Reader.autoScroll",
-                        value: .stepper(.init(minimumValue: 1, maximumValue: 10, stepValue: 1))
+                        value: .stepper(.init(minimumValue: 0.2, maximumValue: 10, stepValue: 1))
                     )
                 )
                 SettingView(
