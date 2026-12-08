@@ -22,8 +22,16 @@ class MangaListViewController: MangaCollectionViewController {
     var baseFilters: [FilterValue] = []
     var getFilteredEntries: ((Int, [FilterValue]) async throws -> AidokuRunner.MangaPageResult)?
 
-    private var filterDefinitions: [AidokuRunner.Filter]?
-    private var enabledFilters: [FilterValue] = []
+    private var filterDefinitions: [AidokuRunner.Filter]? {
+        didSet {
+            refreshFilterHeader()
+        }
+    }
+    private var enabledFilters: [FilterValue] = [] {
+        didSet {
+            refreshFilterHeader()
+        }
+    }
     private var filtersEmpty = false
     private var filterHeaderController: UIHostingController<SearchFilterHeaderView>?
 
@@ -59,6 +67,24 @@ class MangaListViewController: MangaCollectionViewController {
     /// its height, so the results start below it and scroll under
     /// it (it has a solid background).
     private func installFilterHeader() {
+        let headerController = UIHostingController(rootView: makeFilterHeaderView())
+        headerController.view.backgroundColor = .systemBackground
+        headerController.view.translatesAutoresizingMaskIntoConstraints = false
+        // hidden until the filters land: the page never shows the
+        // header's loading spinner as an empty black strip (glak)
+        headerController.view.isHidden = true
+        addChild(headerController)
+        view.addSubview(headerController.view)
+        headerController.didMove(toParent: self)
+        NSLayoutConstraint.activate([
+            headerController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            headerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        filterHeaderController = headerController
+    }
+
+    private func makeFilterHeaderView() -> SearchFilterHeaderView {
         let filtersBinding = Binding<[AidokuRunner.Filter]?>(
             get: { [weak self] in self?.filterDefinitions },
             set: { [weak self] in self?.filterDefinitions = $0 }
@@ -77,29 +103,30 @@ class MangaListViewController: MangaCollectionViewController {
             get: { [weak self] in self?.filtersEmpty ?? false },
             set: { [weak self] in self?.filtersEmpty = $0 }
         )
-        let headerController = UIHostingController(
-            rootView: SearchFilterHeaderView(
-                source: source,
-                filters: filtersBinding,
-                search: .constant(""),
-                enabledFilters: enabledFiltersBinding,
-                filtersEmpty: filtersEmptyBinding,
-                onFilterButtonClick: { [weak self] in
-                    self?.presentFilterSheet()
-                }
-            )
+        return SearchFilterHeaderView(
+            source: source,
+            filters: filtersBinding,
+            search: .constant(""),
+            enabledFilters: enabledFiltersBinding,
+            filtersEmpty: filtersEmptyBinding,
+            onFilterButtonClick: { [weak self] in
+                self?.presentFilterSheet()
+            }
         )
-        headerController.view.backgroundColor = .systemBackground
-        headerController.view.translatesAutoresizingMaskIntoConstraints = false
-        addChild(headerController)
-        view.addSubview(headerController.view)
-        headerController.didMove(toParent: self)
-        NSLayoutConstraint.activate([
-            headerController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            headerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
-        filterHeaderController = headerController
+    }
+
+    /// Rebuild the header's SwiftUI content after the values it
+    /// renders from change. They reach it through plain closure
+    /// bindings, which SwiftUI does not observe, so without this
+    /// the header sits on its loading spinner forever even though
+    /// the filters arrived — the source search page refreshes its
+    /// hosting controllers from its properties' didSet for the
+    /// same reason.
+    private func refreshFilterHeader() {
+        guard let filterHeaderController else { return }
+        filterHeaderController.rootView = makeFilterHeaderView()
+        filterHeaderController.view.isHidden = filterDefinitions == nil
+        view.setNeedsLayout()
     }
 
     private func presentFilterSheet() {
@@ -139,7 +166,7 @@ class MangaListViewController: MangaCollectionViewController {
         super.viewDidLayoutSubviews()
 
         guard let filterHeaderController else { return }
-        let height = filterHeaderController.view.frame.height
+        let height = filterHeaderController.view.isHidden ? 0 : filterHeaderController.view.frame.height
         if collectionView.contentInset.top != height {
             collectionView.contentInset.top = height
             collectionView.verticalScrollIndicatorInsets.top = height

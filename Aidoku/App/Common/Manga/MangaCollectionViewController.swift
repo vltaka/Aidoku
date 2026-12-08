@@ -569,10 +569,16 @@ extension MangaCollectionViewController {
     }
 
     /// Put the scroll position back where the recorded anchor says
-    /// it was. The layout may need a few passes after the app comes
-    /// back (covers arriving revise the waterfall's heights), so
-    /// the attempt repeats until the anchor item measurably sits at
-    /// its recorded offset, or gives up after a couple of seconds.
+    /// it was — but only if it actually moved. Backgrounding often
+    /// leaves the position untouched, and yanking the offset anyway
+    /// made the page visibly flash on return (glak), so every pass
+    /// measures first: an anchor already sitting at its recorded
+    /// offset ends the restore without the offset ever being
+    /// written. When the position really was reset, the layout may
+    /// need a few passes to settle (covers arriving revise the
+    /// waterfall's heights), so the attempt repeats until the
+    /// anchor measurably lands, or gives up after a couple of
+    /// seconds.
     private func attemptScrollRestore(attempt: Int = 0) {
         guard scrollRestorePending, let anchor = savedScrollAnchor else { return }
         guard
@@ -584,32 +590,35 @@ extension MangaCollectionViewController {
             return
         }
         collectionView.layoutIfNeeded()
-        if let attributes = collectionView.layoutAttributesForItem(at: indexPath) {
-            let top = collectionView.adjustedContentInset.top
-            let maximumY = max(
-                -top,
-                collectionView.contentSize.height
-                    - collectionView.bounds.height
-                    + collectionView.adjustedContentInset.bottom
-            )
-            let target = min(max(attributes.frame.minY - anchor.delta - top, -top), maximumY)
-            collectionView.setContentOffset(
-                CGPoint(x: collectionView.contentOffset.x, y: target),
-                animated: false
-            )
+        guard let attributes = collectionView.layoutAttributesForItem(at: indexPath) else {
+            retryScrollRestore(attempt: attempt)
+            return
         }
+        let top = collectionView.adjustedContentInset.top
+        let currentDelta = attributes.frame.minY - (collectionView.contentOffset.y + top)
+        if abs(currentDelta - anchor.delta) < 2 {
+            // the position survived the backgrounding (or has
+            // landed): finish without touching the offset
+            scrollRestorePending = false
+            return
+        }
+        let maximumY = max(
+            -top,
+            collectionView.contentSize.height
+                - collectionView.bounds.height
+                + collectionView.adjustedContentInset.bottom
+        )
+        let target = min(max(attributes.frame.minY - anchor.delta - top, -top), maximumY)
+        collectionView.setContentOffset(
+            CGPoint(x: collectionView.contentOffset.x, y: target),
+            animated: false
+        )
+        retryScrollRestore(attempt: attempt)
+    }
+
+    private func retryScrollRestore(attempt: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, scrollRestorePending else { return }
-            if
-                let attributes = collectionView.layoutAttributesForItem(at: indexPath)
-            {
-                let delta = attributes.frame.minY
-                    - (collectionView.contentOffset.y + collectionView.adjustedContentInset.top)
-                if abs(delta - anchor.delta) < 2 {
-                    scrollRestorePending = false
-                    return
-                }
-            }
             if attempt < 16 {
                 attemptScrollRestore(attempt: attempt + 1)
             } else {

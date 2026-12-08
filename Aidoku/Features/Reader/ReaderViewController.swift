@@ -141,21 +141,41 @@ class ReaderViewController: BaseObservingViewController {
         )
 
     /// The auto-scroll speed stepper that sits beside the auto-scroll
-    /// button (glak): the same control as the settings page's — the
-    /// current speed and a capsule with − and + stepping it with the
-    /// same variable step (0.2 up to 1, whole numbers above). It is
-    /// glued to the button, not to the screen: with the button on the
-    /// right it sits at the button's left, with the button on the
-    /// left it sits at the button's right. Shown only while its
-    /// reader setting is on.
+    /// button (glak): − and + stepping the speed with the same
+    /// variable step as the settings page's stepper (0.2 up to 1,
+    /// whole numbers above), with the current speed shown between
+    /// them. It is glued to the button, not to the screen: with the
+    /// button on the right it sits at the button's left, with the
+    /// button on the left it sits at the button's right. Shown only
+    /// while its reader setting is on.
     private lazy var autoScrollSpeedLabel: UILabel = {
         let label = UILabel()
-        label.font = .systemFont(ofSize: 15, weight: .medium)
-        label.textColor = .secondaryLabel
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.textColor = .label
+        label.textAlignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }()
-    private lazy var autoScrollSpeedControl: UIView = {
+
+    /// The stepper's pill: the same glass as the auto-scroll button
+    /// itself (liquid glass on iOS 26, a thin dark blur below), so
+    /// the page shows through it instead of a solid slab covering
+    /// the art, and the speed sits inside it in the label color,
+    /// where it stays legible (glak). The scroll-dimming alpha is
+    /// applied to the pill; the plain container below carries the
+    /// show/hide animation, so the two never fight over one view.
+    private lazy var autoScrollSpeedPill: UIVisualEffectView = {
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            effect = UIGlassEffect(style: .regular)
+        } else {
+            effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        }
+        let pill = UIVisualEffectView(effect: effect)
+        pill.layer.cornerRadius = 18
+        pill.clipsToBounds = true
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
         let minusButton = UIButton(configuration: .plain())
         minusButton.configuration?.image = UIImage(systemName: "minus")
         minusButton.tintColor = .label
@@ -168,53 +188,47 @@ class ReaderViewController: BaseObservingViewController {
         plusButton.translatesAutoresizingMaskIntoConstraints = false
         plusButton.addTarget(self, action: #selector(increaseAutoScrollSpeed), for: .touchUpInside)
 
-        let divider = UIView()
-        divider.backgroundColor = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-
-        let capsule = UIView()
-        capsule.backgroundColor = .secondarySystemBackground
-        capsule.layer.cornerRadius = 18
-        capsule.translatesAutoresizingMaskIntoConstraints = false
-        capsule.addSubview(minusButton)
-        capsule.addSubview(divider)
-        capsule.addSubview(plusButton)
+        let content = pill.contentView
+        content.addSubview(minusButton)
+        content.addSubview(autoScrollSpeedLabel)
+        content.addSubview(plusButton)
         NSLayoutConstraint.activate([
-            minusButton.leadingAnchor.constraint(equalTo: capsule.leadingAnchor),
-            minusButton.topAnchor.constraint(equalTo: capsule.topAnchor),
-            minusButton.bottomAnchor.constraint(equalTo: capsule.bottomAnchor),
+            minusButton.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            minusButton.topAnchor.constraint(equalTo: content.topAnchor),
+            minusButton.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             minusButton.widthAnchor.constraint(equalToConstant: 44),
 
-            divider.centerXAnchor.constraint(equalTo: capsule.centerXAnchor),
-            divider.centerYAnchor.constraint(equalTo: capsule.centerYAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
-            divider.heightAnchor.constraint(equalToConstant: 20),
+            autoScrollSpeedLabel.leadingAnchor.constraint(equalTo: minusButton.trailingAnchor),
+            autoScrollSpeedLabel.trailingAnchor.constraint(equalTo: plusButton.leadingAnchor),
+            autoScrollSpeedLabel.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            autoScrollSpeedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 30),
 
-            plusButton.trailingAnchor.constraint(equalTo: capsule.trailingAnchor),
-            plusButton.topAnchor.constraint(equalTo: capsule.topAnchor),
-            plusButton.bottomAnchor.constraint(equalTo: capsule.bottomAnchor),
+            plusButton.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            plusButton.topAnchor.constraint(equalTo: content.topAnchor),
+            plusButton.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             plusButton.widthAnchor.constraint(equalToConstant: 44),
 
-            capsule.widthAnchor.constraint(equalToConstant: 89),
-            capsule.heightAnchor.constraint(equalToConstant: 36)
+            pill.heightAnchor.constraint(equalToConstant: 36)
         ])
-
+        return pill
+    }()
+    private lazy var autoScrollSpeedControl: UIView = {
         let control = UIView()
         control.translatesAutoresizingMaskIntoConstraints = false
         control.isHidden = true
-        control.addSubview(autoScrollSpeedLabel)
-        control.addSubview(capsule)
+        control.alpha = 0
+        control.addSubview(autoScrollSpeedPill)
         NSLayoutConstraint.activate([
-            autoScrollSpeedLabel.leadingAnchor.constraint(equalTo: control.leadingAnchor),
-            autoScrollSpeedLabel.centerYAnchor.constraint(equalTo: control.centerYAnchor),
-
-            capsule.leadingAnchor.constraint(equalTo: autoScrollSpeedLabel.trailingAnchor, constant: 8),
-            capsule.trailingAnchor.constraint(equalTo: control.trailingAnchor),
-            capsule.topAnchor.constraint(equalTo: control.topAnchor),
-            capsule.bottomAnchor.constraint(equalTo: control.bottomAnchor)
+            autoScrollSpeedPill.leadingAnchor.constraint(equalTo: control.leadingAnchor),
+            autoScrollSpeedPill.trailingAnchor.constraint(equalTo: control.trailingAnchor),
+            autoScrollSpeedPill.topAnchor.constraint(equalTo: control.topAnchor),
+            autoScrollSpeedPill.bottomAnchor.constraint(equalTo: control.bottomAnchor)
         ])
         return control
     }()
+    /// Whether the speed stepper is currently presented; its
+    /// show/hide animation only runs when this flips.
+    private var speedControlPresented = false
     private lazy var autoScrollSpeedControlLeadingConstraint =
         autoScrollSpeedControl.leadingAnchor.constraint(
             equalTo: autoScrollButton.trailingAnchor,
@@ -969,10 +983,42 @@ extension ReaderViewController {
         }
 
         autoScrollButton.isHidden = !visible
-        autoScrollSpeedControl.isHidden = !visible
-            || !UserDefaults.standard.bool(forKey: AppSettings.reader.autoScrollSpeedControl.key)
+
+        // the speed stepper fades and grows in (and out) instead of
+        // snapping, and the buttons beside it slide with it (glak)
+        let speedControlShouldShow = visible
+            && UserDefaults.standard.bool(forKey: AppSettings.reader.autoScrollSpeedControl.key)
+        let speedControlChanged = speedControlShouldShow != speedControlPresented
+        if speedControlChanged {
+            speedControlPresented = speedControlShouldShow
+            if speedControlShouldShow {
+                autoScrollSpeedControl.isHidden = false
+                autoScrollSpeedControl.transform = .init(scaleX: 0.85, y: 0.85)
+                UIView.animate(
+                    withDuration: 0.22,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState]
+                ) {
+                    self.autoScrollSpeedControl.alpha = 1
+                    self.autoScrollSpeedControl.transform = .identity
+                }
+            } else {
+                UIView.animate(
+                    withDuration: 0.18,
+                    delay: 0,
+                    options: [.curveEaseIn, .beginFromCurrentState]
+                ) {
+                    self.autoScrollSpeedControl.alpha = 0
+                    self.autoScrollSpeedControl.transform = .init(scaleX: 0.85, y: 0.85)
+                } completion: { _ in
+                    if !self.speedControlPresented {
+                        self.autoScrollSpeedControl.isHidden = true
+                    }
+                }
+            }
+        }
         updateAutoScrollSpeedLabel()
-        updateAutoScrollButtonPosition(visible: visible)
+        updateAutoScrollButtonPosition(visible: visible, animated: speedControlChanged)
         updateAutoScrollButtonIcon()
     }
 
@@ -1042,7 +1088,7 @@ extension ReaderViewController {
     private func setAutoScrollButtonDimmed(_ dimmed: Bool) {
         let alpha: CGFloat = dimmed && !isInteractingWithAutoScrollButton ? 0.5 : 1
 
-        guard autoScrollButton.alpha != alpha || autoScrollSpeedControl.alpha != alpha else { return }
+        guard autoScrollButton.alpha != alpha || autoScrollSpeedPill.alpha != alpha else { return }
 
         UIView.animate(
             withDuration: 0.2,
@@ -1050,7 +1096,7 @@ extension ReaderViewController {
             options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]
         ) {
             self.autoScrollButton.alpha = alpha
-            self.autoScrollSpeedControl.alpha = alpha
+            self.autoScrollSpeedPill.alpha = alpha
         }
     }
 
