@@ -238,16 +238,19 @@ class SearchViewController: UIViewController {
         // the history list lays out against a zero top inset until the
         // search bar finishes activating, so for a moment it paints
         // over the filter chips; keep it hidden until the transition
-        // is over, then fade it in at its settled position
-        if animated {
-            mainHostingController.view.alpha = 0
-        }
+        // is over, then fade it in at its settled position. Note: tab
+        // selection delivers animated == false here, so this must not
+        // be gated on the flag (the first attempt was, and never hid)
+        mainHostingController.view.alpha = 0
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if mainHostingController.view.alpha == 0 {
-            UIView.animate(withDuration: 0.15) {
+            // the search bar is still activating (and the list's top
+            // inset still settling) right after the tab appears; wait
+            // it out, then fade the list in at its final position
+            UIView.animate(withDuration: 0.2, delay: 0.25, options: []) {
                 self.mainHostingController.view.alpha = 1
             }
         }
