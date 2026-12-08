@@ -277,6 +277,12 @@ class SearchViewController: UIViewController {
 
     private func fadeInSearchContent() {
         waitingForSearchPresentation = false
+        // every path that reveals this page also restores the query
+        // text; the safety-net path above reaches here without a
+        // didPresent callback ever arriving (e.g. the search tab on
+        // iPad settles into its resting state without completing a
+        // presentation), and the bar would otherwise stay empty
+        restoreSearchBarText()
         guard mainHostingController.view.alpha == 0 else { return }
         UIView.animate(withDuration: 0.2) {
             self.mainHostingController.view.alpha = 1
