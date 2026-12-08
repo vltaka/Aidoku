@@ -14,6 +14,7 @@ class SearchViewController: UIViewController {
     private let searchController: UISearchController = .init(searchResultsController: nil)
 
     private var isSearchBarActive = false
+    private var waitingForSearchPresentation = false
     private var hasLoadedSources = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -170,6 +171,7 @@ class SearchViewController: UIViewController {
 
         searchController.hidesNavigationBarDuringPresentation = true
         searchController.searchBar.delegate = self
+        searchController.delegate = self
 
         // add search filters to scope bar
         searchController.searchBar.showsScopeBar = true
@@ -241,25 +243,43 @@ class SearchViewController: UIViewController {
         // is over, then fade it in at its settled position. Note: tab
         // selection delivers animated == false here, so this must not
         // be gated on the flag (the first attempt was, and never hid)
+        mainHostingController.view.layer.removeAllAnimations()
         mainHostingController.view.alpha = 0
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if mainHostingController.view.alpha == 0 {
-            // the search bar is still activating (and the list's top
-            // inset still settling) right after the tab appears; wait
-            // it out, then fade the list in at its final position
-            UIView.animate(withDuration: 0.2, delay: 0.25, options: []) {
-                self.mainHostingController.view.alpha = 1
+        guard mainHostingController.view.alpha == 0 else { return }
+        if searchController.isBeingPresented {
+            // the search bar is still sliding in and the list's top
+            // inset with it; didPresentSearchController fades the
+            // list in once it has docked. The delayed call is a
+            // safety net in case that callback doesn't arrive.
+            waitingForSearchPresentation = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, waitingForSearchPresentation else { return }
+                fadeInSearchContent()
             }
+        } else {
+            // no presentation in flight (e.g. returning from a pushed
+            // page); the list never mislays out, fade it straight in
+            fadeInSearchContent()
         }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         // an interrupted transition must not leave the list invisible
+        waitingForSearchPresentation = false
         mainHostingController.view.alpha = 1
+    }
+
+    private func fadeInSearchContent() {
+        waitingForSearchPresentation = false
+        guard mainHostingController.view.alpha == 0 else { return }
+        UIView.animate(withDuration: 0.2) {
+            self.mainHostingController.view.alpha = 1
+        }
     }
 
     func search(for query: String) {
@@ -399,5 +419,19 @@ extension SearchViewController: UISearchBarDelegate {
 
     func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
         isSearchBarActive = false
+    }
+}
+
+extension SearchViewController: UISearchControllerDelegate {
+    // a presentation that starts after the page already appeared
+    // (tapping the search field by hand) mislays the list out the
+    // same way; hide it again and let the dock fade it back in
+    func willPresentSearchController(_ searchController: UISearchController) {
+        mainHostingController.view.layer.removeAllAnimations()
+        mainHostingController.view.alpha = 0
+    }
+
+    func didPresentSearchController(_ searchController: UISearchController) {
+        fadeInSearchContent()
     }
 }
