@@ -277,21 +277,6 @@ class SearchViewController: UIViewController {
 
     private func fadeInSearchContent() {
         waitingForSearchPresentation = false
-        // every path that reveals this page also restores the query
-        // text; the safety-net path above reaches here without a
-        // didPresent callback ever arriving (e.g. the search tab on
-        // iPad settles into its resting state without completing a
-        // presentation), and the bar would otherwise stay empty
-        restoreSearchBarText()
-        // the filter row lives in the search bar's scope container,
-        // whose frame is only laid out when the bar lays out; on
-        // first appearance that layout happens before the page
-        // settles and leaves the row overlapping the search field,
-        // and nothing lays it out again afterwards (navigating away
-        // and back fixes it, because the return forces a fresh bar
-        // layout). Force that layout here, once the page has settled
-        searchController.searchBar.setNeedsLayout()
-        searchController.searchBar.layoutIfNeeded()
         guard mainHostingController.view.alpha == 0 else { return }
         UIView.animate(withDuration: 0.2) {
             self.mainHostingController.view.alpha = 1
