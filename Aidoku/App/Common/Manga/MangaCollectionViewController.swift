@@ -39,6 +39,20 @@ class MangaCollectionViewController: BaseCollectionViewController {
     var entries: [AidokuRunner.Manga] = []
     var bookmarkedItems: Set<String> = []
 
+    /// The scroll anchor recorded while browsing: the identity of
+    /// the first visible entry and how far its top sits from the
+    /// top of the visible area. Backgrounding the app can lose this
+    /// page's scroll position (nothing reloads — the collection
+    /// view simply comes back at the top), so on return the anchor
+    /// is what the position is restored from (glak).
+    private var savedScrollAnchor: (key: String, delta: CGFloat)?
+    /// Set when the app backgrounds while this page is scrolled
+    /// deep; while it is set, anchor recording is frozen, so the
+    /// reset position at the top cannot overwrite the deep anchor
+    /// before the restore lands (the self-poisoning the listing
+    /// pages' restore had to learn about).
+    private var scrollRestorePending = false
+
     struct SkeletonView: View {
         let usesListLayout: Bool
         let containerWidth: CGFloat
@@ -172,6 +186,25 @@ class MangaCollectionViewController: BaseCollectionViewController {
             if self.bookmarkedItems.remove(entry.key) != nil {
                 self.updateBookmarkBadge(for: entry)
             }
+        }
+
+        // backgrounding while scrolled deep arms the scroll restore;
+        // becoming active again with the restore still owed runs it
+        addObserver(forName: UIApplication.didEnterBackgroundNotification) { [weak self] _ in
+            guard
+                let self,
+                isViewLoaded,
+                view.window != nil,
+                savedScrollAnchor != nil,
+                collectionView.contentOffset.y > -collectionView.adjustedContentInset.top + 40
+            else {
+                return
+            }
+            scrollRestorePending = true
+        }
+        addObserver(forName: UIApplication.didBecomeActiveNotification) { [weak self] _ in
+            guard let self, scrollRestorePending, isViewLoaded, view.window != nil else { return }
+            attemptScrollRestore()
         }
     }
 
@@ -317,6 +350,20 @@ extension MangaCollectionViewController {
         snapshot.appendSections([.regular])
         snapshot.appendItems(entries.unique(), toSection: .regular)
         dataSource.apply(snapshot)
+
+        // auto-translate reaches the pages built on this controller
+        // (the source search page, the author/tag result pages) the
+        // same way it reaches the home components: whatever entries
+        // land here are offered to the pump, grouped by their source;
+        // the pump itself decides per source whether it is on, and
+        // titles it already attempted this session are skipped (glak)
+        var entriesBySource: [String: [(mangaKey: String, title: String)]] = [:]
+        for entry in entries {
+            entriesBySource[entry.sourceKey, default: []].append((mangaKey: entry.key, title: entry.title))
+        }
+        for (sourceKey, sourceEntries) in entriesBySource {
+            AutoTitleTranslator.enqueue(sourceKey: sourceKey, entries: sourceEntries)
+        }
     }
 
     /// A stored translation changed. When the change names the
@@ -473,7 +520,101 @@ extension MangaCollectionViewController {
                 })
             }
 
+            // the same translate toggle the library's menu carries
+            // (glak): one action whose title follows the title's
+            // state — 翻译标题, or 显示原文 while a translation is
+            // showing — running the badge's cycle
+            let isTranslated = TitleTranslationStore.shared.translatedTitle(
+                sourceKey: entry.sourceKey,
+                mangaKey: entry.key
+            ) != nil
+            actions.append(UIAction(
+                title: isTranslated ? "显示原文" : "翻译标题",
+                image: UIImage(systemName: "character.bubble")
+            ) { _ in
+                TitleTranslator.toggle(
+                    sourceKey: entry.sourceKey,
+                    mangaKey: entry.key,
+                    originalTitle: entry.title
+                )
+            })
+
             return UIMenu(title: "", children: actions)
+        }
+    }
+
+    // MARK: Scroll position restore
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView == collectionView, !scrollRestorePending else { return }
+        guard
+            let topIndex = collectionView.indexPathsForVisibleItems.map(\.item).min(),
+            let manga = dataSource.itemIdentifier(for: IndexPath(item: topIndex, section: 0)),
+            let attributes = collectionView.layoutAttributesForItem(
+                at: IndexPath(item: topIndex, section: 0)
+            )
+        else {
+            return
+        }
+        savedScrollAnchor = (
+            key: "\(manga.sourceKey)|\(manga.key)",
+            delta: attributes.frame.minY
+                - (collectionView.contentOffset.y + collectionView.adjustedContentInset.top)
+        )
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        // the user taking over cancels a restore that is still owed
+        scrollRestorePending = false
+    }
+
+    /// Put the scroll position back where the recorded anchor says
+    /// it was. The layout may need a few passes after the app comes
+    /// back (covers arriving revise the waterfall's heights), so
+    /// the attempt repeats until the anchor item measurably sits at
+    /// its recorded offset, or gives up after a couple of seconds.
+    private func attemptScrollRestore(attempt: Int = 0) {
+        guard scrollRestorePending, let anchor = savedScrollAnchor else { return }
+        guard
+            let manga = entries.first(where: { "\($0.sourceKey)|\($0.key)" == anchor.key }),
+            let indexPath = dataSource.indexPath(for: manga)
+        else {
+            // the entries changed while away; the position is gone
+            scrollRestorePending = false
+            return
+        }
+        collectionView.layoutIfNeeded()
+        if let attributes = collectionView.layoutAttributesForItem(at: indexPath) {
+            let top = collectionView.adjustedContentInset.top
+            let maximumY = max(
+                -top,
+                collectionView.contentSize.height
+                    - collectionView.bounds.height
+                    + collectionView.adjustedContentInset.bottom
+            )
+            let target = min(max(attributes.frame.minY - anchor.delta - top, -top), maximumY)
+            collectionView.setContentOffset(
+                CGPoint(x: collectionView.contentOffset.x, y: target),
+                animated: false
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, scrollRestorePending else { return }
+            if
+                let attributes = collectionView.layoutAttributesForItem(at: indexPath)
+            {
+                let delta = attributes.frame.minY
+                    - (collectionView.contentOffset.y + collectionView.adjustedContentInset.top)
+                if abs(delta - anchor.delta) < 2 {
+                    scrollRestorePending = false
+                    return
+                }
+            }
+            if attempt < 16 {
+                attemptScrollRestore(attempt: attempt + 1)
+            } else {
+                scrollRestorePending = false
+            }
         }
     }
 

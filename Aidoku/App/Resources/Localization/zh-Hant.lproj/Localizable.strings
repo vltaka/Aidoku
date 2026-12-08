@@ -307,6 +307,7 @@
 "%i_PAGES_LEFT" = "剩%i頁";
 "WEBTOON" = "條漫";
 "AUTO_SCROLL_PAUSE_ON_BARS" = "顯示選單時暫停自動滾動";
+"AUTO_SCROLL_SPEED_CONTROL" = "在閱讀器中顯示速度調節";
 "MENU_TAP_AREA" = "呼出選單區域";
 "TAP_AREA_FULL" = "全部區域";
 "TAP_AREA_THIRD" = "中間 1/3";

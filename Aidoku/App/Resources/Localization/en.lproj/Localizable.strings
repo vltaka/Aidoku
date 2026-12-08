@@ -859,6 +859,7 @@
 "AUTO_SCROLL_SPEED" = "Auto Scroll Speed";
 "AUTO_SCROLL_POSITION" = "Auto Scroll Position";
 "AUTO_SCROLL_PAUSE_ON_BARS" = "Pause Auto Scroll While Menu Is Shown";
+"AUTO_SCROLL_SPEED_CONTROL" = "Show Speed Control in Reader";
 "MENU_TAP_AREA" = "Menu Tap Area";
 "MENU_TAP_AREA_FOLLOWS_IMAGE" = "(Adapts to Image)";
 "TAP_AREA_FULL" = "Full Screen";

@@ -581,6 +581,14 @@ extension ReaderSettingsView {
                 )
                 SettingView(
                     setting: .init(
+                        key: AppSettings.reader.autoScrollSpeedControl.key,
+                        title: NSLocalizedString("AUTO_SCROLL_SPEED_CONTROL"),
+                        requires: "Reader.autoScroll",
+                        value: .toggle(.init())
+                    )
+                )
+                SettingView(
+                    setting: .init(
                         key: AppSettings.reader.autoScrollPauseOnBars.key,
                         title: NSLocalizedString("AUTO_SCROLL_PAUSE_ON_BARS"),
                         requires: "Reader.autoScroll",

@@ -201,10 +201,9 @@ struct MangaDetailsHeaderView: View {
                                 guard let author = authors.first else { return }
 
                                 let viewController = MangaListViewController(source: source, title: author)
-                                viewController.getEntries = { page in
-                                    try await source.getSearchMangaList(query: nil, page: page, filters: [
-                                        .text(id: "author", value: author)
-                                    ])
+                                viewController.baseFilters = [.text(id: "author", value: author)]
+                                viewController.getFilteredEntries = { page, filters in
+                                    try await source.getSearchMangaList(query: nil, page: page, filters: filters)
                                 }
                                 path.push(viewController)
                             } label: {
@@ -458,10 +457,9 @@ struct MangaDetailsHeaderView: View {
                         if let source, let filter = source.matchingGenreFilter(for: tag) {
                             Button {
                                 let viewController = MangaListViewController(source: source, title: tag)
-                                viewController.getEntries = { page in
-                                    try await source.getSearchMangaList(query: nil, page: page, filters: [
-                                        filter
-                                    ])
+                                viewController.baseFilters = [filter]
+                                viewController.getFilteredEntries = { page, filters in
+                                    try await source.getSearchMangaList(query: nil, page: page, filters: filters)
                                 }
                                 path.push(viewController)
                             } label: {

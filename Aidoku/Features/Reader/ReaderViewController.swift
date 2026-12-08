@@ -134,6 +134,97 @@ class ReaderViewController: BaseObservingViewController {
             equalTo: autoScrollButton.leadingAnchor,
             constant: -16
         )
+    private lazy var descriptionTrailingToSpeedControlConstraint =
+        descriptionButtonController.view.trailingAnchor.constraint(
+            equalTo: autoScrollSpeedControl.leadingAnchor,
+            constant: -16
+        )
+
+    /// The auto-scroll speed stepper that sits beside the auto-scroll
+    /// button (glak): the same control as the settings page's — the
+    /// current speed and a capsule with − and + stepping it with the
+    /// same variable step (0.2 up to 1, whole numbers above). It is
+    /// glued to the button, not to the screen: with the button on the
+    /// right it sits at the button's left, with the button on the
+    /// left it sits at the button's right. Shown only while its
+    /// reader setting is on.
+    private lazy var autoScrollSpeedLabel: UILabel = {
+        let label = UILabel()
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.textColor = .secondaryLabel
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+    private lazy var autoScrollSpeedControl: UIView = {
+        let minusButton = UIButton(configuration: .plain())
+        minusButton.configuration?.image = UIImage(systemName: "minus")
+        minusButton.tintColor = .label
+        minusButton.translatesAutoresizingMaskIntoConstraints = false
+        minusButton.addTarget(self, action: #selector(decreaseAutoScrollSpeed), for: .touchUpInside)
+
+        let plusButton = UIButton(configuration: .plain())
+        plusButton.configuration?.image = UIImage(systemName: "plus")
+        plusButton.tintColor = .label
+        plusButton.translatesAutoresizingMaskIntoConstraints = false
+        plusButton.addTarget(self, action: #selector(increaseAutoScrollSpeed), for: .touchUpInside)
+
+        let divider = UIView()
+        divider.backgroundColor = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        let capsule = UIView()
+        capsule.backgroundColor = .secondarySystemBackground
+        capsule.layer.cornerRadius = 18
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+        capsule.addSubview(minusButton)
+        capsule.addSubview(divider)
+        capsule.addSubview(plusButton)
+        NSLayoutConstraint.activate([
+            minusButton.leadingAnchor.constraint(equalTo: capsule.leadingAnchor),
+            minusButton.topAnchor.constraint(equalTo: capsule.topAnchor),
+            minusButton.bottomAnchor.constraint(equalTo: capsule.bottomAnchor),
+            minusButton.widthAnchor.constraint(equalToConstant: 44),
+
+            divider.centerXAnchor.constraint(equalTo: capsule.centerXAnchor),
+            divider.centerYAnchor.constraint(equalTo: capsule.centerYAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            divider.heightAnchor.constraint(equalToConstant: 20),
+
+            plusButton.trailingAnchor.constraint(equalTo: capsule.trailingAnchor),
+            plusButton.topAnchor.constraint(equalTo: capsule.topAnchor),
+            plusButton.bottomAnchor.constraint(equalTo: capsule.bottomAnchor),
+            plusButton.widthAnchor.constraint(equalToConstant: 44),
+
+            capsule.widthAnchor.constraint(equalToConstant: 89),
+            capsule.heightAnchor.constraint(equalToConstant: 36)
+        ])
+
+        let control = UIView()
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.isHidden = true
+        control.addSubview(autoScrollSpeedLabel)
+        control.addSubview(capsule)
+        NSLayoutConstraint.activate([
+            autoScrollSpeedLabel.leadingAnchor.constraint(equalTo: control.leadingAnchor),
+            autoScrollSpeedLabel.centerYAnchor.constraint(equalTo: control.centerYAnchor),
+
+            capsule.leadingAnchor.constraint(equalTo: autoScrollSpeedLabel.trailingAnchor, constant: 8),
+            capsule.trailingAnchor.constraint(equalTo: control.trailingAnchor),
+            capsule.topAnchor.constraint(equalTo: control.topAnchor),
+            capsule.bottomAnchor.constraint(equalTo: control.bottomAnchor)
+        ])
+        return control
+    }()
+    private lazy var autoScrollSpeedControlLeadingConstraint =
+        autoScrollSpeedControl.leadingAnchor.constraint(
+            equalTo: autoScrollButton.trailingAnchor,
+            constant: 12
+        )
+    private lazy var autoScrollSpeedControlTrailingConstraint =
+        autoScrollSpeedControl.trailingAnchor.constraint(
+            equalTo: autoScrollButton.leadingAnchor,
+            constant: -12
+        )
 
     private var barToggleTapGesture: UITapGestureRecognizer?
     private var barToggleSecondaryTapGesture: UITapGestureRecognizer?
@@ -248,6 +339,7 @@ class ReaderViewController: BaseObservingViewController {
 
         add(child: descriptionButtonController)
         view.addSubview(autoScrollButton)
+        view.addSubview(autoScrollSpeedControl)
 
         toolbarItems = [toolbarButtonItemView]
         navigationController?.isToolbarHidden = false
@@ -305,7 +397,9 @@ class ReaderViewController: BaseObservingViewController {
 
             descriptionButtonController.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-            autoScrollButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+            autoScrollButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+
+            autoScrollSpeedControl.centerYAnchor.constraint(equalTo: autoScrollButton.centerYAnchor)
         ])
 
         updateAutoScrollButton()
@@ -324,6 +418,12 @@ class ReaderViewController: BaseObservingViewController {
         }
         addObserver(forName: "Reader.autoScroll") { [weak self] _ in
             self?.updateAutoScrollButton()
+        }
+        addObserver(forName: AppSettings.reader.autoScrollSpeedControl.key) { [weak self] _ in
+            self?.updateAutoScrollButton()
+        }
+        addObserver(forName: "Reader.autoScrollSpeed") { [weak self] _ in
+            self?.updateAutoScrollSpeedLabel()
         }
         addObserver(forName: .readerTapZones) { [weak self] _ in
             self?.updateTapZone()
@@ -869,6 +969,9 @@ extension ReaderViewController {
         }
 
         autoScrollButton.isHidden = !visible
+        autoScrollSpeedControl.isHidden = !visible
+            || !UserDefaults.standard.bool(forKey: AppSettings.reader.autoScrollSpeedControl.key)
+        updateAutoScrollSpeedLabel()
         updateAutoScrollButtonPosition(visible: visible)
         updateAutoScrollButtonIcon()
     }
@@ -884,9 +987,23 @@ extension ReaderViewController {
             self.autoScrollButtonLeadingConstraint.isActive = !isRightAligned
             self.autoScrollButtonTrailingConstraint.isActive = isRightAligned
 
+            // the speed stepper hugs the auto scroll button on the
+            // side facing away from the screen edge (glak): button on
+            // the right, stepper at the button's left; button on the
+            // left, stepper at the button's right
+            let speedControlVisible = visible
+                && UserDefaults.standard.bool(forKey: AppSettings.reader.autoScrollSpeedControl.key)
+            self.autoScrollSpeedControlTrailingConstraint.isActive = speedControlVisible && isRightAligned
+            // the leading anchor is also the parked position while
+            // the control is hidden, so it always has a horizontal
+            // anchor and never floats ambiguous
+            self.autoScrollSpeedControlLeadingConstraint.isActive = !self.autoScrollSpeedControlTrailingConstraint.isActive
+
             // when auto scroll button is on the right, the description button needs to be shifted to the left of it
+            // (or to the left of the speed stepper, when that is shown between them)
             self.descriptionTrailingConstraint.isActive = !visible || !isRightAligned
-            self.descriptionTrailingToAutoScrollConstraint.isActive = visible && isRightAligned
+            self.descriptionTrailingToAutoScrollConstraint.isActive = visible && isRightAligned && !speedControlVisible
+            self.descriptionTrailingToSpeedControlConstraint.isActive = visible && isRightAligned && speedControlVisible
         }
 
         guard animated else {
@@ -925,7 +1042,7 @@ extension ReaderViewController {
     private func setAutoScrollButtonDimmed(_ dimmed: Bool) {
         let alpha: CGFloat = dimmed && !isInteractingWithAutoScrollButton ? 0.5 : 1
 
-        guard autoScrollButton.alpha != alpha else { return }
+        guard autoScrollButton.alpha != alpha || autoScrollSpeedControl.alpha != alpha else { return }
 
         UIView.animate(
             withDuration: 0.2,
@@ -933,7 +1050,39 @@ extension ReaderViewController {
             options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]
         ) {
             self.autoScrollButton.alpha = alpha
+            self.autoScrollSpeedControl.alpha = alpha
         }
+    }
+
+    private func updateAutoScrollSpeedLabel() {
+        let speed = UserDefaults.standard.double(forKey: "Reader.autoScrollSpeed")
+        autoScrollSpeedLabel.text = String(format: "%g", speed == 0 ? 5 : speed)
+    }
+
+    @objc private func increaseAutoScrollSpeed() {
+        adjustAutoScrollSpeed(increment: true)
+    }
+
+    @objc private func decreaseAutoScrollSpeed() {
+        adjustAutoScrollSpeed(increment: false)
+    }
+
+    /// The same variable step as the settings page's stepper for
+    /// this value: 0.2 steps from 0.2 up to 1, whole numbers above,
+    /// so the speeds tied to the existing numbers don't move. The
+    /// webtoon reader reads the value on every frame, so a change
+    /// here takes effect while it is scrolling.
+    private func adjustAutoScrollSpeed(increment: Bool) {
+        let stored = UserDefaults.standard.double(forKey: "Reader.autoScrollSpeed")
+        let current = stored == 0 ? 5 : stored
+        let newValue: Double
+        if increment {
+            newValue = min(10, current < 1 ? (current * 10 + 2).rounded() / 10 : current + 1)
+        } else {
+            newValue = max(0.2, current <= 1 ? (current * 10 - 2).rounded() / 10 : current - 1)
+        }
+        UserDefaults.standard.set(newValue, forKey: "Reader.autoScrollSpeed")
+        updateAutoScrollSpeedLabel()
     }
 }
 

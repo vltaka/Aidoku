@@ -23,6 +23,12 @@ enum TitleTranslationKeys {
     static let customModel = "Translation.customModel"
     static let sourceLanguage = "Translation.sourceLanguage" // auto | ja | en | ko
     static let autoTranslate = "Translation.autoTranslate" // bool
+    /// Per-source auto-translate overrides, set from a source page's
+    /// own menu: sourceKey -> bool. A source with an override follows
+    /// it; a source without one follows the global switch above, so
+    /// the source page toggle always does what it shows even while
+    /// the global switch is on (glak).
+    static let autoTranslateSourceOverrides = "Translation.autoTranslateSourceOverrides"
 }
 
 /// Translated titles, remembered across launches. The key is
@@ -174,8 +180,37 @@ final class TitleTranslationStore: ObservableObject {
         "\(sourceKey)|\(mangaKey)"
     }
 
-    private var autoTranslateEnabled: Bool {
-        UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+    /// Whether auto-translate is in effect for one source: the
+    /// source's own override when it has one, the global switch
+    /// otherwise. Also available as a static that reads UserDefaults
+    /// directly, for views that deliberately don't observe the store
+    /// (the cover badge) but still need the answer.
+    func isAutoTranslateEnabled(sourceKey: String) -> Bool {
+        Self.isAutoTranslateEnabled(sourceKey: sourceKey)
+    }
+
+    static func isAutoTranslateEnabled(sourceKey: String) -> Bool {
+        let overrides = UserDefaults.standard.dictionary(
+            forKey: TitleTranslationKeys.autoTranslateSourceOverrides
+        ) as? [String: Bool]
+        if let override = overrides?[sourceKey] {
+            return override
+        }
+        return UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+    }
+
+    /// Record a source page's own auto-translate choice. Stored
+    /// translations for the source show or hide with the new state,
+    /// so every visible list refreshes; the manual marks are the
+    /// global switch's business and are not touched here.
+    func setAutoTranslate(sourceKey: String, enabled: Bool) {
+        var overrides = UserDefaults.standard.dictionary(
+            forKey: TitleTranslationKeys.autoTranslateSourceOverrides
+        ) as? [String: Bool] ?? [:]
+        overrides[sourceKey] = enabled
+        UserDefaults.standard.set(overrides, forKey: TitleTranslationKeys.autoTranslateSourceOverrides)
+        bumpRevision()
+        postContentChange()
     }
 
     /// The stored translation, whether or not it is currently shown.
@@ -183,14 +218,14 @@ final class TitleTranslationStore: ObservableObject {
         translations[Self.key(sourceKey: sourceKey, mangaKey: mangaKey)]
     }
 
-    /// The translation as currently displayed. With the
-    /// auto-translate switch off, a stored translation stays hidden
+    /// The translation as currently displayed. With auto-translate
+    /// off for the title's source, a stored translation stays hidden
     /// unless the user asked for that title by hand (a manual mark);
-    /// with the switch on, every stored translation shows.
+    /// with it on for that source, every stored translation shows.
     func translatedTitle(sourceKey: String, mangaKey: String) -> String? {
         let key = Self.key(sourceKey: sourceKey, mangaKey: mangaKey)
         guard let stored = translations[key] else { return nil }
-        guard autoTranslateEnabled || manualKeys.contains(key) else { return nil }
+        guard isAutoTranslateEnabled(sourceKey: sourceKey) || manualKeys.contains(key) else { return nil }
         return stored
     }
 
@@ -910,7 +945,7 @@ enum AutoTitleTranslator {
     private static let waveSize = 6
 
     static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)]) {
-        guard UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate) else { return }
+        guard TitleTranslationStore.shared.isAutoTranslateEnabled(sourceKey: sourceKey) else { return }
         let store = TitleTranslationStore.shared
         for entry in entries {
             let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
@@ -944,17 +979,29 @@ enum AutoTitleTranslator {
     /// the page finishes first instead of the whole page racing at
     /// once — a first-open burst no longer lands as dozens of
     /// translations (and the list reloads they cause) in the same
-    /// few seconds the user starts scrolling. Turning the switch
-    /// off stops the pump at the next wave boundary; the rest of
-    /// the queue stays queued and resumes if it comes back on.
+    /// few seconds the user starts scrolling. A wave is drawn from
+    /// the titles whose source currently has auto-translate on
+    /// (the global switch or that source's own); titles from a
+    /// source that is off stay queued, and the pump stops when
+    /// nothing queued is currently enabled — re-enabling a source
+    /// re-enqueues its visible page, which restarts the pump and
+    /// picks the waiting titles back up.
     @MainActor
     private static func runPump() async {
         let store = TitleTranslationStore.shared
         while !pending.isEmpty {
-            guard UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate) else { break }
+            var wave: [(sourceKey: String, mangaKey: String, title: String)] = []
+            var remaining: [(sourceKey: String, mangaKey: String, title: String)] = []
+            for item in pending {
+                if wave.count < waveSize, store.isAutoTranslateEnabled(sourceKey: item.sourceKey) {
+                    wave.append(item)
+                } else {
+                    remaining.append(item)
+                }
+            }
+            guard !wave.isEmpty else { break }
+            pending = remaining
             let engine = UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
-            let wave = Array(pending.prefix(waveSize))
-            pending.removeFirst(wave.count)
             if engine == "system" {
                 guard #available(iOS 18.0, *) else { break }
                 await translateSystemWave(wave, store: store)
@@ -1204,7 +1251,12 @@ struct TitleTranslateButton: View, Equatable {
     }
 
     var body: some View {
-        if hidesWhenAutoTranslating && autoTranslate {
+        // auto-translate counts per source here: the global switch or
+        // this title's own source being switched on both hide the
+        // badge. The global half stays reactive through the @AppStorage
+        // above; a source flip rebuilds the page it was flipped on,
+        // which re-runs this body with the fresh value.
+        if hidesWhenAutoTranslating && TitleTranslationStore.isAutoTranslateEnabled(sourceKey: sourceKey) {
             EmptyView()
         } else {
             badge
@@ -1309,8 +1361,16 @@ final class TitleTranslateBadgeButton: UIButton {
     }
 
     private func updateVisibility() {
-        isHidden = cellHidden
-            || UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+        // auto-translate hides the badge per source: the global
+        // switch, or the badge's own source switched on from its
+        // page menu — with no source context, the global switch
+        // alone decides
+        let autoTranslating = if let sourceKey {
+            TitleTranslationStore.isAutoTranslateEnabled(sourceKey: sourceKey)
+        } else {
+            UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+        }
+        isHidden = cellHidden || autoTranslating
     }
 
     private func refreshAppearance() {

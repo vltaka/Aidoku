@@ -6,12 +6,26 @@
 //
 
 import AidokuRunner
+import SwiftUI
 import UIKit
 
 class MangaListViewController: MangaCollectionViewController {
     let source: AidokuRunner.Source
 
     var getEntries: ((Int) async throws -> AidokuRunner.MangaPageResult)?
+
+    /// The preset condition this page was opened with (an author, a
+    /// tag), always part of the query. When `getFilteredEntries` is
+    /// set, the page also shows the source's search filters above
+    /// the results (glak), and changing them re-runs the query with
+    /// the preset plus the chosen filters.
+    var baseFilters: [FilterValue] = []
+    var getFilteredEntries: ((Int, [FilterValue]) async throws -> AidokuRunner.MangaPageResult)?
+
+    private var filterDefinitions: [AidokuRunner.Filter]?
+    private var enabledFilters: [FilterValue] = []
+    private var filtersEmpty = false
+    private var filterHeaderController: UIHostingController<SearchFilterHeaderView>?
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -33,6 +47,103 @@ class MangaListViewController: MangaCollectionViewController {
     override func configure() {
         super.configure()
         navigationItem.largeTitleDisplayMode = .never
+
+        if getFilteredEntries != nil {
+            installFilterHeader()
+        }
+    }
+
+    /// The source's filter row, the same header view the source
+    /// search page embeds in its search bar, hosted at the top of
+    /// this page instead; the collection view's top inset tracks
+    /// its height, so the results start below it and scroll under
+    /// it (it has a solid background).
+    private func installFilterHeader() {
+        let filtersBinding = Binding<[AidokuRunner.Filter]?>(
+            get: { [weak self] in self?.filterDefinitions },
+            set: { [weak self] in self?.filterDefinitions = $0 }
+        )
+        let enabledFiltersBinding = Binding<[FilterValue]>(
+            get: { [weak self] in self?.enabledFilters ?? [] },
+            set: { [weak self] newValue in
+                guard let self, newValue != enabledFilters else { return }
+                enabledFilters = newValue
+                if loaded {
+                    reloadWithFilters()
+                }
+            }
+        )
+        let filtersEmptyBinding = Binding<Bool>(
+            get: { [weak self] in self?.filtersEmpty ?? false },
+            set: { [weak self] in self?.filtersEmpty = $0 }
+        )
+        let headerController = UIHostingController(
+            rootView: SearchFilterHeaderView(
+                source: source,
+                filters: filtersBinding,
+                search: .constant(""),
+                enabledFilters: enabledFiltersBinding,
+                filtersEmpty: filtersEmptyBinding,
+                onFilterButtonClick: { [weak self] in
+                    self?.presentFilterSheet()
+                }
+            )
+        )
+        headerController.view.backgroundColor = .systemBackground
+        headerController.view.translatesAutoresizingMaskIntoConstraints = false
+        addChild(headerController)
+        view.addSubview(headerController.view)
+        headerController.didMove(toParent: self)
+        NSLayoutConstraint.activate([
+            headerController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            headerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        filterHeaderController = headerController
+    }
+
+    private func presentFilterSheet() {
+        let enabledFiltersBinding = Binding<[FilterValue]>(
+            get: { [weak self] in self?.enabledFilters ?? [] },
+            set: { [weak self] newValue in
+                guard let self, newValue != enabledFilters else { return }
+                enabledFilters = newValue
+                if loaded {
+                    reloadWithFilters()
+                }
+            }
+        )
+        let sheetController = UIHostingController(
+            rootView: FilterListSheetView(
+                sourceKey: source.key,
+                filters: filterDefinitions ?? [],
+                search: .constant(""),
+                enabledFilters: enabledFiltersBinding
+            )
+        )
+        present(sheetController, animated: true)
+    }
+
+    private func reloadWithFilters() {
+        entries = []
+        hashValues = []
+        nextPage = 1
+        hasMore = true
+        updateDataSource()
+        Task {
+            await loadEntries()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+
+        guard let filterHeaderController else { return }
+        let height = filterHeaderController.view.frame.height
+        if collectionView.contentInset.top != height {
+            collectionView.contentInset.top = height
+            collectionView.verticalScrollIndicatorInsets.top = height
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -51,7 +162,12 @@ extension MangaListViewController {
         do {
             errorView.hide()
 
-            let result = try await getEntries?(nextPage)
+            let result: AidokuRunner.MangaPageResult?
+            if let getFilteredEntries {
+                result = try await getFilteredEntries(nextPage, baseFilters + enabledFilters)
+            } else {
+                result = try await getEntries?(nextPage)
+            }
             guard let result else { return }
 
             let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in

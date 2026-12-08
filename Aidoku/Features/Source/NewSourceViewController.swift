@@ -634,20 +634,31 @@ extension NewSourceViewController {
         }
 
         // the auto-translate switch lives in this menu too (below the
-        // website item), bound to the same setting as the "翻译"
-        // settings page; the element must be uncached — a plain
-        // deferred element caches its first result, which froze the
-        // checkmark at whatever state the menu first opened with
-        let autoTranslateElement = UIDeferredMenuElement.uncached { completion in
-            let isOn = UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
+        // website item), but this one is per-source (glak): it records
+        // an override for this source only, while the "翻译" settings
+        // page keeps the global switch; the checkmark shows whether
+        // this source effectively auto-translates. The element must be
+        // uncached — a plain deferred element caches its first result,
+        // which froze the checkmark at whatever state the menu first
+        // opened with
+        let autoTranslateElement = UIDeferredMenuElement.uncached { [weak self] completion in
+            guard let self else {
+                completion([])
+                return
+            }
+            let store = TitleTranslationStore.shared
+            let isOn = store.isAutoTranslateEnabled(sourceKey: source.key)
             let action = UIAction(
                 title: "自动翻译标题",
                 image: UIImage(systemName: "character.bubble"),
                 state: isOn ? .on : .off
-            ) { _ in
-                let newValue = !UserDefaults.standard.bool(forKey: TitleTranslationKeys.autoTranslate)
-                UserDefaults.standard.set(newValue, forKey: TitleTranslationKeys.autoTranslate)
-                TitleTranslationStore.shared.autoTranslateSettingChanged(isOn: newValue)
+            ) { [weak self] _ in
+                guard let self else { return }
+                let store = TitleTranslationStore.shared
+                store.setAutoTranslate(
+                    sourceKey: source.key,
+                    enabled: !store.isAutoTranslateEnabled(sourceKey: source.key)
+                )
             }
             completion([action])
         }

@@ -169,6 +169,18 @@ class SearchViewController: UIViewController {
             navigationItem.preferredSearchBarPlacement = .stacked
         }
 
+        // the same two settings the source search page carries: its
+        // comment there spells out that the large title's collapse
+        // animation forces the search bar — with the filter row the
+        // scope container holds — and the content safe area to
+        // relayout in the same instant, which is what shoved the
+        // filter row up over the search field here while scrolling
+        // (and left it misplaced after the tab jump in, until a
+        // round trip forced the bar to lay out again). This page's
+        // navigation bar has large titles on, and the search bar
+        // hides on scroll by default, so both animations were live.
+        navigationItem.largeTitleDisplayMode = .never
+        navigationItem.hidesSearchBarWhenScrolling = false
         searchController.hidesNavigationBarDuringPresentation = true
         searchController.searchBar.delegate = self
         searchController.delegate = self
@@ -277,6 +289,14 @@ class SearchViewController: UIViewController {
 
     private func fadeInSearchContent() {
         waitingForSearchPresentation = false
+        // the page has settled (the search bar has docked, or no
+        // presentation happened): make the bar lay itself out once in
+        // its final configuration, so the filter row it carries lands
+        // at its true height instead of keeping a frame from
+        // mid-transition — the same relayout a round trip to another
+        // page used to force by accident
+        searchController.searchBar.setNeedsLayout()
+        searchController.searchBar.layoutIfNeeded()
         guard mainHostingController.view.alpha == 0 else { return }
         UIView.animate(withDuration: 0.2) {
             self.mainHostingController.view.alpha = 1

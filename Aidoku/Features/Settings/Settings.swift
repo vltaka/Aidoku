@@ -622,6 +622,12 @@ extension Settings {
                         ))
                     ),
                     .init(
+                        key: AppSettings.reader.autoScrollSpeedControl.key,
+                        title: NSLocalizedString("AUTO_SCROLL_SPEED_CONTROL"),
+                        requires: "Reader.autoScroll",
+                        value: .toggle(.init())
+                    ),
+                    .init(
                         key: "Reader.pillarbox",
                         title: NSLocalizedString("PILLARBOX"),
                         value: .toggle(.init())
