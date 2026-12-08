@@ -33,7 +33,9 @@ class MangaListViewController: MangaCollectionViewController {
         }
     }
     private var filtersEmpty = false
-    private var filterHeaderController: UIHostingController<SearchFilterHeaderView>?
+    private var filterHeaderController: UIHostingController<AnyView>?
+    private var filterHeaderHeightConstraint: NSLayoutConstraint?
+    private var filterHeaderMeasuredWidth: CGFloat = 0
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -76,15 +78,23 @@ class MangaListViewController: MangaCollectionViewController {
         addChild(headerController)
         view.addSubview(headerController.view)
         headerController.didMove(toParent: self)
+        // the height is set explicitly from the measured content
+        // (see updateFilterHeaderHeight): left to its intrinsic
+        // size, the hosting view came out taller than the filter
+        // row it holds and the difference showed as a black band
+        // between the filters and the results (glak)
+        let heightConstraint = headerController.view.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             headerController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             headerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            heightConstraint
         ])
         filterHeaderController = headerController
+        filterHeaderHeightConstraint = heightConstraint
     }
 
-    private func makeFilterHeaderView() -> SearchFilterHeaderView {
+    private func makeFilterHeaderView() -> AnyView {
         let filtersBinding = Binding<[AidokuRunner.Filter]?>(
             get: { [weak self] in self?.filterDefinitions },
             set: { [weak self] in self?.filterDefinitions = $0 }
@@ -103,15 +113,23 @@ class MangaListViewController: MangaCollectionViewController {
             get: { [weak self] in self?.filtersEmpty ?? false },
             set: { [weak self] in self?.filtersEmpty = $0 }
         )
-        return SearchFilterHeaderView(
-            source: source,
-            filters: filtersBinding,
-            search: .constant(""),
-            enabledFilters: enabledFiltersBinding,
-            filtersEmpty: filtersEmptyBinding,
-            onFilterButtonClick: { [weak self] in
-                self?.presentFilterSheet()
-            }
+        // the filter row pulls itself up by 11 points: inside the
+        // search bar it was made for, that tucks it into place, but
+        // at the top of a page it leaves the row floating above its
+        // own frame with dead space under it — the padding here
+        // cancels the tuck for this embedding only
+        return AnyView(
+            SearchFilterHeaderView(
+                source: source,
+                filters: filtersBinding,
+                search: .constant(""),
+                enabledFilters: enabledFiltersBinding,
+                filtersEmpty: filtersEmptyBinding,
+                onFilterButtonClick: { [weak self] in
+                    self?.presentFilterSheet()
+                }
+            )
+            .padding(.top, 11)
         )
     }
 
@@ -125,8 +143,31 @@ class MangaListViewController: MangaCollectionViewController {
     private func refreshFilterHeader() {
         guard let filterHeaderController else { return }
         filterHeaderController.rootView = makeFilterHeaderView()
-        filterHeaderController.view.isHidden = filterDefinitions == nil
+        // hidden while the filters are still loading (or failed,
+        // or the source simply has none): no strip at all then
+        filterHeaderController.view.isHidden = filterDefinitions?.isEmpty ?? true
+        updateFilterHeaderHeight()
         view.setNeedsLayout()
+    }
+
+    /// Measure the header's content and pin the header view to
+    /// exactly that height; the results' top inset is driven from
+    /// the same constant, so the two can never drift apart.
+    private func updateFilterHeaderHeight() {
+        guard
+            let filterHeaderController,
+            let filterHeaderHeightConstraint,
+            view.bounds.width > 0
+        else {
+            return
+        }
+        filterHeaderMeasuredWidth = view.bounds.width
+        let fitting = filterHeaderController.sizeThatFits(
+            in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
+        )
+        if abs(filterHeaderHeightConstraint.constant - fitting.height) > 0.5 {
+            filterHeaderHeightConstraint.constant = fitting.height
+        }
     }
 
     private func presentFilterSheet() {
@@ -166,7 +207,12 @@ class MangaListViewController: MangaCollectionViewController {
         super.viewDidLayoutSubviews()
 
         guard let filterHeaderController else { return }
-        let height = filterHeaderController.view.isHidden ? 0 : filterHeaderController.view.frame.height
+        if view.bounds.width != filterHeaderMeasuredWidth {
+            updateFilterHeaderHeight()
+        }
+        let height = filterHeaderController.view.isHidden
+            ? 0
+            : (filterHeaderHeightConstraint?.constant ?? filterHeaderController.view.frame.height)
         if collectionView.contentInset.top != height {
             collectionView.contentInset.top = height
             collectionView.verticalScrollIndicatorInsets.top = height

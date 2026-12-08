@@ -218,16 +218,45 @@ class NewSourceViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var foregroundObserver: NSObjectProtocol?
+
     isolated deinit {
         // if it isn't removed, an old search bar can potentially block pressing the filter
         // header buttons in a newer source view controller for some reason
         searchController.searchBar.removeFromSuperview()
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         configure()
         constrain()
+
+        // Returning from the background, the search bar re-runs its
+        // layout and the scope strip holding the filter header
+        // momentarily collapses to nothing, so the results jump up
+        // and fall back — the flash on return (glak). The scroll
+        // position itself never moves; it is purely the bar's
+        // height changing for a beat. Settle the bar into its final
+        // layout while the app is still activating, before the
+        // first frame back is shown.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, isViewLoaded, view.window != nil else { return }
+            let searchShowing = onlySearch || !searchOverlayView.isHidden
+            let filtersHiddenWhileSearching = (source.config?.hidesFiltersWhileSearching ?? false)
+                && !searchText.isEmpty
+            if searchShowing, !filtersEmpty, !filtersHiddenWhileSearching {
+                searchController.searchBar.showsScopeBar = true
+            }
+            searchController.searchBar.setNeedsLayout()
+            searchController.searchBar.layoutIfNeeded()
+        }
     }
 
     func configure() {
