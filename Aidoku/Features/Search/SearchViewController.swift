@@ -263,6 +263,7 @@ class SearchViewController: UIViewController {
         } else {
             // no presentation in flight (e.g. returning from a pushed
             // page); the list never mislays out, fade it straight in
+            restoreSearchBarText()
             fadeInSearchContent()
         }
     }
@@ -279,6 +280,16 @@ class SearchViewController: UIViewController {
         guard mainHostingController.view.alpha == 0 else { return }
         UIView.animate(withDuration: 0.2) {
             self.mainHostingController.view.alpha = 1
+        }
+    }
+
+    // presenting the search controller rebuilds its search bar, which
+    // drops text that was set on it beforehand (e.g. by a title tap
+    // jumping here); the page state still holds the query, so put it
+    // back once the bar exists
+    private func restoreSearchBarText() {
+        if searchController.searchBar.text != searchText {
+            searchController.searchBar.text = searchText
         }
     }
 
@@ -432,6 +443,7 @@ extension SearchViewController: UISearchControllerDelegate {
     }
 
     func didPresentSearchController(_ searchController: UISearchController) {
+        restoreSearchBarText()
         fadeInSearchContent()
     }
 }

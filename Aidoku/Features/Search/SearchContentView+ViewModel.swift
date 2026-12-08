@@ -32,6 +32,8 @@ extension SearchContentView {
         static let maxHistoryEntries = 20
 
         private var searchQuery: String = ""
+        private var requestedQuery: String = ""
+        private var fetchInProgress = false
         private var searchTask: Task<Void, Never>?
 
         var resultsIsEmpty: Bool {
@@ -46,6 +48,8 @@ extension SearchContentView {
 
 extension SearchContentView.ViewModel {
     func search(query: String, delay: Bool) {
+        requestedQuery = query
+
         if !delay {
             updateHistory(query: query)
         }
@@ -57,12 +61,21 @@ extension SearchContentView.ViewModel {
             return
         }
 
-        guard searchQuery != query else { return }
+        guard searchQuery != query else {
+            // already searched (or searching) this query; a caller may
+            // have raised the loading flag expecting a fresh search
+            // (e.g. jumping here via a title tap), so don't leave it
+            // spinning when nothing is actually in flight
+            if !fetchInProgress {
+                isLoading = false
+            }
+            return
+        }
         searchTask?.cancel()
         isLoading = true
         searchTask = Task {
             if delay {
-                try? await Task.sleep(nanoseconds: 3_000_000_000) // wait 1s
+                try? await Task.sleep(nanoseconds: 1_000_000_000) // wait 1s
             }
             guard !Task.isCancelled else { return }
             searchQuery = query
@@ -88,24 +101,35 @@ extension SearchContentView.ViewModel {
 
     func updateFilters(_ filters: [FilterValue]) {
         self.filters = filters
-        if !searchQuery.isEmpty {
-            searchTask?.cancel()
+        let query = requestedQuery
+        guard !query.isEmpty else { return }
+        searchTask?.cancel()
+        if query != searchQuery {
+            // the box holds a newer query whose debounced search is
+            // still pending; cancelling it above would lose that
+            // search entirely, so run it now with the new filters
             searchTask = Task {
                 isLoading = true
-
-                let filteredSources: [AidokuRunner.Source] = filteredSources()
-
-                // remove filtered out sources
-                results.removeAll { result in
-                    !filteredSources.contains(where: { $0.key == result.source.key })
-                }
-
-                // add sources that weren't included before
-                let newSources = filteredSources.filter { source in
-                    !results.contains(where: { $0.source.key == source.key })
-                }
-                await appendFetchedData(query: searchQuery, sources: newSources)
+                searchQuery = query
+                await fetchData(query: query)
             }
+            return
+        }
+        searchTask = Task {
+            isLoading = true
+
+            let filteredSources: [AidokuRunner.Source] = filteredSources()
+
+            // remove filtered out sources
+            results.removeAll { result in
+                !filteredSources.contains(where: { $0.key == result.source.key })
+            }
+
+            // add sources that weren't included before
+            let newSources = filteredSources.filter { source in
+                !results.contains(where: { $0.source.key == source.key })
+            }
+            await appendFetchedData(query: query, sources: newSources)
         }
     }
 }
@@ -181,6 +205,9 @@ extension SearchContentView.ViewModel {
     }
 
     private func appendFetchedData(query: String, sources: [AidokuRunner.Source]) async {
+        fetchInProgress = true
+        defer { fetchInProgress = false }
+
         // sources freeze if we run too many tasks concurrently, so we limit it
         let maxConcurrentTasks = 3
 
