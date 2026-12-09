@@ -36,6 +36,7 @@ class MangaListViewController: MangaCollectionViewController {
     private var filterHeaderController: UIHostingController<AnyView>?
     private var filterHeaderHeightConstraint: NSLayoutConstraint?
     private var filterHeaderMeasuredWidth: CGFloat = 0
+    private var cachedFilterHeaderHeight: (width: CGFloat, height: CGFloat)?
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -74,17 +75,10 @@ class MangaListViewController: MangaCollectionViewController {
         // the chips only fill the left part of the row, and with a
         // solid background the empty rest of the row read as a
         // black band between the bar and the covers (glak); with
-        // the blur, the covers show through it instead
+        // the blur, the covers show through it instead. The blur
+        // sits behind the header as a sibling — inside the hosting
+        // view it rendered on top of the chips and hid them
         headerController.view.backgroundColor = .clear
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        blurView.translatesAutoresizingMaskIntoConstraints = false
-        headerController.view.insertSubview(blurView, at: 0)
-        NSLayoutConstraint.activate([
-            blurView.topAnchor.constraint(equalTo: headerController.view.topAnchor),
-            blurView.bottomAnchor.constraint(equalTo: headerController.view.bottomAnchor),
-            blurView.leadingAnchor.constraint(equalTo: headerController.view.leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: headerController.view.trailingAnchor)
-        ])
         headerController.view.translatesAutoresizingMaskIntoConstraints = false
         // hidden until the filters land: the page never shows the
         // header's loading spinner as an empty black strip (glak)
@@ -106,6 +100,16 @@ class MangaListViewController: MangaCollectionViewController {
         ])
         filterHeaderController = headerController
         filterHeaderHeightConstraint = heightConstraint
+
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(blurView, belowSubview: headerController.view)
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: headerController.view.topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: headerController.view.bottomAnchor),
+            blurView.leadingAnchor.constraint(equalTo: headerController.view.leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: headerController.view.trailingAnchor)
+        ])
     }
 
     private func makeFilterHeaderView() -> AnyView {
@@ -166,7 +170,12 @@ class MangaListViewController: MangaCollectionViewController {
 
     /// Measure the header's content and pin the header view to
     /// exactly that height; the results' top inset is driven from
-    /// the same constant, so the two can never drift apart.
+    /// the same constant, so the two can never drift apart. The
+    /// measurement is taken once per width and then cached: the
+    /// row is a single line of chips whose height cannot change
+    /// with its content, and re-measuring on every refresh let
+    /// the fitting pass nudge the height (and with it the inset)
+    /// after the page had already settled.
     private func updateFilterHeaderHeight() {
         guard
             let filterHeaderController,
@@ -175,10 +184,23 @@ class MangaListViewController: MangaCollectionViewController {
         else {
             return
         }
+        // only a measurement of the loaded header may be cached;
+        // before the filters land the header holds a spinner and
+        // its height means nothing
+        let loaded = filterDefinitions != nil
+        if loaded, let cachedFilterHeaderHeight, cachedFilterHeaderHeight.width == view.bounds.width {
+            if abs(filterHeaderHeightConstraint.constant - cachedFilterHeaderHeight.height) > 0.5 {
+                filterHeaderHeightConstraint.constant = cachedFilterHeaderHeight.height
+            }
+            return
+        }
         filterHeaderMeasuredWidth = view.bounds.width
         let fitting = filterHeaderController.sizeThatFits(
             in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
         )
+        if loaded {
+            cachedFilterHeaderHeight = (width: view.bounds.width, height: fitting.height)
+        }
         if abs(filterHeaderHeightConstraint.constant - fitting.height) > 0.5 {
             filterHeaderHeightConstraint.constant = fitting.height
         }

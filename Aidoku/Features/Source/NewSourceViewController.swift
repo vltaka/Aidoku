@@ -194,22 +194,21 @@ class NewSourceViewController: UIViewController {
         }
         // frosted glass like the navigation bar's, same as the
         // author/tag pages: a solid background made the empty
-        // part of the row read as a black band (glak)
+        // part of the row read as a black band (glak). The blur
+        // itself is a sibling behind this view (searchFilterBlurView);
+        // inside the hosting view it rendered over the chips
         searchFilterController.view.backgroundColor = .clear
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        blurView.translatesAutoresizingMaskIntoConstraints = false
-        searchFilterController.view.insertSubview(blurView, at: 0)
-        NSLayoutConstraint.activate([
-            blurView.topAnchor.constraint(equalTo: searchFilterController.view.topAnchor),
-            blurView.bottomAnchor.constraint(equalTo: searchFilterController.view.bottomAnchor),
-            blurView.leadingAnchor.constraint(equalTo: searchFilterController.view.leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: searchFilterController.view.trailingAnchor)
-        ])
         searchFilterController.view.clipsToBounds = false
         searchFilterController.view.translatesAutoresizingMaskIntoConstraints = false
         return searchFilterController
     }()
     private var filterHeaderHeightConstraint: NSLayoutConstraint?
+    private lazy var searchFilterBlurView = {
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        return blurView
+    }()
+    private var cachedFilterHeaderHeight: (width: CGFloat, height: CGFloat)?
     private lazy var listingHeaderController = UIHostingController(rootView: listingsHeaderView)
     private lazy var mainHostingController = UIHostingController(rootView: mainView)
     private lazy var importHostingController = UIHostingController(rootView: importFileView)
@@ -347,6 +346,15 @@ class NewSourceViewController: UIViewController {
         addChild(searchFilterController)
         searchOverlayView.addSubview(searchFilterController.view)
         searchFilterController.didMove(toParent: self)
+
+        // the header's frosted-glass backdrop, directly behind it
+        searchOverlayView.insertSubview(searchFilterBlurView, belowSubview: searchFilterController.view)
+        NSLayoutConstraint.activate([
+            searchFilterBlurView.topAnchor.constraint(equalTo: searchFilterController.view.topAnchor),
+            searchFilterBlurView.bottomAnchor.constraint(equalTo: searchFilterController.view.bottomAnchor),
+            searchFilterBlurView.leadingAnchor.constraint(equalTo: searchFilterController.view.leadingAnchor),
+            searchFilterBlurView.trailingAnchor.constraint(equalTo: searchFilterController.view.trailingAnchor)
+        ])
         let filterHeaderHeight = searchFilterController.view.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             searchFilterController.view.topAnchor.constraint(
@@ -578,8 +586,13 @@ extension NewSourceViewController {
                 self.searchOverlayView.addSubview(self.searchViewController.view)
                 self.searchViewController.didMove(toParent: self)
 
-                // the filter header stays above the results
+                // the filter header stays above the results, its
+                // backdrop directly behind it
                 self.searchOverlayView.bringSubviewToFront(self.searchFilterController.view)
+                self.searchOverlayView.insertSubview(
+                    self.searchFilterBlurView,
+                    belowSubview: self.searchFilterController.view
+                )
                 self.updateFilterHeaderLayout()
 
                 self.searchViewController.view.frame = originalFrame
@@ -624,9 +637,19 @@ extension NewSourceViewController {
         searchFilterController.view.isHidden = !visible
         var height: CGFloat = 0
         if visible {
-            height = searchFilterController.sizeThatFits(
-                in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
-            ).height
+            // measured once per width, then cached: the row is a
+            // single line of chips whose height cannot change with
+            // its content, and re-measuring on every refresh let
+            // the fitting pass nudge the height (and the results'
+            // inset with it) after the page had settled
+            if let cachedFilterHeaderHeight, cachedFilterHeaderHeight.width == view.bounds.width {
+                height = cachedFilterHeaderHeight.height
+            } else {
+                height = searchFilterController.sizeThatFits(
+                    in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
+                ).height
+                cachedFilterHeaderHeight = (width: view.bounds.width, height: height)
+            }
         }
         filterHeaderHeightConstraint.constant = height
         let collectionView = searchViewController.collectionView
