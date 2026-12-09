@@ -764,7 +764,7 @@ extension AppDelegate {
                                 )
                             }
                             var newMangaIds: [String: String] = [:]
-                            var newChapterIds: [String: String] = [:]
+                            var newChapterIds: [ChapterIdentifier: String] = [:]
                             if source.features.handlesNotifications {
                                 try? await source.handleNotification(notification: "system.startMigration")
                             }
@@ -775,13 +775,16 @@ extension AppDelegate {
                                 newMangaIds[oldId] = try? await source.handleMigration(kind: .manga, mangaKey: oldId, chapterKey: nil)
                             }
                             for (mangaId, oldId) in libraryChaptersIds {
-                                newChapterIds[oldId] = try? await source.handleMigration(kind: .chapter, mangaKey: mangaId, chapterKey: oldId)
+                                newChapterIds[.init(sourceKey: source.id, mangaKey: mangaId, chapterKey: oldId)] =
+                                    try? await source.handleMigration(kind: .chapter, mangaKey: mangaId, chapterKey: oldId)
+                            }
+                            for (mangaId, oldId) in historyChapterIds
+                            where newChapterIds[.init(sourceKey: source.id, mangaKey: mangaId, chapterKey: oldId)] == nil {
+                                newChapterIds[.init(sourceKey: source.id, mangaKey: mangaId, chapterKey: oldId)] =
+                                    try? await source.handleMigration(kind: .chapter, mangaKey: mangaId, chapterKey: oldId)
                             }
                             if source.features.handlesNotifications {
                                 try? await source.handleNotification(notification: "system.endMigration")
-                            }
-                            for (mangaId, oldId) in historyChapterIds where newChapterIds[oldId] == nil  {
-                                newChapterIds[oldId] = try? await source.handleMigration(kind: .chapter, mangaKey: mangaId, chapterKey: oldId)
                             }
                             await CoreDataManager.shared.container.performBackgroundTask { [newMangaIds, newChapterIds] context in
                                 let libraryObjects = CoreDataManager.shared.getLibraryManga(sourceKey: source.id, context: context)
@@ -795,12 +798,14 @@ extension AppDelegate {
                                     object.manga?.id = newId
                                 }
                                 for object in chapterObjects {
+                                    let oldKey = ChapterIdentifier(sourceKey: source.id, mangaKey: object.mangaId, chapterKey: object.id)
+                                    object.id = newChapterIds[oldKey] ?? object.id
                                     object.mangaId = newMangaIds[object.mangaId] ?? object.mangaId
-                                    object.id = newChapterIds[object.id] ?? object.id
                                 }
                                 for object in historyObjects {
+                                    let oldKey = ChapterIdentifier(sourceKey: source.id, mangaKey: object.mangaId, chapterKey: object.chapterId)
+                                    object.chapterId = newChapterIds[oldKey] ?? object.chapterId
                                     object.mangaId = newMangaIds[object.mangaId] ?? object.mangaId
-                                    object.chapterId = newChapterIds[object.chapterId] ?? object.chapterId
                                 }
                                 do {
                                     try context.save()

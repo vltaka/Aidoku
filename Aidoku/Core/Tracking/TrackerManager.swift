@@ -49,6 +49,17 @@ actor TrackerManager {
     }
     private var trackingState: TrackingState
     private var pageUpdateTask: Task<(), Never>?
+    private struct PageUpdateKey: Hashable {
+        let chapter: ChapterIdentifier
+        let tracker: String
+        let track: String
+        init(_ update: PageTrackUpdate) {
+            chapter = update.chapterId
+            tracker = update.trackerId
+            track = update.trackId
+        }
+    }
+    private var pageUpdateRevisions: [PageUpdateKey: UUID] = [:]
 
     init() {
         self.trackingState = UserDefaults.standard.data(forKey: "Tracker.pageTrackingState")
@@ -75,26 +86,6 @@ actor TrackerManager {
                 !(tracker is PageTracker),
                 let state = try? await tracker.getState(trackId: item.id)
             else { continue }
-
-            // Check if we need to update based on chapter display mode
-            var shouldUpdate = false
-            if displayMode == .chapter {
-                // Chapter mode: check chapter progress, or volume progress if no chapter
-                let hasChapterProgress = chapterNum != nil && (state.lastReadChapter ?? 0) < chapterNum!
-                let hasVolumeProgress = volumeNum != nil && (state.lastReadChapter ?? 0) < Float(volumeNum!)
-                shouldUpdate = hasChapterProgress || hasVolumeProgress
-            } else if displayMode == .volume {
-                // Volume mode: check volume progress, or chapter progress if no volume
-                let hasChapterProgress = chapterNum != nil && (state.lastReadVolume ?? 0) < Int(floor(chapterNum!))
-                let hasVolumeProgress = volumeNum != nil && (state.lastReadVolume ?? 0) < volumeNum!
-                shouldUpdate = hasChapterProgress || hasVolumeProgress
-            } else {
-                // Default mode: check both chapter and volume progress
-                let hasChapterProgress = chapterNum != nil && (state.lastReadChapter ?? 0) < chapterNum!
-                let hasVolumeProgress = volumeNum != nil && (state.lastReadVolume ?? 0) < volumeNum!
-                shouldUpdate = hasChapterProgress || hasVolumeProgress
-            }
-            guard shouldUpdate else { continue }
 
             var update = TrackUpdate()
 
@@ -149,13 +140,19 @@ actor TrackerManager {
                 }
             }
 
+            guard update.lastReadChapter != nil || update.lastReadVolume != nil else { continue }
+
             // update reading state
+            // Use the candidate value after applying the offset when deciding
+            // whether this update reaches the tracker's final chapter.
+            let effectiveLastReadChapter = update.lastReadChapter ?? state.lastReadChapter
             let readLastChapter = if
-                chapterNum != nil,
+                displayMode != .volume,
+                update.lastReadChapter != nil,
                 let totalChapters = state.totalChapters,
-                let lastReadChapter = state.lastReadChapter
+                let effectiveLastReadChapter
             {
-                totalChapters == Int(floor(lastReadChapter))
+                totalChapters == Int(floor(effectiveLastReadChapter))
             } else if (chapterNum == nil || displayMode == .volume) && update.lastReadVolume != nil {
                 update.lastReadVolume == state.totalVolumes
             } else {
@@ -678,41 +675,81 @@ extension TrackerManager {
         }
 
         pageUpdateTask = Task {
-            var stillPending: [PageTrackUpdate] = []
-            var successes = 0
-
-            for var update in trackingState.pendingPageUpdates {
-                guard let tracker = TrackerManager.getTracker(id: update.trackerId) as? PageTracker else {
-                    continue // tracker no longer exists, remove the update
-                }
-                do {
-                    try await tracker.setProgress(
-                        trackId: update.trackId,
-                        chapterId: update.chapterId,
-                        progress: update.progress
-                    )
-                    if update.failCount > 0 {
-                        successes += 1
+            var attemptedRevisions: [PageUpdateKey: UUID] = [:]
+            while true {
+                // Restored updates have no in-memory revision yet. Create one
+                // before taking a batch so every value has a stable identity.
+                for update in trackingState.pendingPageUpdates {
+                    let key = PageUpdateKey(update)
+                    if pageUpdateRevisions[key] == nil {
+                        pageUpdateRevisions[key] = UUID()
                     }
-                } catch {
-                    LogManager.logger.error("Failed to set tracker progress (\(tracker.id)): \(error)")
-                    update.failCount += 1
-                    if update.failCount >= 3 {
-                        LogManager.logger.warn("Removing failed page update after 3 attempts: \(update)")
-                        continue // remove update after three failed attempts (initial + two retries)
-                    }
-                    stillPending.append(update)
                 }
-            }
+                let batch = trackingState.pendingPageUpdates.filter {
+                    let key = PageUpdateKey($0)
+                    return attemptedRevisions[key] != pageUpdateRevisions[key]
+                }
+                guard !batch.isEmpty else { break }
+                // Capture the batch and its revisions together before any
+                // child task can start, so a replacement cannot be mistaken
+                // for the value represented by this batch.
+                let batchRevisions = Dictionary(
+                    uniqueKeysWithValues: batch.compactMap { update in
+                        let key = PageUpdateKey(update)
+                        guard let revision = pageUpdateRevisions[key] else { return nil }
+                        return (key, revision)
+                    }
+                )
+                let revisions = batchRevisions
+                var successes = 0
 
-            if successes > 0 {
-                LogManager.logger.info("Processed \(successes) previously failed page tracker update\(successes > 1 ? "s" : "")")
-            }
+                for var update in batch {
+                    let key = PageUpdateKey(update)
+                    guard let revision = revisions[key] else { continue }
+                    attemptedRevisions[key] = revision
+                    // A newer value may already be queued while another entry
+                    // in this batch was being sent. Leave that version to drain.
+                    guard pageUpdateRevisions[key] == revision else { continue }
+                    var retry: PageTrackUpdate?
+                    if let tracker = TrackerManager.getTracker(id: update.trackerId) as? PageTracker {
+                        do {
+                            try await tracker.setProgress(
+                                trackId: update.trackId,
+                                chapterId: update.chapterId,
+                                progress: update.progress
+                            )
+                            if update.failCount > 0 {
+                                successes += 1
+                            }
+                        } catch {
+                            LogManager.logger.error("Failed to set tracker progress (\(tracker.id)): \(error)")
+                            update.failCount += 1
+                            if update.failCount < 3 {
+                                retry = update
+                            } else {
+                                LogManager.logger.warn("Removing failed page update after 3 attempts: \(update)")
+                            }
+                        }
+                    }
+                    guard pageUpdateRevisions[key] == revision,
+                          let index = trackingState.pendingPageUpdates.firstIndex(where: { PageUpdateKey($0) == key })
+                    else { continue }
+                    if let retry {
+                        trackingState.pendingPageUpdates[index] = retry
+                    } else {
+                        trackingState.pendingPageUpdates.remove(at: index)
+                        pageUpdateRevisions.removeValue(forKey: key)
+                    }
+                }
 
-            trackingState.pendingPageUpdates = stillPending
-            savePageTrackingState()
+                if successes > 0 {
+                    LogManager.logger.info("Processed \(successes) previously failed page tracker update\(successes > 1 ? "s" : "")")
+                }
+                savePageTrackingState()
+            }
             pageUpdateTask = nil
         }
+        await pageUpdateTask?.value
     }
 
     private func savePageTrackingState() {
@@ -725,6 +762,7 @@ extension TrackerManager {
     private func queuePageUpdates(_ updates: [PageTrackUpdate]) {
         // merge new updates into existing failed updates, preserving the latest ones
         for update in updates {
+            pageUpdateRevisions[PageUpdateKey(update)] = UUID()
             // remove any old update, assuming it's not as recent as the new one
             let existingUpdateIndex = trackingState.pendingPageUpdates.firstIndex(where: {
                 $0.trackerId == update.trackerId && $0.trackId == update.trackId && $0.chapterId == update.chapterId

@@ -480,6 +480,7 @@ extension ReaderTextViewController {
         self.chapter = chapter
 
         await viewModel.loadPages(chapter: chapter)
+        guard self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else { return }
         delegate?.setPages(viewModel.pages)
 
         await MainActor.run {

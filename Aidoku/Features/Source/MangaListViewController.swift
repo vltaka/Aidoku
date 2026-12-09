@@ -37,10 +37,12 @@ class MangaListViewController: MangaCollectionViewController {
     private var filterHeaderHeightConstraint: NSLayoutConstraint?
     private var filterHeaderMeasuredWidth: CGFloat = 0
 
-    private var hashValues: Set<Int> = []
+    private var entryKeys: Set<String> = []
     private var loaded = false
     private var nextPage = 1
     private var hasMore = true
+    private var loadGeneration = UUID()
+    private var loadTask: Task<Void, Never>?
 
     init(
         source: AidokuRunner.Source,
@@ -190,8 +192,12 @@ class MangaListViewController: MangaCollectionViewController {
     }
 
     private func reloadWithFilters() {
+        loadGeneration = UUID()
+        loadTask?.cancel()
+        loadTask = nil
+        errorView.hide()
         entries = []
-        hashValues = []
+        entryKeys = []
         nextPage = 1
         hasMore = true
         updateDataSource()
@@ -229,37 +235,54 @@ class MangaListViewController: MangaCollectionViewController {
 
 extension MangaListViewController {
     func loadEntries() async {
-        do {
-            errorView.hide()
-
-            let result: AidokuRunner.MangaPageResult?
-            if let getFilteredEntries {
-                result = try await getFilteredEntries(nextPage, baseFilters + enabledFilters)
-            } else {
-                result = try await getEntries?(nextPage)
-            }
-            guard let result else { return }
-
-            let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
-                var items: Set<String> = []
-                for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
-                    mangaId: manga.identifier,
-                    context: context
-                ) {
-                    items.insert(manga.key)
-                }
-                return items
-            }
-            bookmarkedItems.formUnion(newBookmarks)
-
-            hasMore = result.hasNextPage
-            entries += result.entries.filter { hashValues.insert($0.hashValue).inserted }
-            nextPage += 1
-            updateDataSource()
-        } catch {
-            errorView.setError(error)
-            errorView.show()
+        guard loadTask == nil else {
+            await loadTask?.value
+            return
         }
+        guard hasMore else { return }
+        let generation = loadGeneration
+        let page = nextPage
+        let filters = baseFilters + enabledFilters
+        let task = Task {
+            defer {
+                if loadGeneration == generation {
+                    loadTask = nil
+                }
+            }
+            do {
+                errorView.hide()
+                let result: AidokuRunner.MangaPageResult?
+                if let getFilteredEntries {
+                    result = try await getFilteredEntries(page, filters)
+                } else {
+                    result = try await getEntries?(page)
+                }
+                guard let result, !Task.isCancelled, loadGeneration == generation else { return }
+
+                let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
+                    var items: Set<String> = []
+                    for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
+                        mangaId: manga.identifier,
+                        context: context
+                    ) {
+                        items.insert(manga.key)
+                    }
+                    return items
+                }
+                guard !Task.isCancelled, loadGeneration == generation else { return }
+                bookmarkedItems.formUnion(newBookmarks)
+                hasMore = result.hasNextPage
+                entries += result.entries.filter { entryKeys.insert($0.key).inserted }
+                nextPage = page + 1
+                updateDataSource()
+            } catch {
+                guard !Task.isCancelled, loadGeneration == generation else { return }
+                errorView.setError(error)
+                errorView.show()
+            }
+        }
+        loadTask = task
+        await task.value
     }
 }
 

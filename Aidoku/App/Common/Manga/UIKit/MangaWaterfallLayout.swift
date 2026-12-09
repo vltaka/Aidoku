@@ -70,6 +70,7 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
     var rowsOverride: (portrait: Int, landscape: Int)?
 
     private var cellAttributes: [IndexPath: UICollectionViewLayoutAttributes] = [:]
+    private var columnAttributes: [[UICollectionViewLayoutAttributes]] = []
     private var headerAttributes: UICollectionViewLayoutAttributes?
     private var contentHeight: CGFloat = 0
 
@@ -103,7 +104,8 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
         }
         let columns = max(1, unclampedColumns)
         let contentWidth = width - sectionInset.left - sectionInset.right
-        let columnWidth = (contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns)
+        let columnWidth = max(1, (contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns))
+        columnAttributes = Array(repeating: [], count: columns)
 
         var columnHeights = [CGFloat](repeating: sectionInset.top, count: columns)
 
@@ -165,6 +167,7 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
                 let attributes = UICollectionViewLayoutAttributes(forCellWith: indexPath)
                 attributes.frame = CGRect(x: x, y: y, width: columnWidth, height: height)
                 cellAttributes[indexPath] = attributes
+                columnAttributes[column].append(attributes)
                 columnHeights[column] = y + height + itemSpacing
             }
         }
@@ -178,7 +181,29 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
-        var result = cellAttributes.values.filter { $0.frame.intersects(rect) }
+        // Items in each column never overlap and are ordered vertically.
+        // Jump to the first possible match rather than scanning every loaded
+        // manga on every scroll frame.
+        var result: [UICollectionViewLayoutAttributes] = []
+        for column in columnAttributes {
+            var lower = 0
+            var upper = column.count
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2
+                if column[middle].frame.maxY < rect.minY {
+                    lower = middle + 1
+                } else {
+                    upper = middle
+                }
+            }
+            for index in lower..<column.count {
+                let attributes = column[index]
+                if attributes.frame.minY > rect.maxY { break }
+                if attributes.frame.intersects(rect) {
+                    result.append(attributes)
+                }
+            }
+        }
         if let headerAttributes, headerAttributes.frame.intersects(rect) {
             result.append(headerAttributes)
         }

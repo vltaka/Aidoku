@@ -785,8 +785,13 @@ extension ReaderWebtoonViewController {
 
         // wait until zooming and scrolling stops
         while isZooming || isScrolling {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                return
+            }
         }
+        guard !Task.isCancelled else { return }
 
         var chapterPages = [Page(
             type: .prevInfoPage,
@@ -848,8 +853,13 @@ extension ReaderWebtoonViewController {
 
         // wait until zooming and scrolling stops
         while isZooming || isScrolling {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                return
+            }
         }
+        guard !Task.isCancelled else { return }
 
         var chapterPages = preloadedPages + [Page(
             type: .nextInfoPage,
@@ -1039,6 +1049,7 @@ extension ReaderWebtoonViewController: ReaderReaderDelegate {
 
         Task {
             await viewModel.loadPages(chapter: chapter)
+            guard self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else { return }
             delegate?.setPages(viewModel.pages)
             if viewModel.pages.isEmpty {
                 pages = []

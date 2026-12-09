@@ -33,22 +33,39 @@ class MultiArrayModel: ImageProcessingModel {
         self.mlmodel = model
         self.inputName = (config["inputName"] as? String) ?? "input"
         self.outputName = (config["outputName"] as? String) ?? "output"
-        self.blockSize = (config["blockSize"] as? Int) ?? 256
-        self.shrinkSize = (config["shrinkSize"] as? Int) ?? 0
-        self.scale = (config["scale"] as? Int) ?? 2
+        let configuredBlockSize = (config["blockSize"] as? Int) ?? 256
+        self.blockSize = max(1, configuredBlockSize)
+        let configuredShrinkSize = (config["shrinkSize"] as? Int) ?? 0
+        // Keep at least one pixel in the model's effective tile.
+        self.shrinkSize = min(max(0, configuredShrinkSize), max(0, (self.blockSize - 1) / 2))
+        self.scale = max(1, (config["scale"] as? Int) ?? 2)
         self.preserveGrayscale = (config["preserveGrayscale"] as? Bool) ?? true
-        let tileOverlap = (config["tileOverlap"] as? Int) ?? 0
-        // prevent more than two tiles from overlapping at once
-        self.tileOverlap = min(max(0, tileOverlap), max(0, self.blockSize / 2))
+        let configuredTileOverlap = (config["tileOverlap"] as? Int) ?? 0
+        let effectiveBlockSize = self.blockSize - self.shrinkSize * 2
+        // Prevent more than two tiles from overlapping at once.
+        self.tileOverlap = min(max(0, configuredTileOverlap), max(0, effectiveBlockSize / 2))
         if let customShape = config["shape"] as? [Int] {
             self.shape = customShape.map { NSNumber(value: $0) }
         } else {
-            self.shape = [1, 3, NSNumber(value: blockSize), NSNumber(value: blockSize)]
+            self.shape = [1, 3, NSNumber(value: self.blockSize), NSNumber(value: self.blockSize)]
         }
     }
 }
 
 extension MultiArrayModel {
+    // The pointer-based converters below require contiguous Float32 CHW data,
+    // optionally preceded by singleton batch dimensions.
+    private static func isPlanarRGB(_ array: MLMultiArray, side: Int) -> Bool {
+        let dimensions = array.shape.map { $0.intValue }
+        let strides = array.strides.map { $0.intValue }
+        guard array.dataType == .float32, dimensions.count >= 3,
+              Array(dimensions.suffix(3)) == [3, side, side],
+              dimensions.dropLast(3).allSatisfy({ $0 == 1 }),
+              Array(strides.suffix(3)) == [side * side, side, 1]
+        else { return false }
+        return true
+    }
+
     func process(_ image: CGImage) async -> CGImage? {
         let overlap = configuredTileOverlap
         if overlap > 0 && shrinkSize == 0 {
@@ -57,97 +74,28 @@ extension MultiArrayModel {
 
         let width = image.width
         let height = image.height
+        guard width > 0, height > 0 else { return nil }
         let channels = 4
         let blockSize = self.blockSize - shrinkSize * 2
+        guard blockSize > 0, scale > 0 else { return nil }
         let outScale = scale
         let outWidth = width * outScale
         let outHeight = height * outScale
         let outBlockSize = blockSize * outScale
 
-        // set up pool of buffers
-        let poolSize = ProcessInfo.processInfo.activeProcessorCount
         let blockAndShrink = blockSize + 2 * shrinkSize
         let channelStride = blockAndShrink * blockAndShrink
-        var bufferPool: [MLMultiArray] = (0..<poolSize).compactMap { _ in
-            try? MLMultiArray(shape: shape, dataType: .float32)
-        }
-        let bufferSemaphore = DispatchSemaphore(value: poolSize)
-        let bufferPoolLock = NSLock()
-
-        func getBuffer() -> MLMultiArray {
-            bufferSemaphore.wait()
-            bufferPoolLock.lock()
-            let buffer = bufferPool.removeLast()
-            bufferPoolLock.unlock()
-            return buffer
-        }
-
-        func returnBuffer(_ buffer: MLMultiArray) {
-            bufferPoolLock.lock()
-            bufferPool.append(buffer)
-            bufferPoolLock.unlock()
-            bufferSemaphore.signal()
-        }
-
-        // expand image by the shrink size
-        let expwidth = Int(image.width) + 2 * shrinkSize
-        let expheight = Int(image.height) + 2 * shrinkSize
-        let expandedImage = image.expand(
-            shrinkSize: shrinkSize,
-            preserveGrayscale: preserveGrayscale
-        )
+        let expwidth = image.width + 2 * shrinkSize
+        let expheight = image.height + 2 * shrinkSize
+        let expandedImage = image.expand(shrinkSize: shrinkSize, preserveGrayscale: preserveGrayscale)
         let expanded = expandedImage.pixels
-
-        // calculate image block rects
         let rects = calculateRects(width: width, height: height, blockSize: blockSize)
-
-        // feed expanded image data into blocks of MLMultiArrays
-        let multiArrayStream = AsyncStream<(Int, MLMultiArray)> { continuation in
-
-            Task.detached {
-                for (i, rect) in rects.enumerated() {
-                    let x = Int(rect.origin.x)
-                    let y = Int(rect.origin.y)
-                    let multi = getBuffer()
-                    let floatPtr = multi.dataPointer.assumingMemoryBound(to: Float32.self)
-                    for yExp in y..<(y + blockAndShrink) {
-                        guard yExp >= 0 else { continue }
-                        for xExp in x..<(x + blockAndShrink) {
-                            guard xExp >= 0 else { continue }
-                            let baseIdx = (yExp - y) * blockAndShrink + (xExp - x)
-                            // channel 0
-                            floatPtr[baseIdx] = Float32(expanded[yExp * expwidth + xExp])
-                            // channel 1
-                            floatPtr[baseIdx + channelStride] = Float32(
-                                expanded[yExp * expwidth + xExp + expwidth * expheight]
-                            )
-                            // channel 2
-                            floatPtr[baseIdx + channelStride * 2] = Float32(
-                                expanded[yExp * expwidth + xExp + expwidth * expheight * 2]
-                            )
-                        }
-                    }
-                    continuation.yield((i, multi))
-                }
-                continuation.finish()
-            }
-        }
-
-        // feed image block arrays into the model
-        let predictionStream = AsyncStream<(Int, MLMultiArray)> { [inputName, outputName] continuation in
-            Task.detached {
-                for await (i, multi) in multiArrayStream {
-                    var buffer = multi
-                    if let prediction = try? self.mlmodel.prediction(inputName: inputName, outputName: outputName, input: buffer) {
-                        buffer = prediction
-                    } else {
-                        LogManager.logger.error("Failed to get output from multiarray model")
-                    }
-                    continuation.yield((i, buffer))
-                    returnBuffer(multi)
-                }
-                continuation.finish()
-            }
+        guard !Task.isCancelled,
+              let multi = try? MLMultiArray(shape: shape, dataType: .float32),
+              multi.count == channelStride * 3,
+              Self.isPlanarRGB(multi, side: blockAndShrink) else {
+            LogManager.logger.error("Failed to allocate a compatible input for multiarray model")
+            return nil
         }
 
         // helper to send values from [0,1] to [0,255] and clamp
@@ -170,31 +118,47 @@ extension MultiArrayModel {
         // process final output
         var imgData: [UInt8] = [UInt8](repeating: 0, count: outWidth * outHeight * channels)
 
-        await withTaskGroup(of: Void.self) { group in
-            for await (i, prediction) in predictionStream {
-                group.addTask {
-                    let rect = rects[i]
-                    let originX = Int(rect.origin.x) * outScale
-                    let originY = Int(rect.origin.y) * outScale
-                    let dataPointer = prediction.dataPointer.assumingMemoryBound(to: Float32.self)
+        for rect in rects {
+            guard !Task.isCancelled else { return nil }
+            let x = Int(rect.origin.x)
+            let y = Int(rect.origin.y)
+            let floatPtr = multi.dataPointer.assumingMemoryBound(to: Float32.self)
+            for localY in 0..<blockAndShrink {
+                let sourceY = min(max(y + localY, 0), expheight - 1)
+                for localX in 0..<blockAndShrink {
+                    let sourceX = min(max(x + localX, 0), expwidth - 1)
+                    let index = localY * blockAndShrink + localX
                     for channel in 0..<3 {
-                        let channelOffset = outBlockSize * outBlockSize * channel
-                        let src = dataPointer.advanced(by: channelOffset)
-                        let count = outBlockSize * outBlockSize
-                        // use temporary buffer for this channel's output
-                        var tempBlock = [UInt8](repeating: 0, count: count)
-                        normalizeAccelerate(src, &tempBlock, count: count)
-                        // write to output image buffer
-                        for srcY in 0..<outBlockSize {
-                            for srcX in 0..<outBlockSize {
-                                let destX = originX + srcX
-                                let destY = originY + srcY
-                                let destIndex = (destY * outWidth + destX) * channels + channel
-                                let srcIndex = srcY * outBlockSize + srcX
-                                guard destIndex >= 0, srcIndex >= 0 else { continue }
-                                imgData[destIndex] = tempBlock[srcIndex]
-                            }
-                        }
+                        floatPtr[index + channelStride * channel] = Float32(
+                            expanded[sourceY * expwidth + sourceX + expwidth * expheight * channel]
+                        )
+                    }
+                }
+            }
+            guard !Task.isCancelled,
+                  let prediction = try? mlmodel.prediction(inputName: inputName, outputName: outputName, input: multi),
+                  Self.isPlanarRGB(prediction, side: outBlockSize)
+            else { return nil }
+            guard !Task.isCancelled else { return nil }
+            let originX = Int(rect.origin.x) * outScale
+            let originY = Int(rect.origin.y) * outScale
+            let dataPointer = prediction.dataPointer.assumingMemoryBound(to: Float32.self)
+            for channel in 0..<3 {
+                let channelOffset = outBlockSize * outBlockSize * channel
+                let src = dataPointer.advanced(by: channelOffset)
+                let count = outBlockSize * outBlockSize
+                // use temporary buffer for this channel's output
+                var tempBlock = [UInt8](repeating: 0, count: count)
+                normalizeAccelerate(src, &tempBlock, count: count)
+                // write to output image buffer
+                for srcY in 0..<outBlockSize {
+                    for srcX in 0..<outBlockSize {
+                        let destX = originX + srcX
+                        let destY = originY + srcY
+                        let destIndex = (destY * outWidth + destX) * channels + channel
+                        let srcIndex = srcY * outBlockSize + srcX
+                        guard destX >= 0, destX < outWidth, destY >= 0, destY < outHeight else { continue }
+                        imgData[destIndex] = tempBlock[srcIndex]
                     }
                 }
             }
@@ -271,6 +235,7 @@ extension MultiArrayModel {
     private func processOverlapping(_ image: CGImage, overlap: Int) async -> CGImage? {
         let width = image.width
         let height = image.height
+        guard width > 0, height > 0, blockSize > 0, scale > 0 else { return nil }
         let channels = 4
         let outWidth = width * scale
         let outHeight = height * scale
@@ -286,7 +251,8 @@ extension MultiArrayModel {
         let source = expandedImage.pixels
         let sourceChannelStride = width * height
         let inputChannelStride = blockSize * blockSize
-        guard let input = try? MLMultiArray(shape: shape, dataType: .float32) else {
+        guard let input = try? MLMultiArray(shape: shape, dataType: .float32),
+              Self.isPlanarRGB(input, side: blockSize) else {
             LogManager.logger.error("Failed to allocate input for multiarray model")
             return nil
         }
@@ -340,7 +306,7 @@ extension MultiArrayModel {
                 }
 
                 let outputWidth = min(blockSize, width - originX) * scale
-                guard prediction.count >= predictionChannelStride * 3 else {
+                guard Self.isPlanarRGB(prediction, side: outTileSize) else {
                     LogManager.logger.error("Multiarray model returned an unexpected output shape")
                     return nil
                 }
@@ -471,7 +437,7 @@ extension MultiArrayModel {
         height: Int,
         sourceWidth: Int
     ) {
-        guard let mask, scale > 0 else { return }
+        guard let mask, !mask.isEmpty, scale > 0 else { return }
 
         let channels = 4
         for y in 0..<height {

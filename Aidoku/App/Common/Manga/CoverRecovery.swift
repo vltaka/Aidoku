@@ -23,12 +23,18 @@ enum CoverRecovery {
     private actor AttemptTracker {
         private var lastAttempt: [MangaIdentifier: Date] = [:]
         private let window: TimeInterval = 120
+        private var nextCleanup = Date.distantPast
 
         func claim(_ identifier: MangaIdentifier) -> Bool {
-            if let last = lastAttempt[identifier], Date().timeIntervalSince(last) < window {
+            let now = Date()
+            if now >= nextCleanup {
+                lastAttempt = lastAttempt.filter { now.timeIntervalSince($0.value) < window }
+                nextCleanup = now.addingTimeInterval(window)
+            }
+            if let last = lastAttempt[identifier], now.timeIntervalSince(last) < window {
                 return false
             }
-            lastAttempt[identifier] = Date()
+            lastAttempt[identifier] = now
             return true
         }
     }

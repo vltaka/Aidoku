@@ -53,17 +53,17 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
         collectionView.carouselDataSource = context.coordinator
         collectionView.isScrollEnabled = data.count > 1
         if let autoScrollInterval, data.count > 1 {
-            collectionView.isAutoScrollEnabled = true
             collectionView.autoScrollInterval = autoScrollInterval
+            collectionView.isAutoScrollEnabled = true
         }
         return collectionView
     }
 
     func updateUIView(_ uiView: CarouselCollectionView, context: Context) {
         context.coordinator.parent = self
-        if autoScrollInterval != nil {
-            uiView.isAutoScrollEnabled = !autoScrollPaused
-        }
+        uiView.autoScrollInterval = autoScrollInterval ?? 0
+        uiView.isScrollEnabled = data.count > 1
+        uiView.isAutoScrollEnabled = autoScrollInterval != nil && !autoScrollPaused && data.count > 1
         // skip the reload when nothing the cells display changed:
         // reconfiguring every cell anyway makes the big cells flash
         // and re-measure on any unrelated parent re-render
@@ -107,7 +107,9 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
         }
 
         func pageDidChange(_ page: Int) {
-            parent.currentPage = page
+            if parent.currentPage != page {
+                parent.currentPage = page
+            }
         }
     }
 }
@@ -207,10 +209,16 @@ class CarouselCollectionView: UICollectionView {
     weak var carouselDataSource: CarouselCollectionViewDataSource?
 
     let flowLayout: UICollectionViewFlowLayout
-    var autoScrollInterval: TimeInterval = 0
+    var autoScrollInterval: TimeInterval = 0 {
+        didSet {
+            guard oldValue != autoScrollInterval else { return }
+            scheduleTimer()
+        }
+    }
 
     var isAutoScrollEnabled: Bool = false {
         didSet {
+            guard oldValue != isAutoScrollEnabled else { return }
             if isAutoScrollEnabled {
                 scheduleTimer()
             } else {
@@ -229,7 +237,7 @@ class CarouselCollectionView: UICollectionView {
             }
         }
         set {
-            assert((0..<numberOfItems).contains(newValue))
+            guard (0..<numberOfItems).contains(newValue) else { return }
             setFakePage(newValue + 1)
         }
     }
@@ -237,7 +245,7 @@ class CarouselCollectionView: UICollectionView {
     var fakeCurrentPage: Int {
         get {
             guard flowLayout.itemSize.width > 0 else { return 0 }
-            return Int(ceil(contentOffset.x / flowLayout.itemSize.width))
+            return Int((contentOffset.x / flowLayout.itemSize.width).rounded())
         }
         set {
             setFakePage(newValue, animated: false)
@@ -270,14 +278,38 @@ class CarouselCollectionView: UICollectionView {
         flowLayout.scrollDirection = .horizontal
         flowLayout.minimumLineSpacing = 0
         flowLayout.minimumInteritemSpacing = 0
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(pauseAutoScroll), name: UIApplication.willResignActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(resumeAutoScroll), name: UIApplication.didBecomeActiveNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        autoScrollTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        scheduleTimer()
+    }
+
+    @objc private func pauseAutoScroll() {
+        stopTimer()
+    }
+
+    @objc private func resumeAutoScroll() {
+        scheduleTimer()
+    }
+
     private func getRealIndex(_ fakeIndexPath: IndexPath) -> Int {
-        guard let realNumberOfItems = carouselDataSource?.numberOfItems else {
+        guard let realNumberOfItems = carouselDataSource?.numberOfItems, realNumberOfItems > 0 else {
             return 0
         }
 
@@ -310,7 +342,7 @@ class CarouselCollectionView: UICollectionView {
         let page = fakeCurrentPage
         if page == 0 {
             setFakePage(fakeNumberOfItems - 2)
-        } else if page == fakeNumberOfItems {
+        } else if page == fakeNumberOfItems - 1 {
             setFakePage(1)
         }
     }
@@ -318,10 +350,13 @@ class CarouselCollectionView: UICollectionView {
     // MARK: Autoscrolling
 
     private func scheduleTimer(delay: TimeInterval = 0) {
-        guard isAutoScrollEnabled else { return }
-        autoScrollTimer?.invalidate()
+        stopTimer()
+        guard isAutoScrollEnabled, autoScrollInterval.isFinite, autoScrollInterval > 0,
+              numberOfItems > 1, window != nil, UIApplication.shared.applicationState == .active,
+              !isTracking, !isDragging, !isDecelerating
+        else { return }
         autoScrollTimer = Timer.scheduledTimer(
-            withTimeInterval: autoScrollInterval + delay,
+            withTimeInterval: max(1, autoScrollInterval) + delay,
             repeats: false
         ) {  [weak self] _ in
             guard let self else { return }
@@ -337,7 +372,9 @@ class CarouselCollectionView: UICollectionView {
     }
 
     private func scrollToNextElement() {
-        guard fakeNumberOfItems > 0 else { return }
+        guard isAutoScrollEnabled, numberOfItems > 1, window != nil,
+              UIApplication.shared.applicationState == .active, !isTracking, !isDragging, !isDecelerating
+        else { return }
         if fakeCurrentPage == fakeNumberOfItems - 1 {
             setFakePage(1)
         }
@@ -354,18 +391,30 @@ class CarouselCollectionView: UICollectionView {
 }
 
 extension CarouselCollectionView: UIScrollViewDelegate, UICollectionViewDelegate {
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        stopTimer()
+    }
+
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         loopItems()
+        scheduleTimer(delay: 3)
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        loopItems()
+        scheduleTimer()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        loopItems()
-        scheduleTimer()
-        carouselDataSource?.pageDidChange(fakeCurrentPage % numberOfItems)
+        guard numberOfItems > 0 else { return }
+        carouselDataSource?.pageDidChange(getRealIndex(IndexPath(item: fakeCurrentPage, section: 0)))
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        scheduleTimer(delay: 3)
+        if !decelerate {
+            loopItems()
+            scheduleTimer(delay: 3)
+        }
     }
 }
 

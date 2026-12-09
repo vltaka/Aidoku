@@ -64,6 +64,30 @@ import UIKit
         }
     }
 
+    @Test("Long Unicode chapters preserve every rendered character across look-ahead windows")
+    func longUnicodeChapterIsComplete() {
+        let markdown = String(repeating: "长章节中的文字 👩🏽‍💻 与组合字符 e\u{301} keep their order. ", count: 1500)
+        let pages = TextPaginator().paginate(markdown: markdown, pageSize: pageSize)
+        #expect(pages.count > 10)
+        let rendered = TextPaginator().paginate(markdown: markdown, pageSize: .zero)
+            .map { $0.attributedContent.string }.joined()
+        #expect(pages.map { $0.attributedContent.string }.joined() == rendered)
+        for (page, next) in zip(pages, pages.dropFirst()) {
+            #expect(NSMaxRange(page.range) == next.range.location)
+        }
+    }
+
+    @Test("A large page grows its look-ahead without losing text")
+    func largePageCanExceedTheInitialWindow() {
+        let markdown = String(repeating: "Plain words fill a very large page. ", count: 1000)
+        let pages = TextPaginator().paginate(markdown: markdown, pageSize: CGSize(width: 3000, height: 3000))
+        #expect(!pages.isEmpty)
+        #expect(pages[0].range.length > 8192)
+        let rendered = TextPaginator().paginate(markdown: markdown, pageSize: .zero)
+            .map { $0.attributedContent.string }.joined()
+        #expect(pages.map { $0.attributedContent.string }.joined() == rendered)
+    }
+
     @Test("Empty markdown does not crash")
     func paginateEmptyMarkdown() {
         let paginator = TextPaginator()

@@ -53,6 +53,16 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     /// Tracks the requested start page (from reading history) so `repaginate()` can
     /// restore the correct position after the initial pagination completes.
     private var pendingStartPage: Int?
+    private var progressRestoreTask: Task<Void, Never>?
+    private var progressRestoreGeneration = 0
+    private var cachedTextPage: Page?
+    private var cachedText: String?
+
+    private func cancelProgressRestore() {
+        progressRestoreGeneration += 1
+        progressRestoreTask?.cancel()
+        progressRestoreTask = nil
+    }
 
     // Double page support
     private var usesDoublePages = false
@@ -198,6 +208,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     // MARK: - Pagination
 
     private func repaginate() {
+        cancelProgressRestore()
         guard let text = getCurrentText(), !text.isEmpty else {
             return
         }
@@ -291,17 +302,28 @@ class ReaderPagedTextViewController: BaseObservingViewController {
                 targetIndex = pages.count - 1
                 currentCharacterOffset = pages[targetIndex].range.location
             } else if let chapterKey = chapter?.key {
-                Task {
+                // Show a usable page immediately while the shared history is read.
+                let fallback = min(pending - 1, pages.count - 1)
+                move(toPage: fallback, animated: false)
+                let generation = progressRestoreGeneration
+                progressRestoreTask = Task { [weak self] in
+                    guard let self else { return }
+                    let progress = await loadReadingProgress(for: chapterKey)
+                    guard
+                        !Task.isCancelled,
+                        generation == progressRestoreGeneration,
+                        chapter?.key == chapterKey,
+                        !pages.isEmpty
+                    else { return }
+                    progressRestoreTask = nil
                     let targetIndex: Int
-                    if let progress = await loadReadingProgress(for: chapterKey), progress > 0 {
-                        // Fall back to shared progress (e.g. from scroll reader)
-                        let idx = Int(progress * Double(max(1, pages.count - 1)))
-                        targetIndex = min(max(0, idx), pages.count - 1)
+                    if let progress, progress.isFinite, progress > 0 {
+                        let clampedProgress = min(max(progress, 0), 1)
+                        targetIndex = Int(clampedProgress * CGFloat(pages.count - 1))
                     } else {
                         targetIndex = min(pending - 1, pages.count - 1)
                     }
-                    currentCharacterOffset = pages[targetIndex].range.location
-                    move(toPage: min(targetIndex, max(0, pages.count - 1)), animated: false)
+                    move(toPage: targetIndex, animated: false)
                 }
                 return
             } else {
@@ -328,16 +350,13 @@ class ReaderPagedTextViewController: BaseObservingViewController {
 
     /// Load previously saved reading progress for a chapter.
     private func loadReadingProgress(for chapterKey: String) async -> CGFloat? {
-        await CoreDataManager.shared.container.performBackgroundTask { [weak self] context in
-            guard let self else { return nil }
-            let object = CoreDataManager.shared.getHistory(
-                chapterId: .init(
-                    sourceKey: self.viewModel.manga.sourceKey,
-                    mangaKey: self.viewModel.manga.key,
-                    chapterKey: chapterKey
-                ),
-                context: context
-            )
+        let identifier = ChapterIdentifier(
+            sourceKey: viewModel.manga.sourceKey,
+            mangaKey: viewModel.manga.key,
+            chapterKey: chapterKey
+        )
+        return await CoreDataManager.shared.container.performBackgroundTask { context in
+            let object = CoreDataManager.shared.getHistory(chapterId: identifier, context: context)
             return object?.scrollPosition.map { CGFloat($0.doubleValue) }
         }
     }
@@ -346,9 +365,15 @@ class ReaderPagedTextViewController: BaseObservingViewController {
         guard let page = viewModel.pages.first else {
             return nil
         }
+        if page == cachedTextPage {
+            return cachedText
+        }
+        cachedTextPage = page
+        cachedText = nil
 
         // Direct text content
         if let text = page.text {
+            cachedText = text
             return text
         }
 
@@ -374,6 +399,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
                 }
             )
             let text = String(data: data, encoding: .utf8)
+            cachedText = text
             return text
         } catch {
             return nil
@@ -387,6 +413,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     // MARK: - Navigation
 
     func move(toPage index: Int, animated: Bool) {
+        cancelProgressRestore()
         guard !pages.isEmpty else {
             return
         }
@@ -509,11 +536,15 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     // MARK: - Chapter Loading
 
     func loadChapter(_ chapter: AidokuRunner.Chapter, startPage: Int = 0) async {
+        cancelProgressRestore()
+        cachedTextPage = nil
+        cachedText = nil
         isLoadingChapter = true
         hasPaginated = false
         self.chapter = chapter
 
         await viewModel.loadPages(chapter: chapter)
+        guard self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else { return }
 
         guard !viewModel.pages.isEmpty else {
             isLoadingChapter = false
@@ -702,6 +733,7 @@ extension ReaderPagedTextViewController: UIPageViewControllerDelegate {
         _ pageViewController: UIPageViewController,
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
+        cancelProgressRestore()
         if UserDefaults.standard.bool(forKey: "Reader.hideBarsOnSwipe") {
             delegate?.hideBars()
         }

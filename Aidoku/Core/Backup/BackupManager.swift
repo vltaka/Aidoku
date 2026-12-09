@@ -47,24 +47,31 @@ actor BackupManager {
         "Dictionary"
     ]
 
-    func save(backup: Backup, url: URL? = nil) {
+    @discardableResult
+    func save(backup: Backup, url: URL? = nil) -> Bool {
         Self.directory.createDirectory()
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        if let plist = try? encoder.encode(backup) {
+        do {
+            let plist = try encoder.encode(backup)
             if let url = url {
-                try? plist.write(to: url)
+                try plist.write(to: url, options: .atomic)
             } else {
                 let dateFormatter = DateFormatter()
                 dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
                 let path = Self.directory.appendingPathComponent("aidoku_\(dateFormatter.string(from: backup.date)).aib")
-                try? plist.write(to: path)
+                try plist.write(to: path, options: .atomic)
             }
             NotificationCenter.default.post(name: .updateBackupList, object: nil)
+            return true
+        } catch {
+            LogManager.logger.error("Failed to save backup: \(error)")
+            return false
         }
     }
 
-    func saveNewBackup(name: String = "", options: BackupOptions) async {
+    @discardableResult
+    func saveNewBackup(name: String = "", options: BackupOptions) async -> Bool {
         save(backup: await createBackup(name: name, options: options))
     }
 
@@ -740,15 +747,14 @@ extension BackupManager {
             guard let self, let task = task as? BGProcessingTask else { return }
 
             Task { @Sendable in
-                await self.createAutoBackup()
-
-                task.setTaskCompleted(success: true)
+                let success = await self.createAutoBackup()
+                task.setTaskCompleted(success: success)
             }
         }
 #endif
     }
 
-    func scheduleAutoBackup() {
+    func scheduleAutoBackup(notBefore: Date? = nil) {
         guard AppSettings.backups.autoBackups.enabled.get() else {
 #if !targetEnvironment(simulator)
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.backupTaskIdentifier)
@@ -763,9 +769,9 @@ extension BackupManager {
             case "daily": 86400
             case "2days": 172800
             case "weekly": 604800
-            default: 0
+            default: 86400
         }
-        let nextUpdateTime = lastUpdated + interval
+        let nextUpdateTime = max(lastUpdated + interval, notBefore ?? .distantPast)
 
         if nextUpdateTime < Date.now {
             // interval time has passed, create auto backup now
@@ -791,8 +797,8 @@ extension BackupManager {
         }
     }
 
-    private func createAutoBackup() async {
-        guard AppSettings.backups.autoBackups.enabled.get() else { return }
+    private func createAutoBackup() async -> Bool {
+        guard AppSettings.backups.autoBackups.enabled.get() else { return false }
 
         let libraryEntries = AppSettings.backups.autoBackups.libraryEntries.get()
         let history = AppSettings.backups.autoBackups.history.get()
@@ -806,7 +812,7 @@ extension BackupManager {
         let sourceLists = AppSettings.backups.autoBackups.sourceLists.get()
         let sensitiveSettings = AppSettings.backups.autoBackups.sensitiveSettings.get()
 
-        await self.saveNewBackup(
+        let saved = await self.saveNewBackup(
             options: .init(
                 automatic: true,
                 libraryEntries: libraryEntries,
@@ -823,11 +829,18 @@ extension BackupManager {
             )
         )
 
+        guard saved else {
+            // Keep the old last-success timestamp and avoid a tight retry loop
+            // when the background write fails.
+            scheduleAutoBackup(notBefore: Date.now.addingTimeInterval(15 * 60))
+            return false
+        }
         // update last auto backup time
         AppSettings.backups.autoBackups.lastBackup.set(Date.now)
 
         cleanUpAutoBackups()
         scheduleAutoBackup() // schedule the next one
+        return true
     }
 
     // ensure we keep only the latest maxAutoBackups automatic backups

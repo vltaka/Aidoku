@@ -314,13 +314,18 @@ extension WasmNet {
         { descriptor, buffer, size in
             guard descriptor >= 0, size > 0 else { return }
 
-            if let response = self.globalStore.requests[descriptor]?.response,
-               let data = response.data,
-               response.bytesRead + Int(size) <= data.count {
-                let result = Array(data.dropLast(data.count - Int(size) - response.bytesRead))
-                self.globalStore.write(bytes: result, offset: buffer)
-                self.globalStore.requests[descriptor]?.response?.bytesRead += Int(size)
-            }
+            guard
+                let response = self.globalStore.requests[descriptor]?.response,
+                let data = response.data,
+                response.bytesRead >= 0
+            else { return }
+
+            let (end, overflow) = response.bytesRead.addingReportingOverflow(Int(size))
+            guard !overflow, end <= data.count else { return }
+
+            let result = Array(data[response.bytesRead..<end])
+            self.globalStore.write(bytes: result, offset: buffer)
+            self.globalStore.requests[descriptor]?.response?.bytesRead = end
         }
     }
 

@@ -56,6 +56,7 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
     var ratio: CGFloat?
 
     private var pageLoadTask: Task<Void, Never>?
+    private var pageLoadGeneration = UUID()
     private var imageTask: ImageTask?
     private var imageProcessingTask: Task<UIImage?, Never>?
 
@@ -343,14 +344,18 @@ extension ReaderWebtoonPageNode {
     private func startPageLoad() {
         guard pageLoadTask == nil, image == nil, text == nil else { return }
 
+        let generation = UUID()
+        pageLoadGeneration = generation
         pageLoadTask = Task { [weak self] in
             guard let self else { return }
             await self.loadPage()
+            guard self.pageLoadGeneration == generation else { return }
             self.pageLoadTask = nil
         }
     }
 
     private func cancelPageLoad() {
+        pageLoadGeneration = UUID()
         pageLoadTask?.cancel()
         pageLoadTask = nil
 
@@ -388,12 +393,15 @@ extension ReaderWebtoonPageNode {
     }
 
     private func loadImage(url: URL, context: PageContext?) async {
+        let generation = pageLoadGeneration
+        guard !Task.isCancelled else { return }
         let urlRequest = if !url.isFileURL, let source {
             await source.getModifiedImageRequest(url: url, context: context)
         } else {
             URLRequest(url: url)
         }
 
+        guard !Task.isCancelled, pageLoadGeneration == generation else { return }
         let width = pageWidth
         let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages") && width > 0
         let shouldUpscale = UserDefaults.standard.bool(forKey: "Reader.upscaleImages")
@@ -424,6 +432,7 @@ extension ReaderWebtoonPageNode {
             userInfo: [.processesKey: usePageProcessor]
         )
 
+        guard !Task.isCancelled, pageLoadGeneration == generation else { return }
         // Store current image request for reload functionality
         self.currentImageRequest = request
 
@@ -438,9 +447,16 @@ extension ReaderWebtoonPageNode {
             completion: { _ in }
         )
         self.imageTask = imageTask
+        defer {
+            if pageLoadGeneration == generation { self.imageTask = nil }
+        }
 
         do {
-            let response = try await imageTask.response
+            let response = try await withTaskCancellationHandler {
+                try await imageTask.response
+            } onCancel: {
+                imageTask.cancel()
+            }
             guard !Task.isCancelled else { return }
             image = response.image
             if response.container.type == .gif, let data = response.container.data {
@@ -458,11 +474,16 @@ extension ReaderWebtoonPageNode {
                     if request.userInfo[.processesKey] as? Bool == true {
                         let processor = request.processors.first(where: { $0 is PageInterceptorProcessor }) as? PageInterceptorProcessor
                         if let processor {
-                            let result = await Task.detached {
+                            let processingTask = Task.detached {
                                 try? processor.processWithoutImage(request: request)
-                            }.value
+                            }
+                            let result = await withTaskCancellationHandler {
+                                await processingTask.value
+                            } onCancel: {
+                                processingTask.cancel()
+                            }
 
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled, pageLoadGeneration == generation else { return }
 
                             if let result {
                                 self.image = result.image
@@ -486,6 +507,8 @@ extension ReaderWebtoonPageNode {
     }
 
     private func loadImage(base64: String) async {
+        let generation = pageLoadGeneration
+        guard !Task.isCancelled else { return }
         let fullKey = "\(page.key)-\(ImageProcessingSettingsKey.getProcessorSettingsKey())"
         let request = ImageRequest(
             id: fullKey,
@@ -513,6 +536,7 @@ extension ReaderWebtoonPageNode {
 
         let processingTask = Task.detached { () -> UIImage? in
             guard
+                !Task.isCancelled,
                 let imageData = Data(base64Encoded: base64),
                 var image = UIImage(data: imageData)
             else {
@@ -540,7 +564,12 @@ extension ReaderWebtoonPageNode {
             return image
         }
         self.imageProcessingTask = processingTask
-        let image = await processingTask.value
+        let image = await withTaskCancellationHandler {
+            await processingTask.value
+        } onCancel: {
+            processingTask.cancel()
+        }
+        guard pageLoadGeneration == generation else { return }
         self.imageProcessingTask = nil
         guard !Task.isCancelled, let image else { return }
 
@@ -558,6 +587,7 @@ extension ReaderWebtoonPageNode {
         ) else {
             return
         }
+        guard !Task.isCancelled else { return }
         await loadImage(url: extractedURL, context: nil)
     }
 

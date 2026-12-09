@@ -292,7 +292,12 @@ extension DownloadManager {
 
     /// Remove all downloads.
     func deleteAll() async {
+        await queue.cancelAll()
         await cache.removeAll()
+        downloadedMangaCache = []
+        lastCacheUpdate = .distantPast
+        NotificationCenter.default.post(name: .downloadsRemoved, object: nil)
+        invalidateDownloadedMangaCache()
     }
 }
 

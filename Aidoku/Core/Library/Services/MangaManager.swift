@@ -17,6 +17,7 @@ actor MangaManager {
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".libraryRefresh"
 
     private var libraryRefreshTask: Task<(), Never>?
+    private var automaticRefreshNotBefore = Date.distantPast
     private var libraryRefreshProgressTask: Task<(), Never>?
     private var onLibraryRefreshProgress: (@MainActor (Progress) -> Void)?
 
@@ -362,10 +363,11 @@ extension MangaManager {
 #endif
             return
         }
-        let nextUpdateTime = lastUpdated + interval
+        let nextUpdateTime = max(lastUpdated + interval, automaticRefreshNotBefore)
 
         if nextUpdateTime < Date.now {
             guard !AppSettings.flags.libraryRefreshInProgress.get() else { return }
+            automaticRefreshNotBefore = Date.now.addingTimeInterval(15 * 60)
             // interval time has passed, refresh now
             Task {
                 await refreshLibrary()

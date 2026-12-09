@@ -6,7 +6,6 @@
 //
 
 import AidokuRunner
-import Combine
 import SwiftUI
 import SafariServices
 
@@ -20,10 +19,15 @@ struct HomeImageScrollerView: View {
     private let width: CGFloat?
     private let height: CGFloat?
 
-    @State private var timer: AnyPublisher<Publishers.Autoconnect<Timer.TimerPublisher>.Output, Publishers.Autoconnect<Timer.TimerPublisher>.Failure>?
-    @State private var timerPublish = false
-    @State private var timerPaused = false
     @State private var currentPage: Int? = 0
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct AutoScrollState: Equatable {
+        let page: Int?
+        let phase: ScenePhase
+        let count: Int
+        let interval: TimeInterval?
+    }
 
     @EnvironmentObject private var path: NavigationCoordinator
 
@@ -42,11 +46,6 @@ struct HomeImageScrollerView: View {
         self.autoScrollInterval = autoScrollInterval
         self.width = width.flatMap(CGFloat.init)
         self.height = height.flatMap(CGFloat.init)
-        if let autoScrollInterval {
-            self._timer = State(initialValue: Timer.publish(every: autoScrollInterval, on: .main, in: .common).autoconnect().eraseToAnyPublisher())
-        } else {
-            self.timer = nil
-        }
     }
 
     var body: some View {
@@ -63,7 +62,7 @@ struct HomeImageScrollerView: View {
                     .redacted(reason: .placeholder)
                     .shimmering()
             } else {
-                let scrollView = ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 16) {
                         ForEach(links.indices, id: \.self) { offset in
                             let link = links[offset]
@@ -106,32 +105,22 @@ struct HomeImageScrollerView: View {
                 .scrollViewAlignedPlease()
                 .scrollPositionPlease(id: $currentPage, anchor: .leading)
 
-                if let timer {
-                    scrollView
-                        .onReceive(timer) { _ in
-                            guard !timerPaused, !links.isEmpty else { return }
-                            let nextPage = ((currentPage ?? 0) + 1) % links.count
-                            timerPublish = true
-                            withAnimation {
-                                currentPage = nextPage
-                            }
-                        }
-                        .onChange(of: currentPage) { _ in
-                            if timerPublish {
-                                timerPublish = false
-                                return
-                            }
-                            // delay the timer (by restarting it) whenever we scroll manually
-                            self.timer = timer.delay(for: 0, scheduler: RunLoop.main).eraseToAnyPublisher()
-                        }
-                        .onAppear {
-                            timerPaused = false
-                        }
-                        .onDisappear {
-                            timerPaused = true
-                        }
-                } else {
-                    scrollView
+                // A page change restarts one cancellable delay. Disappearing
+                // or entering the background cancels it; no publisher chains
+                // accumulate as the user scrolls through the banners.
+                .task(id: AutoScrollState(page: currentPage, phase: scenePhase, count: links.count, interval: autoScrollInterval)) {
+                    guard scenePhase == .active, links.count > 1,
+                          let interval = autoScrollInterval, interval.isFinite, interval > 0
+                    else { return }
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(max(1, min(interval, 86_400)) * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    withAnimation {
+                        currentPage = ((currentPage ?? 0) + 1) % links.count
+                    }
                 }
             }
         }

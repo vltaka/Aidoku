@@ -83,6 +83,8 @@ class DownloadCache {
 
     func removeAll() {
         DownloadManager.directory.removeItem()
+        rootDirectory = Directory(url: DownloadManager.directory)
+        loaded = false
     }
 }
 

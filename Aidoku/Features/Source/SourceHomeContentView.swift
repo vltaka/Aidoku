@@ -31,6 +31,8 @@ struct SourceHomeContentView: View {
 
     @State private var loadTask: Task<(), Never>?
     @State private var loadListingTask: Task<(), Never>?
+    @State private var listingGeneration = UUID()
+    @State private var homeGeneration = UUID()
 
     enum ListingLoadState {
         case loading
@@ -102,10 +104,17 @@ struct SourceHomeContentView: View {
                 // a separate variable is used in order to perform the rest of the changes along with listingSelection
                 // immediately rather than having a slight delay
                 .onChange(of: headerListingSelection) { value in
+                    let switchGeneration = UUID()
+                    listingGeneration = switchGeneration
                     listingSwitchInFlight = true
                     loadListingTask?.cancel()
                     loadListingTask = Task {
-                        defer { listingSwitchInFlight = false }
+                        guard !Task.isCancelled else { return }
+                        defer {
+                            if listingGeneration == switchGeneration {
+                                listingSwitchInFlight = false
+                            }
+                        }
                         error = nil
 
                         if value != 0 || !source.features.providesHome {
@@ -309,6 +318,8 @@ extension SourceHomeContentView {
             }
             guard !Task.isCancelled else { return }
         }
+        guard !Task.isCancelled else { return }
+        listingGeneration = UUID()
         homeFullyLoaded = false
         if source.features.providesHome && listingSelection == 0 {
             await loadHome()
@@ -318,8 +329,12 @@ extension SourceHomeContentView {
     }
 
     func loadHome() async {
+        guard !Task.isCancelled else { return }
+        let generation = UUID()
+        homeGeneration = generation
         await source.partialHomePublisher?.sink { @Sendable partialHome in
             Task { @MainActor in
+                guard homeGeneration == generation else { return }
                 withAnimation {
                     self.home = partialHome
                     if headerListingSelection == 0 {
@@ -330,6 +345,12 @@ extension SourceHomeContentView {
         }
         do {
             let home = try await source.getHome()
+            guard !Task.isCancelled, homeGeneration == generation else {
+                if homeGeneration == generation {
+                    await source.partialHomePublisher?.removeSink()
+                }
+                return
+            }
             withAnimation {
                 self.home = home
             }
@@ -352,12 +373,19 @@ extension SourceHomeContentView {
                 UserDefaults.standard.set(result, forKey: storedComponentsKey)
             }
         } catch {
-            self.home = nil
-            withAnimation {
-                self.error = error
+            guard homeGeneration == generation else { return }
+            if !Task.isCancelled {
+                self.home = nil
+                if headerListingSelection == 0 {
+                    withAnimation {
+                        self.error = error
+                    }
+                }
             }
         }
+        guard homeGeneration == generation else { return }
         await source.partialHomePublisher?.removeSink()
+        guard !Task.isCancelled, homeGeneration == generation else { return }
 
         withAnimation {
             if headerListingSelection == 0 {
@@ -373,6 +401,10 @@ extension SourceHomeContentView {
     }
 
     func loadEntries(initial: Bool = false) async {
+        guard !Task.isCancelled, initial || listingLoadState != .loading else { return }
+        let generation = listingGeneration
+        let selection = listingSelection
+        let requestedPage = page
         do {
             guard let listing = currentListing
             else { return }
@@ -381,7 +413,9 @@ extension SourceHomeContentView {
 
             // Try to get Home-like layout first
             if initial {
-                if let home = try await source.getListingHome(listing: listing) {
+                let home = try await source.getListingHome(listing: listing)
+                guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
+                if let home {
                     // Source provides custom Home-like layout for this
                     // listing. The selection already flipped when the
                     // switch started; only the layout lands here, in
@@ -408,24 +442,8 @@ extension SourceHomeContentView {
             // screen holds either the incoming listing's skeleton (on
             // a switch) or the current content (on a reload); the
             // results land in one step below.
-            let resultTask = Task {
-                try await source.getMangaList(listing: listing, page: page)
-            }
-
-            hasMore = false
-
-            // load new results
-            let result = try await resultTask.value
-
-            guard !Task.isCancelled else { return }
-
-            // a load-more that started before a listing switch must not
-            // land: its page bump would skip a page of the new listing
-            guard initial || !listingSwitchInFlight else { return }
-
-            hasMore = result.hasNextPage
-            listingLoadState = hasMore ? .notLoading : .allLoaded
-            page += 1
+            let result = try await source.getMangaList(listing: listing, page: requestedPage)
+            guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
 
             // load bookmark icons for stuff that's in our library
             let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
@@ -438,7 +456,11 @@ extension SourceHomeContentView {
                 }
                 return keys
             }
+            guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
             bookmarkedItems.formUnion(bookmarkedKeys)
+            hasMore = result.hasNextPage
+            listingLoadState = hasMore ? .notLoading : .allLoaded
+            page = requestedPage + 1
 
             // hide loading view (only ever shown when there was no
             // previous content to keep on screen)
@@ -462,7 +484,8 @@ extension SourceHomeContentView {
                 }
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
+            listingLoadState = .notLoading
 
             // the selection already flipped when the switch started,
             // so the error view's retry targets the right listing

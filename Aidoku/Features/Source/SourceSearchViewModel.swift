@@ -22,9 +22,11 @@ class SourceSearchViewModel: ObservableObject {
     private(set) var hasMore = true
     private(set) var nextPage = 1
 
-    private var currentSearch: String = "_"
+    private var currentSearch: String?
     private var searchTask: Task<(), Never>?
     private var loadMoreTask: Task<(), Never>?
+    private var searchGeneration = UUID()
+    private var currentFilters: [FilterValue] = []
 
     init(source: AidokuRunner.Source) {
         self.source = source
@@ -46,12 +48,17 @@ class SourceSearchViewModel: ObservableObject {
         delay: Bool = false,
         force: Bool = false
     ) {
-        guard force || currentSearch != searchText else { return }
+        guard force || currentSearch != searchText || currentFilters != filters else { return }
         error = nil
         nextPage = 1
+        hasMore = true
         currentSearch = searchText
+        currentFilters = filters
         searchTask?.cancel()
         loadMoreTask?.cancel()
+        loadMoreTask = nil
+        let generation = UUID()
+        searchGeneration = generation
         searchTask = Task {
             if delay {
                 // delay for one second
@@ -64,13 +71,16 @@ class SourceSearchViewModel: ObservableObject {
                     page: 1,
                     filters: filters
                 )
-                guard !Task.isCancelled else { return }
-                await loadBookmarks(entries: result.entries)
+                guard !Task.isCancelled, searchGeneration == generation else { return }
+                let bookmarks = await loadBookmarks(entries: result.entries)
+                guard !Task.isCancelled, searchGeneration == generation else { return }
+                bookmarkedItems.formUnion(bookmarks)
                 hasMore = result.hasNextPage
                 entries = result.entries
                 nextPage = 2
                 shouldScrollToTop = true
             } catch {
+                guard !Task.isCancelled, searchGeneration == generation else { return }
                 self.error = error
             }
             loadingInitial = false
@@ -78,37 +88,55 @@ class SourceSearchViewModel: ObservableObject {
     }
 
     func loadMore(searchText: String, filters: [FilterValue]) async {
-        await loadMoreTask?.value
-        guard hasMore else { return }
-        loadMoreTask = Task {
-            await searchTask?.value
-            guard !Task.isCancelled else { return }
+        // Claim the slot before suspending, so repeated willDisplay callbacks
+        // share one request instead of queueing duplicate pages.
+        guard loadMoreTask == nil else {
+            await loadMoreTask?.value
+            return
+        }
+        let generation = searchGeneration
+        let initialSearch = searchTask
+        let task = Task {
+            defer {
+                if searchGeneration == generation {
+                    loadMoreTask = nil
+                }
+            }
+            await initialSearch?.value
+            guard !Task.isCancelled, searchGeneration == generation, hasMore, error == nil else { return }
             do {
-                let result = try await source.getSearchMangaList(
-                    query: searchText,
-                    page: nextPage,
-                    filters: filters
-                )
-                guard !Task.isCancelled else { return }
-                await loadBookmarks(entries: result.entries)
-                hasMore = result.hasNextPage
+                // Some sources return an empty intermediate page. Iterate
+                // rather than recursively awaiting this task itself. Bound
+                // each pass so a broken hasNextPage flag cannot spin forever.
+                for _ in 0..<3 {
+                    let result = try await source.getSearchMangaList(
+                        query: searchText,
+                        page: nextPage,
+                        filters: filters
+                    )
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
+                    let bookmarks = await loadBookmarks(entries: result.entries)
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
+                    bookmarkedItems.formUnion(bookmarks)
+                    hasMore = result.hasNextPage
 
-                // ensure no duplicate entries
-                var hashValues = Set(entries.map { $0.hashValue })
-                let newEntries = result.entries.filter { hashValues.insert($0.hashValue).inserted }
-                entries += newEntries
-
-                nextPage += 1
-                if result.entries.isEmpty && hasMore {
-                    await loadMore(searchText: searchText, filters: filters)
+                    var entryKeys = Set(entries.map(\.key))
+                    let newEntries = result.entries.filter { entryKeys.insert($0.key).inserted }
+                    entries += newEntries
+                    nextPage += 1
+                    if !newEntries.isEmpty || !hasMore { break }
                 }
             } catch {
+                guard !Task.isCancelled, searchGeneration == generation else { return }
                 self.error = error
             }
         }
+        loadMoreTask = task
+        await task.value
     }
 
-    func loadBookmarks(entries: [AidokuRunner.Manga]) async {
+    private func loadBookmarks(entries: [AidokuRunner.Manga]) async -> Set<String> {
+        guard !entries.isEmpty else { return [] }
         let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: [String] = []
             for manga in entries where CoreDataManager.shared.hasLibraryManga(
@@ -119,6 +147,6 @@ class SourceSearchViewModel: ObservableObject {
             }
             return keys
         }
-        bookmarkedItems.formUnion(bookmarkedKeys)
+        return Set(bookmarkedKeys)
     }
 }

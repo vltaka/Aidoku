@@ -351,36 +351,40 @@ class TextPaginator {
             return [page]
         }
 
+        let plainText = attributedString.string as NSString
         while currentLocation < fullLength {
-            // Create fresh text storage with remaining text
-            let remainingRange = NSRange(location: currentLocation, length: fullLength - currentLocation)
-            let remainingText = attributedString.attributedSubstring(from: remainingRange)
+            // Lay out a bounded look-ahead instead of copying the entire remaining
+            // chapter for every page. Grow only if a very large page consumes it all.
+            var windowLength = min(8192, fullLength - currentLocation)
+            var characterRange = NSRange()
+            while true {
+                let windowRange = plainText.rangeOfComposedCharacterSequences(for: NSRange(
+                    location: currentLocation,
+                    length: windowLength
+                ))
+                let remainingText = attributedString.attributedSubstring(from: windowRange)
+                let textStorage = NSTextStorage(attributedString: remainingText)
+                let layoutManager = NSLayoutManager()
+                let textContainer = NSTextContainer(size: contentSize)
+                textContainer.lineFragmentPadding = 0
+                textContainer.lineBreakMode = .byWordWrapping
+                layoutManager.addTextContainer(textContainer)
+                textStorage.addLayoutManager(layoutManager)
+                layoutManager.ensureLayout(for: textContainer)
 
-            let textStorage = NSTextStorage(attributedString: remainingText)
-            let layoutManager = NSLayoutManager()
-            let textContainer = NSTextContainer(size: contentSize)
-
-            textContainer.lineFragmentPadding = 0
-            textContainer.lineBreakMode = .byWordWrapping
-
-            layoutManager.addTextContainer(textContainer)
-            textStorage.addLayoutManager(layoutManager)
-
-            // Force layout
-            layoutManager.ensureLayout(for: textContainer)
-
-            // Get the glyph range that fits in this container
-            let glyphRange = layoutManager.glyphRange(for: textContainer)
-
-            if glyphRange.length == 0 {
-                break
+                let glyphRange = layoutManager.glyphRange(for: textContainer)
+                characterRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                if
+                    NSMaxRange(characterRange) < windowRange.length,
+                    NSMaxRange(windowRange) < fullLength
+                {
+                    break
+                }
+                if NSMaxRange(windowRange) >= fullLength { break }
+                windowLength = min(fullLength - currentLocation, windowLength * 2)
             }
+            guard characterRange.length > 0 else { break }
 
-            // Convert glyph range to character range
-            var actualGlyphRange = NSRange()
-            let characterRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: &actualGlyphRange)
-
-            // Adjust for the offset we're at
             let absoluteRange = NSRange(location: currentLocation + characterRange.location, length: characterRange.length)
 
             // Try to break at a paragraph or sentence boundary
