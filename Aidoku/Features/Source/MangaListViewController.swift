@@ -36,7 +36,6 @@ class MangaListViewController: MangaCollectionViewController {
     private var filterHeaderController: UIHostingController<AnyView>?
     private var filterHeaderHeightConstraint: NSLayoutConstraint?
     private var filterHeaderMeasuredWidth: CGFloat = 0
-    private var cachedFilterHeaderHeight: (width: CGFloat, height: CGFloat)?
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -170,12 +169,7 @@ class MangaListViewController: MangaCollectionViewController {
 
     /// Measure the header's content and pin the header view to
     /// exactly that height; the results' top inset is driven from
-    /// the same constant, so the two can never drift apart. The
-    /// measurement is taken once per width and then cached: the
-    /// row is a single line of chips whose height cannot change
-    /// with its content, and re-measuring on every refresh let
-    /// the fitting pass nudge the height (and with it the inset)
-    /// after the page had already settled.
+    /// the same constant, so the two can never drift apart.
     private func updateFilterHeaderHeight() {
         guard
             let filterHeaderController,
@@ -184,23 +178,10 @@ class MangaListViewController: MangaCollectionViewController {
         else {
             return
         }
-        // only a measurement of the loaded header may be cached;
-        // before the filters land the header holds a spinner and
-        // its height means nothing
-        let loaded = filterDefinitions != nil
-        if loaded, let cachedFilterHeaderHeight, cachedFilterHeaderHeight.width == view.bounds.width {
-            if abs(filterHeaderHeightConstraint.constant - cachedFilterHeaderHeight.height) > 0.5 {
-                filterHeaderHeightConstraint.constant = cachedFilterHeaderHeight.height
-            }
-            return
-        }
         filterHeaderMeasuredWidth = view.bounds.width
         let fitting = filterHeaderController.sizeThatFits(
             in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
         )
-        if loaded {
-            cachedFilterHeaderHeight = (width: view.bounds.width, height: fitting.height)
-        }
         if abs(filterHeaderHeightConstraint.constant - fitting.height) > 0.5 {
             filterHeaderHeightConstraint.constant = fitting.height
         }

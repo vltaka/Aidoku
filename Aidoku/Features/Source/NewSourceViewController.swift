@@ -67,7 +67,9 @@ class NewSourceViewController: UIViewController {
     }
     private var filtersEmpty: Bool = false {
         didSet {
-            updateFilterHeaderLayout()
+            if onlySearch && filtersEmpty {
+                searchController.searchBar.showsScopeBar = false
+            }
         }
     }
 
@@ -177,38 +179,16 @@ class NewSourceViewController: UIViewController {
     }
 
     // MARK: Hosting Controllers
-
-    /// The filter header's root view. The header row pulls itself
-    /// up by 11 points (a tuck calibrated for the search bar it
-    /// used to live in); at the top of the search page that leaves
-    /// it floating above its own frame with dead space under it,
-    /// so the padding cancels the tuck for this embedding.
-    private var filterHeaderRootView: AnyView {
-        AnyView(searchFilterHeaderView.padding(.top, 11))
-    }
-
     private lazy var searchFilterController = {
-        let searchFilterController = UIHostingController(rootView: filterHeaderRootView)
+        let searchFilterController = UIHostingController(rootView: searchFilterHeaderView)
         if !onlySearch {
             searchFilterController.view.alpha = 0
         }
-        // frosted glass like the navigation bar's, same as the
-        // author/tag pages: a solid background made the empty
-        // part of the row read as a black band (glak). The blur
-        // itself is a sibling behind this view (searchFilterBlurView);
-        // inside the hosting view it rendered over the chips
         searchFilterController.view.backgroundColor = .clear
         searchFilterController.view.clipsToBounds = false
         searchFilterController.view.translatesAutoresizingMaskIntoConstraints = false
         return searchFilterController
     }()
-    private var filterHeaderHeightConstraint: NSLayoutConstraint?
-    private lazy var searchFilterBlurView = {
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        blurView.translatesAutoresizingMaskIntoConstraints = false
-        return blurView
-    }()
-    private var cachedFilterHeaderHeight: (width: CGFloat, height: CGFloat)?
     private lazy var listingHeaderController = UIHostingController(rootView: listingsHeaderView)
     private lazy var mainHostingController = UIHostingController(rootView: mainView)
     private lazy var importHostingController = UIHostingController(rootView: importFileView)
@@ -293,19 +273,26 @@ class NewSourceViewController: UIViewController {
 
         searchBar.text = searchText
 
-        // the search bar never shows its scope bar: the filter
-        // header used to live inside it, but the bar re-measures
-        // that strip at every transition (entering the page,
-        // returning from the background) and for a beat reserves
-        // no height for it, so the results jumped and the covers
-        // showed through the bar — the flash (glak). The header
-        // now sits at the top of the search page itself (below),
-        // with its height set explicitly, and the bar's height
-        // never changes at all.
-        searchController.searchBar.showsScopeBar = false
+        // add search filters to scope bar
+        searchController.searchBar.showsScopeBar = onlySearch
         searchController.searchBar.scopeButtonTitles = [""]
         searchController.searchBar.scopeBarBackgroundImage = nil
         (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
+
+        if
+            let containerView = searchController.searchBar.value(forKey: "_scopeBarContainerView") as? UIView,
+            !containerView.subviews.contains(where: { String(describing: $0.classForCoder).contains("UIHostingView") })
+        {
+            containerView.clipsToBounds = false
+            containerView.addSubview(searchFilterController.view)
+
+            NSLayoutConstraint.activate([
+                searchFilterController.view.topAnchor.constraint(equalTo: containerView.topAnchor),
+                searchFilterController.view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                searchFilterController.view.leadingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.leadingAnchor),
+                searchFilterController.view.trailingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.trailingAnchor)
+            ])
+        }
 
         // replace search bar view with listings header view
         if !onlySearch {
@@ -339,33 +326,6 @@ class NewSourceViewController: UIViewController {
         addChild(searchViewController)
         searchOverlayView.addSubview(searchViewController.view)
         searchViewController.didMove(toParent: self)
-
-        // the filter header, pinned to the top of the search page
-        // above the results; updateFilterHeaderLayout() owns its
-        // height and the matching top inset on the results
-        addChild(searchFilterController)
-        searchOverlayView.addSubview(searchFilterController.view)
-        searchFilterController.didMove(toParent: self)
-
-        // the header's frosted-glass backdrop, directly behind it
-        searchOverlayView.insertSubview(searchFilterBlurView, belowSubview: searchFilterController.view)
-        NSLayoutConstraint.activate([
-            searchFilterBlurView.topAnchor.constraint(equalTo: searchFilterController.view.topAnchor),
-            searchFilterBlurView.bottomAnchor.constraint(equalTo: searchFilterController.view.bottomAnchor),
-            searchFilterBlurView.leadingAnchor.constraint(equalTo: searchFilterController.view.leadingAnchor),
-            searchFilterBlurView.trailingAnchor.constraint(equalTo: searchFilterController.view.trailingAnchor)
-        ])
-        let filterHeaderHeight = searchFilterController.view.heightAnchor.constraint(equalToConstant: 0)
-        NSLayoutConstraint.activate([
-            searchFilterController.view.topAnchor.constraint(
-                equalTo: searchOverlayView.safeAreaLayoutGuide.topAnchor
-            ),
-            searchFilterController.view.leadingAnchor.constraint(equalTo: searchOverlayView.leadingAnchor),
-            searchFilterController.view.trailingAnchor.constraint(equalTo: searchOverlayView.trailingAnchor),
-            filterHeaderHeight
-        ])
-        filterHeaderHeightConstraint = filterHeaderHeight
-        updateFilterHeaderLayout()
 
         if source.id == LocalSourceRunner.sourceKey {
             addChild(importHostingController)
@@ -460,8 +420,20 @@ extension NewSourceViewController {
         // hide listing selector
         listingHeaderController.view.isHidden = true
 
+        // show scope bar (for filters header)
+        // shifts main scroll view down slightly to improve animation
+        if !filtersEmpty, let scrollView = findScrollView(in: mainHostingController.view) {
+            let searchBar = searchController.searchBar
+            let previousHeight = searchBar.frame.height
+            searchBar.showsScopeBar = true
+            let newHeight = searchBar.frame.height
+            let heightDifference = abs(previousHeight - newHeight)
+
+            let translationTransform = CGAffineTransform.identity.translatedBy(x: 0, y: -heightDifference)
+            scrollView.transform = translationTransform
+        }
+
         searchOverlayView.isHidden = false
-        updateFilterHeaderLayout()
 
         searchViewController.onAppear()
 
@@ -586,15 +558,6 @@ extension NewSourceViewController {
                 self.searchOverlayView.addSubview(self.searchViewController.view)
                 self.searchViewController.didMove(toParent: self)
 
-                // the filter header stays above the results, its
-                // backdrop directly behind it
-                self.searchOverlayView.bringSubviewToFront(self.searchFilterController.view)
-                self.searchOverlayView.insertSubview(
-                    self.searchFilterBlurView,
-                    belowSubview: self.searchFilterController.view
-                )
-                self.updateFilterHeaderLayout()
-
                 self.searchViewController.view.frame = originalFrame
                 self.searchViewController.view.transform = .identity
                 self.searchViewController.view.layer.mask = nil
@@ -616,47 +579,9 @@ extension NewSourceViewController {
     // refresh views in hosting controllers to update bindings
     // (basically a substitute for swiftui state reactivity)
     private func updateHostingControllers() {
-        searchFilterController.rootView = filterHeaderRootView
+        searchFilterController.rootView = searchFilterHeaderView
         listingHeaderController.rootView = listingsHeaderView
         mainHostingController.rootView = mainView
-        updateFilterHeaderLayout()
-    }
-
-    /// Show or hide the filter header at the top of the search
-    /// page, and keep the results' top inset equal to its height
-    /// so the two never drift apart. The header only shows while
-    /// the search page is the one on screen and the source's
-    /// filters have actually loaded (and, for sources that ask
-    /// for it, not while a search is being typed).
-    private func updateFilterHeaderLayout() {
-        guard isViewLoaded, let filterHeaderHeightConstraint else { return }
-        let searchShowing = onlySearch || !searchOverlayView.isHidden
-        let hiddenWhileSearching = (source.config?.hidesFiltersWhileSearching ?? false)
-            && !searchText.isEmpty
-        let visible = searchShowing && filters != nil && !filtersEmpty && !hiddenWhileSearching
-        searchFilterController.view.isHidden = !visible
-        var height: CGFloat = 0
-        if visible {
-            // measured once per width, then cached: the row is a
-            // single line of chips whose height cannot change with
-            // its content, and re-measuring on every refresh let
-            // the fitting pass nudge the height (and the results'
-            // inset with it) after the page had settled
-            if let cachedFilterHeaderHeight, cachedFilterHeaderHeight.width == view.bounds.width {
-                height = cachedFilterHeaderHeight.height
-            } else {
-                height = searchFilterController.sizeThatFits(
-                    in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
-                ).height
-                cachedFilterHeaderHeight = (width: view.bounds.width, height: height)
-            }
-        }
-        filterHeaderHeightConstraint.constant = height
-        let collectionView = searchViewController.collectionView
-        if collectionView.contentInset.top != height {
-            collectionView.contentInset.top = height
-            collectionView.verticalScrollIndicatorInsets.top = height
-        }
     }
 
     // load navbar buttons (search, website, settings)
@@ -841,10 +766,14 @@ extension NewSourceViewController {
     }
 
     private func handleFilterHeaderVisibility() {
-        // sources that hide their filters while searching used to
-        // collapse the search bar's scope bar; the header is a row
-        // at the top of the search page now, so it just hides
-        updateFilterHeaderLayout()
+        guard source.config?.hidesFiltersWhileSearching ?? false else { return }
+        if searchText.isEmpty {
+            UIView.animate(withDuration: 0.2) {
+                self.searchController.searchBar.showsScopeBar = true
+            }
+        } else {
+            self.searchController.searchBar.showsScopeBar = false
+        }
     }
 }
 
