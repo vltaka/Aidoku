@@ -6,7 +6,7 @@ This is the first repair batch of an ongoing repository audit. It is **not** a s
 
 ## Changes
 
-- Replace background-download busy polling with a cancellable waiter. Coordinate each system task's completion with a thread-safe, per-task gate, including expiration before actor initialization.
+- Replace background-download busy polling with a cancellable waiter. Coordinate each system task's completion with a thread-safe, per-task gate, including expiration before actor initialization. Cancel pending system requests when the user pauses, reject late callbacks, and clear pending state on early expiration.
 - Keep a single download worker. Wait for cancellation before cleanup or replacement, defer resume while cleanup is active, deduplicate queued chapters before touching temporary files, and protect new source queues from stale task completion.
 - Count failed page writes as failures; only announce successful downloads after final move/compression succeeds. Clear download-cache state when removing all downloads.
 - Back off overdue library refresh attempts when refresh cannot proceed, including empty-library and network-policy skips.

@@ -48,6 +48,7 @@ actor DownloadQueue {
     private var bgTask: ProgressReporting?
     private var bgTaskWaiter: Task<Void, Never>?
     private var bgTaskCompletion: DownloadBackgroundTaskCompletion?
+    private var bgTaskRequestPending = false
     private var sendCancelNotification = true
 
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".download"
@@ -70,6 +71,7 @@ actor DownloadQueue {
 #if !targetEnvironment(simulator)
         if
             bgTask == nil,
+            !bgTaskRequestPending,
             #available(iOS 26.0, *),
             AppSettings.downloads.background.get(),
             !ProcessInfo.processInfo.isMacCatalystApp
@@ -81,10 +83,12 @@ actor DownloadQueue {
                 title: NSLocalizedString("DOWNLOADING"),
                 subtitle: NSLocalizedString("PROCESSING_QUEUE")
             )
+            bgTaskRequestPending = true
             do {
                 try await BGTaskScheduler.shared.submit(request: request)
                 return
             } catch {
+                bgTaskRequestPending = false
                 LogManager.logger.error("Failed to start background downloading: \(error)")
             }
         }
@@ -114,6 +118,7 @@ actor DownloadQueue {
         if #available(iOS 26.0, *), AppSettings.downloads.background.get() {
             if bgTask == nil {
                 await start()
+                if bgTaskRequestPending { return }
             }
         }
 
@@ -126,6 +131,15 @@ actor DownloadQueue {
 
     func pause() async {
         paused = true
+        bgTaskRequestPending = false
+#if !targetEnvironment(simulator)
+        if #available(iOS 26.0, *) {
+            // A request may have been submitted but not delivered yet. Cancel
+            // it as well as the active task so a late callback cannot restart
+            // a user-paused queue.
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+        }
+#endif
 
         if #available(iOS 26.0, *), let task = bgTask as? BGContinuedProcessingTask {
             task.updateTitle(
@@ -335,8 +349,9 @@ extension DownloadQueue {
         _ task: BGContinuedProcessingTask,
         completion: DownloadBackgroundTaskCompletion
     ) async {
+        bgTaskRequestPending = false
         guard !completion.isCompleted else { return }
-        guard !paused, bgTask == nil else {
+        guard !paused, !cancellingAll, bgTask == nil else {
             if completion.claim() { task.setTaskCompleted(success: false) }
             return
         }
@@ -376,6 +391,7 @@ extension DownloadQueue {
 
     @available(iOS 26.0, *)
     private func expireBackgroundTask(_ task: BGContinuedProcessingTask) -> Bool {
+        bgTaskRequestPending = false
         guard let currentTask = bgTask as? BGContinuedProcessingTask,
               currentTask === task
         else { return false }
