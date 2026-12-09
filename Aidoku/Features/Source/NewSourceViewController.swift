@@ -192,7 +192,19 @@ class NewSourceViewController: UIViewController {
         if !onlySearch {
             searchFilterController.view.alpha = 0
         }
-        searchFilterController.view.backgroundColor = .systemBackground
+        // frosted glass like the navigation bar's, same as the
+        // author/tag pages: a solid background made the empty
+        // part of the row read as a black band (glak)
+        searchFilterController.view.backgroundColor = .clear
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        searchFilterController.view.insertSubview(blurView, at: 0)
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: searchFilterController.view.topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: searchFilterController.view.bottomAnchor),
+            blurView.leadingAnchor.constraint(equalTo: searchFilterController.view.leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: searchFilterController.view.trailingAnchor)
+        ])
         searchFilterController.view.clipsToBounds = false
         searchFilterController.view.translatesAutoresizingMaskIntoConstraints = false
         return searchFilterController

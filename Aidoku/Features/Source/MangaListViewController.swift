@@ -67,10 +67,24 @@ class MangaListViewController: MangaCollectionViewController {
     /// search page embeds in its search bar, hosted at the top of
     /// this page instead; the collection view's top inset tracks
     /// its height, so the results start below it and scroll under
-    /// it (it has a solid background).
+    /// it (it has a frosted-glass background).
     private func installFilterHeader() {
         let headerController = UIHostingController(rootView: makeFilterHeaderView())
-        headerController.view.backgroundColor = .systemBackground
+        // a frosted-glass background like the navigation bar's:
+        // the chips only fill the left part of the row, and with a
+        // solid background the empty rest of the row read as a
+        // black band between the bar and the covers (glak); with
+        // the blur, the covers show through it instead
+        headerController.view.backgroundColor = .clear
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        headerController.view.insertSubview(blurView, at: 0)
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: headerController.view.topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: headerController.view.bottomAnchor),
+            blurView.leadingAnchor.constraint(equalTo: headerController.view.leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: headerController.view.trailingAnchor)
+        ])
         headerController.view.translatesAutoresizingMaskIntoConstraints = false
         // hidden until the filters land: the page never shows the
         // header's loading spinner as an empty black strip (glak)
