@@ -63,20 +63,10 @@ class MangaListViewController: MangaCollectionViewController {
         }
     }
 
-    /// The source's filter row, the same header view the source
-    /// search page embeds in its search bar, hosted at the top of
-    /// this page instead; the collection view's top inset tracks
-    /// its height, so the results start below it and scroll under
-    /// it (it has a frosted-glass background).
+    /// Host the filter chips without a full-width material behind them.
+    /// Each chip supplies its own background, like the source search row.
     private func installFilterHeader() {
         let headerController = UIHostingController(rootView: makeFilterHeaderView())
-        // a frosted-glass background like the navigation bar's:
-        // the chips only fill the left part of the row, and with a
-        // solid background the empty rest of the row read as a
-        // black band between the bar and the covers (glak); with
-        // the blur, the covers show through it instead. The blur
-        // sits behind the header as a sibling — inside the hosting
-        // view it rendered on top of the chips and hid them
         headerController.view.backgroundColor = .clear
         headerController.view.translatesAutoresizingMaskIntoConstraints = false
         // hidden until the filters land: the page never shows the
@@ -99,16 +89,6 @@ class MangaListViewController: MangaCollectionViewController {
         ])
         filterHeaderController = headerController
         filterHeaderHeightConstraint = heightConstraint
-
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        blurView.translatesAutoresizingMaskIntoConstraints = false
-        view.insertSubview(blurView, belowSubview: headerController.view)
-        NSLayoutConstraint.activate([
-            blurView.topAnchor.constraint(equalTo: headerController.view.topAnchor),
-            blurView.bottomAnchor.constraint(equalTo: headerController.view.bottomAnchor),
-            blurView.leadingAnchor.constraint(equalTo: headerController.view.leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: headerController.view.trailingAnchor)
-        ])
     }
 
     private func makeFilterHeaderView() -> AnyView {

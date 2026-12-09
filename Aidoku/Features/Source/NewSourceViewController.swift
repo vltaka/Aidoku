@@ -276,7 +276,7 @@ class NewSourceViewController: UIViewController {
         // add search filters to scope bar
         searchController.searchBar.showsScopeBar = onlySearch
         searchController.searchBar.scopeButtonTitles = [""]
-        searchController.searchBar.scopeBarBackgroundImage = nil
+        searchController.searchBar.scopeBarBackgroundImage = UIImage()
         (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
 
         if
@@ -447,7 +447,7 @@ extension NewSourceViewController {
             if !self.source.hasListings {
                 self.navigationItem.searchController = self.searchController
                 // prevent the scope bar background from appearing
-                self.searchController.searchBar.scopeBarBackgroundImage = nil
+                self.searchController.searchBar.scopeBarBackgroundImage = UIImage()
             }
         } completion: { _ in
             // fade in search content

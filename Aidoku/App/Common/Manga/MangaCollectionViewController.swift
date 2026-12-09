@@ -52,6 +52,7 @@ class MangaCollectionViewController: BaseCollectionViewController {
     /// before the restore lands (the self-poisoning the listing
     /// pages' restore had to learn about).
     private var scrollRestorePending = false
+    private var isRestoringScroll = false
 
     struct SkeletonView: View {
         let usesListLayout: Bool
@@ -78,6 +79,10 @@ class MangaCollectionViewController: BaseCollectionViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+
+        if scrollRestorePending, UIApplication.shared.applicationState == .active {
+            attemptScrollRestore()
+        }
 
         let width = collectionView.bounds.width
         guard skeletonViewController.parent != nil, skeletonViewController.rootView.containerWidth != width else { return }
@@ -188,19 +193,25 @@ class MangaCollectionViewController: BaseCollectionViewController {
             }
         }
 
-        // backgrounding while scrolled deep arms the scroll restore;
-        // becoming active again with the restore still owed runs it
-        addObserver(forName: UIApplication.didEnterBackgroundNotification) { [weak self] _ in
+        // Capture before UIKit changes the collection's geometry for the
+        // app switcher. Restore during foreground layout, before it is shown.
+        addObserver(forName: UIApplication.willResignActiveNotification) { [weak self] _ in
             guard
                 let self,
                 isViewLoaded,
                 view.window != nil,
-                savedScrollAnchor != nil,
-                collectionView.contentOffset.y > -collectionView.adjustedContentInset.top + 40
+                !scrollRestorePending
             else {
                 return
             }
-            scrollRestorePending = true
+            scrollViewDidScroll(collectionView)
+            scrollRestorePending = savedScrollAnchor != nil
+        }
+        addObserver(forName: UIApplication.willEnterForegroundNotification) { [weak self] _ in
+            guard let self, scrollRestorePending, isViewLoaded, view.window != nil else { return }
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            attemptScrollRestore()
         }
         addObserver(forName: UIApplication.didBecomeActiveNotification) { [weak self] _ in
             guard let self, scrollRestorePending, isViewLoaded, view.window != nil else { return }
@@ -580,7 +591,9 @@ extension MangaCollectionViewController {
     /// anchor measurably lands, or gives up after a couple of
     /// seconds.
     private func attemptScrollRestore(attempt: Int = 0) {
-        guard scrollRestorePending, let anchor = savedScrollAnchor else { return }
+        guard scrollRestorePending, !isRestoringScroll, let anchor = savedScrollAnchor else { return }
+        isRestoringScroll = true
+        defer { isRestoringScroll = false }
         guard
             let manga = entries.first(where: { "\($0.sourceKey)|\($0.key)" == anchor.key }),
             let indexPath = dataSource.indexPath(for: manga)
@@ -597,9 +610,11 @@ extension MangaCollectionViewController {
         let top = collectionView.adjustedContentInset.top
         let currentDelta = attributes.frame.minY - (collectionView.contentOffset.y + top)
         if abs(currentDelta - anchor.delta) < 2 {
-            // the position survived the backgrounding (or has
-            // landed): finish without touching the offset
-            scrollRestorePending = false
+            // Keep the anchor frozen through the foreground transition:
+            // UIKit can still revise safe-area insets before becoming active.
+            if UIApplication.shared.applicationState == .active {
+                scrollRestorePending = false
+            }
             return
         }
         let maximumY = max(
@@ -613,7 +628,17 @@ extension MangaCollectionViewController {
             CGPoint(x: collectionView.contentOffset.x, y: target),
             animated: false
         )
-        retryScrollRestore(attempt: attempt)
+        // Complete the offset change in the same layout transaction so the
+        // first foreground frame never exposes cells from the reset position.
+        collectionView.layoutIfNeeded()
+        let restoredDelta = attributes.frame.minY - (collectionView.contentOffset.y + top)
+        if abs(restoredDelta - anchor.delta) < 2 {
+            if UIApplication.shared.applicationState == .active {
+                scrollRestorePending = false
+            }
+        } else {
+            retryScrollRestore(attempt: attempt)
+        }
     }
 
     private func retryScrollRestore(attempt: Int) {

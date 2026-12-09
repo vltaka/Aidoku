@@ -395,6 +395,13 @@ extension MangaWaterfallCell {
         // cell's url/task — which painted the previous manga's cover
         // into the reused cell and discarded the new cell's own load
         let expectedIdentifier = identifier
+        let cacheWidth = bounds.width
+        // Recreated cells can appear during an iPad foreground relayout.
+        // Show the last displayed cover before any asynchronous source work.
+        let displayedImage = CoverImageMemoryCache.shared.image(for: coverUrlString, downsampleWidth: cacheWidth)
+        if let displayedImage {
+            imageView.image = displayedImage
+        }
 
         if let imageTask, imageTask.state == .running {
             return
@@ -446,7 +453,9 @@ extension MangaWaterfallCell {
                     }
                     CoverAspectCache.shared.record(url: coverUrlString, size: response.image.size)
                     Task { @MainActor in
-                        if cached {
+                        guard self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
+                        CoverImageMemoryCache.shared.store(response.image, for: coverUrlString, downsampleWidth: cacheWidth)
+                        if cached || displayedImage != nil {
                             self.imageView.image = response.image
                         } else {
                             UIView.transition(with: self.imageView, duration: 0.3, options: .transitionCrossDissolve) {
