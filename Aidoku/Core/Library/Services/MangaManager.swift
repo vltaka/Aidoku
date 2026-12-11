@@ -378,8 +378,7 @@ extension MangaManager {
             Task { @Sendable in
                 guard !completion.isCompleted else { return }
                 await self.runBackgroundLibraryRefresh(
-                    category: self.targetCategory,
-                    task: task as? (ProgressReporting & Sendable),
+                    task: task,
                     completion: completion
                 )
 
@@ -390,8 +389,7 @@ extension MangaManager {
     }
 
     private func runBackgroundLibraryRefresh(
-        category: String?,
-        task: (ProgressReporting & Sendable)? = nil,
+        task: BGTask,
         completion: LibraryRefreshBackgroundTaskCompletion
     ) async {
         guard !completion.isCompleted else { return }
@@ -400,7 +398,7 @@ extension MangaManager {
         if libraryRefreshTask == nil {
             libraryRefreshBackgroundCompletion = completion
         }
-        await refreshLibrary(category: category, task: task)
+        await refreshLibrary(category: targetCategory, task: task)
     }
 
     private func cancelLibraryRefresh(ifOwnedBy completion: LibraryRefreshBackgroundTaskCompletion) {
@@ -482,7 +480,7 @@ extension MangaManager {
     func refreshLibrary(
         category: String? = nil,
         forceAll: Bool = false,
-        task: (ProgressReporting & Sendable)? = nil
+        task: BGTask? = nil
     ) async {
         if let existingTask = libraryRefreshTask {
             // wait for already running library refresh
@@ -497,45 +495,69 @@ extension MangaManager {
             AppSettings.flags.libraryRefreshInProgress.set(true)
             let refreshTask = Task { [weak self] in
                 guard let self else { return }
-                let tabController = await UIApplication.shared.firstKeyWindow?.rootViewController as? TabBarController
-                await self.doLibraryRefresh(
+                await self.performLibraryRefresh(
                     category: category,
                     skipReachabilityCheck: refreshSkipReachabilityCheck,
                     forceAll: forceAll,
                     task: task,
-                    refreshStarted: {
-                        await tabController?.showLibraryRefreshView()
-
-                        self.onLibraryRefreshProgress = { progress in
-                            tabController?.setLibraryRefreshProgress(Float(progress.fractionCompleted))
-                            task?.progress.totalUnitCount = progress.totalUnitCount
-                            task?.progress.completedUnitCount = progress.completedUnitCount
-                            if #available(iOS 26.0, *), let task = task as? BGContinuedProcessingTask {
-                                task.updateTitle(
-                                    NSLocalizedString("REFRESHING_LIBRARY"),
-                                    subtitle: String(format: NSLocalizedString("%i_OF_%i"), progress.completedUnitCount, progress.totalUnitCount)
-                                )
-                            }
-                        }
-                    }
+                    ownedCompletion: ownedCompletion
                 )
-                // Keep ownership through UI cleanup so a joining caller cannot
-                // hide the accessory belonging to a subsequent refresh.
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                self.libraryRefreshProgressTask?.cancel()
-                self.libraryRefreshProgressTask = nil
-                self.onLibraryRefreshProgress = nil
-                await tabController?.hideAccessoryView()
-                NotificationCenter.default.post(name: .updateLibrary, object: nil)
-                if self.libraryRefreshBackgroundCompletion === ownedCompletion {
-                    self.libraryRefreshBackgroundCompletion = nil
-                }
-                self.libraryRefreshTask = nil
-                AppSettings.flags.libraryRefreshInProgress.reset()
-                self.scheduleLibraryRefresh()
             }
             libraryRefreshTask = refreshTask
             await refreshTask.value
+        }
+    }
+
+    /// Keep refresh ownership and cleanup on MangaManager across UI actor hops.
+    private func performLibraryRefresh(
+        category: String?,
+        skipReachabilityCheck: Bool,
+        forceAll: Bool,
+        task: BGTask?,
+        ownedCompletion: LibraryRefreshBackgroundTaskCompletion?
+    ) async {
+        let tabController = await MainActor.run {
+            UIApplication.shared.firstKeyWindow?.rootViewController as? TabBarController
+        }
+        await doLibraryRefresh(
+            category: category,
+            skipReachabilityCheck: skipReachabilityCheck,
+            forceAll: forceAll,
+            refreshStarted: {
+                await self.startLibraryRefreshProgress(tabController: tabController, task: task)
+            }
+        )
+        // Keep ownership through UI cleanup so a joining caller cannot
+        // hide the accessory belonging to a subsequent refresh.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        libraryRefreshProgressTask?.cancel()
+        libraryRefreshProgressTask = nil
+        onLibraryRefreshProgress = nil
+        await MainActor.run {
+            tabController?.hideAccessoryView()
+            NotificationCenter.default.post(name: .updateLibrary, object: nil)
+        }
+        if libraryRefreshBackgroundCompletion === ownedCompletion {
+            libraryRefreshBackgroundCompletion = nil
+        }
+        libraryRefreshTask = nil
+        AppSettings.flags.libraryRefreshInProgress.reset()
+        scheduleLibraryRefresh()
+    }
+
+    private func startLibraryRefreshProgress(tabController: TabBarController?, task: BGTask?) async {
+        await tabController?.showLibraryRefreshView()
+        onLibraryRefreshProgress = { @MainActor progress in
+            tabController?.setLibraryRefreshProgress(Float(progress.fractionCompleted))
+            let progressTask = task as? ProgressReporting
+            progressTask?.progress.totalUnitCount = progress.totalUnitCount
+            progressTask?.progress.completedUnitCount = progress.completedUnitCount
+            if #available(iOS 26.0, *), let task = task as? BGContinuedProcessingTask {
+                task.updateTitle(
+                    NSLocalizedString("REFRESHING_LIBRARY"),
+                    subtitle: String(format: NSLocalizedString("%i_OF_%i"), progress.completedUnitCount, progress.totalUnitCount)
+                )
+            }
         }
     }
 
@@ -605,7 +627,6 @@ extension MangaManager {
         category: String?,
         skipReachabilityCheck: Bool,
         forceAll: Bool,
-        task: (ProgressReporting & Sendable)? = nil,
         refreshStarted: (() async -> Void)? = nil
     ) async {
         // make sure user agent and sources have loaded before doing library refresh

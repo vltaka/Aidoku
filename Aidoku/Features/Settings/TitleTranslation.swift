@@ -584,7 +584,7 @@ final class SystemTranslationBridge: ObservableObject {
     typealias SourceLanguageProvider = @MainActor () -> Locale.Language?
     private let sourceLanguageProvider: SourceLanguageProvider
 
-    init(sourceLanguageProvider: @escaping SourceLanguageProvider = { Self.configuredSourceLanguage() }) {
+    init(sourceLanguageProvider: @escaping SourceLanguageProvider = { SystemTranslationBridge.configuredSourceLanguage() }) {
         self.sourceLanguageProvider = sourceLanguageProvider
     }
 

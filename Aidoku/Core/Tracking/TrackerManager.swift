@@ -350,7 +350,7 @@ actor TrackerManager {
         enhancedTrackingToken: EnhancedTrackingGenerationToken? = nil
     ) async -> Bool {
         let mangaId = manga.identifier
-        let token = if tracker is EnhancedTracker {
+        let token: EnhancedTrackingGenerationToken? = if tracker is EnhancedTracker {
             enhancedTrackingToken ?? Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
         } else {
             nil
@@ -546,7 +546,7 @@ actor TrackerManager {
         chapters: [AidokuRunner.Chapter]? = nil,
         enhancedTrackingToken: EnhancedTrackingGenerationToken? = nil
     ) async {
-        let effectiveToken = if tracker is EnhancedTracker {
+        let effectiveToken: EnhancedTrackingGenerationToken? = if tracker is EnhancedTracker {
             enhancedTrackingToken ?? Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
         } else {
             nil

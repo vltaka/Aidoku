@@ -758,7 +758,7 @@ extension DownloadManager {
     }
 
     /// Migrate old metadata files to new format.
-    func migrateOldMetadata(in directory: URL = Self.directory) {
+    func migrateOldMetadata(in directory: URL = DownloadManager.directory) {
         for sourceDirectory in directory.contents where sourceDirectory.isDirectory {
             for mangaDirectory in sourceDirectory.contents where mangaDirectory.isDirectory {
                 let mangaMetadataUrl = mangaDirectory.appendingPathComponent(".manga_metadata.json")

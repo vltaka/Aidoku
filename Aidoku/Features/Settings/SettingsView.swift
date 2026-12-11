@@ -399,7 +399,7 @@ extension SettingsView {
         }
     }
 
-    static func commitClearTransaction(
+    nonisolated static func commitClearTransaction(
         clear: () -> Bool,
         save: () throws -> Void,
         rollback: () -> Void

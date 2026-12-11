@@ -15,6 +15,8 @@ Coverage reports currently present:
 
 Do not treat this report as proof that every file or runtime path is defect-free.
 
+Follow-up: the native archive of `790e3b7` failed with 13 distinct compiler-error locations in [run 48810840181](https://github.com/vltaka/Aidoku/actions/runs/48810840181). This targeted follow-up repairs the reported default-argument, optional-type-inference, marker-protocol cast and actor-isolation errors, plus the pure Settings transaction helper's isolation warning ([build failure follow-up](<BUILD_FAILURE_48810840181.md>)). A new successful native build is still required; the earlier text/model checks did not establish compilation success. EOF/hash tables below and in linked audit reports describe the previous audit snapshot.
+
 ## Changes
 
 - Replace background-download busy polling with a cancellable waiter. Coordinate each system task's completion with a thread-safe, per-task gate, including expiration before actor initialization. Cancel pending system requests when the user pauses, reject late callbacks, and clear pending state on early expiration.
