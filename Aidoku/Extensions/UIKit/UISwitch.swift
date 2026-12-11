@@ -5,20 +5,34 @@
 //  Created by Skitty on 2/12/22.
 //
 
+import ObjectiveC
 import UIKit
 
+private final class SwitchDefaultsStorage {
+    var key: String?
+    var handler: ((Bool) -> Void)?
+}
+
 extension UISwitch {
-    private static var _defaultsKey = [String: String?]()
-    private static var _handlers = [String: (Bool) -> Void]()
+    private static var defaultsStorageKey: UInt8 = 0
+
+    private var defaultsStorage: SwitchDefaultsStorage {
+        if let storage = objc_getAssociatedObject(self, &Self.defaultsStorageKey) as? SwitchDefaultsStorage {
+            return storage
+        }
+        let storage = SwitchDefaultsStorage()
+        objc_setAssociatedObject(self, &Self.defaultsStorageKey, storage, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return storage
+    }
 
     var defaultsKey: String? {
         get {
-            let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-            return Self._defaultsKey[tmpAddress] ?? nil
+            defaultsStorage.key
         }
         set {
-            let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-            Self._defaultsKey[tmpAddress] = newValue
+            defaultsStorage.key = newValue
+            removeTarget(self, action: #selector(toggleDefaultsSetting), for: .valueChanged)
+            removeTarget(self, action: #selector(notifyHandler), for: .valueChanged)
             addTarget(self, action: #selector(toggleDefaultsSetting), for: .valueChanged)
             if let key = newValue {
                 isOn = UserDefaults.standard.bool(forKey: key)
@@ -30,8 +44,7 @@ extension UISwitch {
     }
 
     @objc func handleChange(_ handler: @escaping (Bool) -> Void) {
-        let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-        Self._handlers[tmpAddress] = handler
+        defaultsStorage.handler = handler
     }
 
     @objc func toggleDefaultsSetting() {
@@ -41,10 +54,7 @@ extension UISwitch {
     }
 
     @objc func notifyHandler() {
-        let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-        if let handler = Self._handlers[tmpAddress] {
-            handler(isOn)
-        }
+        defaultsStorage.handler?(isOn)
         if let key = defaultsKey {
             NotificationCenter.default.post(name: Notification.Name(key), object: isOn)
         }

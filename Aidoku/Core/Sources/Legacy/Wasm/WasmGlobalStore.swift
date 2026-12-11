@@ -47,24 +47,24 @@ class WasmGlobalStore {
 // MARK: - Memory R/W
 extension WasmGlobalStore {
 
-//    func readString(offset: Int, length: Int) -> String? {
-//        try? vm.runtime.memory().readString(offset: UInt32(offset), length: UInt32(length))
-//    }
-
     func readString(offset: Int32, length: Int32) -> String? {
-        try? vm.runtime.memory().readString(offset: UInt32(offset), length: UInt32(length))
+        guard offset >= 0, length >= 0 else { return nil }
+        return try? vm.runtime.memory().readString(offset: UInt32(offset), length: UInt32(length))
     }
 
     func readData(offset: Int32, length: Int32) -> Data? {
-        try? vm.runtime.memory().readData(offset: UInt32(offset), length: UInt32(length))
+        guard offset >= 0, length >= 0 else { return nil }
+        return try? vm.runtime.memory().readData(offset: UInt32(offset), length: UInt32(length))
     }
 
     func readValues<T: WasmType>(offset: Int32, length: Int32) -> [T]? {
-        try? vm.runtime.memory().readValues(offset: UInt32(offset), length: UInt32(length))
+        guard offset >= 0, length >= 0 else { return nil }
+        return try? vm.runtime.memory().readValues(offset: UInt32(offset), length: UInt32(length))
     }
 
     func readBytes(offset: Int32, length: Int32) -> [UInt8]? {
-        try? vm.runtime.memory().readBytes(offset: UInt32(offset), length: UInt32(length))
+        guard offset >= 0, length >= 0 else { return nil }
+        return try? vm.runtime.memory().readBytes(offset: UInt32(offset), length: UInt32(length))
     }
 
 //    func write<T: WasmType & FixedWidthInteger>(value: T, offset: Int32) {
@@ -72,6 +72,7 @@ extension WasmGlobalStore {
 //    }
 
     func write(bytes: [UInt8], offset: Int32) {
+        guard offset >= 0 else { return }
         try? vm.runtime.memory().write(bytes: bytes, offset: UInt32(offset))
     }
 

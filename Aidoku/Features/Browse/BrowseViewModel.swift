@@ -65,12 +65,26 @@ class BrowseViewModel {
         }
     }
 
+    // Reorder only visible pins so a search cannot discard the hidden pins.
+    func reorderPinnedSources(_ sourceKeys: [String]) {
+        let pinnedList = AppSettings.browse.pinnedList.get()
+        let visibleKeys = Set(sourceKeys)
+        guard visibleKeys.count == sourceKeys.count,
+              visibleKeys.isSubset(of: Set(pinnedList)) else { return }
+        var reorderedKeys = sourceKeys.makeIterator()
+        let reorderedList = pinnedList.map { key in
+            visibleKeys.contains(key) ? (reorderedKeys.next() ?? key) : key
+        }
+        AppSettings.browse.pinnedList.set(reorderedList)
+    }
+
     // load external source lists
     func loadExternalSources(reload: Bool = false) async {
         if reload {
             await SourceManager.shared.startSourceListsReload(skipUpdateNotification: true)
         }
 
+        hasLegacySourceList = false
         unfilteredExternalSources = []
         updatesSources = []
 

@@ -17,6 +17,12 @@ enum ChapterSortOption: Int, CaseIterable {
         self = ChapterSortOption(rawValue: option) ?? .sourceOrder
     }
 
+    /// Nonfinite values follow the same order as a missing chapter number.
+    static func numberForSorting(_ value: Float?) -> Float {
+        guard let value, value.isFinite else { return -1 }
+        return value
+    }
+
     var stringValue: String {
         switch self {
             case .sourceOrder: NSLocalizedString("SOURCE_ORDER")

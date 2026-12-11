@@ -113,6 +113,8 @@ struct MigrateSingleSearchView: View {
             hidesSearchBarWhenScrolling: false,
             onSubmit: {
                 if query.isEmpty {
+                    searchTask?.cancel()
+                    isLoading = false
                     results = []
                 } else {
                     search()
@@ -140,9 +142,12 @@ struct MigrateSingleSearchView: View {
             }
         }
         .onAppear {
-            guard !didFirstLoad else { return }
+            guard !didFirstLoad || isLoading else { return }
             didFirstLoad = true
             search()
+        }
+        .onDisappear {
+            searchTask?.cancel()
         }
     }
 }
@@ -179,6 +184,7 @@ extension MigrateSingleSearchView {
 extension MigrateSingleSearchView {
     func search(delay: Bool = false) {
         searchTask?.cancel()
+        isLoading = true
         searchTask = Task {
             if delay {
                 try? await Task.sleep(nanoseconds: 300_000_000)
@@ -212,6 +218,10 @@ extension MigrateSingleSearchView {
                 }
                 var index = maxConcurrentTasks
                 for await (source, result) in group {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        break
+                    }
                     if index < targetSources.count {
                         // once a task completes, we can start a new one if there are still sources left
                         let source = targetSources[index]

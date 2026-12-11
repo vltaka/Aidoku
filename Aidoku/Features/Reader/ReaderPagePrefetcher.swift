@@ -23,15 +23,16 @@ final class ReaderPagePrefetcher {
     func prefetch(pages: [Page], count: Int, chapterKey: String, sourceKey: String) async {
         let target = min(count, pages.count)
         let start = prefetchedCounts[chapterKey] ?? 0
-        guard target > start else { return }
-        // mark these as requested up front, since building the requests suspends
-        prefetchedCounts[chapterKey] = target
-
+        guard !Task.isCancelled, target > start else { return }
+        // Commit the count only after preparation succeeds. Cancellation must
+        // leave these pages eligible for a later prefetch.
         let generation = generation
         let source = await SourceManager.shared.source(for: sourceKey)
 
-        var requests: [ImageRequest] = []
-        for page in pages[start..<target] {
+        var requests: [(index: Int, request: ImageRequest)] = []
+        for index in start..<target {
+            guard !Task.isCancelled, generation == self.generation else { return }
+            let page = pages[index]
             guard
                 page.image == nil,
                 page.zipURL == nil,
@@ -39,11 +40,16 @@ final class ReaderPagePrefetcher {
                 let url = URL(string: imageURL),
                 !url.isFileURL
             else { continue }
-            requests.append(await ReaderPageView.imageRequest(url: url, context: page.context, source: source))
+            let request = await ReaderPageView.imageRequest(url: url, context: page.context, source: source)
+            requests.append((index, request))
         }
 
-        guard !requests.isEmpty, generation == self.generation else { return }
-        prefetcher.startPrefetching(with: requests)
+        guard !Task.isCancelled, generation == self.generation else { return }
+        // Another preparation may have completed while this one suspended.
+        let committed = prefetchedCounts[chapterKey] ?? 0
+        let pending = requests.filter { $0.index >= committed }.map(\.request)
+        prefetchedCounts[chapterKey] = max(committed, target)
+        if !pending.isEmpty { prefetcher.startPrefetching(with: pending) }
     }
 
     /// Cancel outstanding fetches and forget what's been requested.

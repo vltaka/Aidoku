@@ -11,6 +11,8 @@ struct BackupsView: View {
     @State private var backupUrls: [URL] = []
     @State private var backups: [URL: BackupInfo] = [:]
     @State private var invalidBackups: Set<URL> = []
+    @State private var backupInfoTask: Task<Void, Never>?
+    @State private var backupInfoGeneration = UUID()
 
     @State private var loadedInitialBackupInfo = false
     @State private var targetRestoreBackup: BackupInfo?
@@ -202,7 +204,9 @@ struct BackupsView: View {
         .foregroundStyle(.primary)
         .swipeActions {
             Button(role: .destructive) {
-                onDelete(at: IndexSet(integer: backupUrls.firstIndex(of: url)!))
+                if let index = backupUrls.firstIndex(of: url) {
+                    onDelete(at: IndexSet(integer: index))
+                }
             } label: {
                 Label(NSLocalizedString("DELETE"), systemImage: "trash")
             }
@@ -245,14 +249,20 @@ struct BackupsView: View {
     }
 
     func onDelete(at offsets: IndexSet) {
-        for offset in offsets {
-            let url = backupUrls[offset]
-            Task {
-                await BackupManager.shared.removeBackup(url: url)
+        let urls = offsets.compactMap { backupUrls.indices.contains($0) ? backupUrls[$0] : nil }
+        Task {
+            var removedUrls: Set<URL> = []
+            for url in urls {
+                if await BackupManager.shared.removeBackup(url: url) {
+                    removedUrls.insert(url)
+                }
             }
-            backups.removeValue(forKey: url)
+            for url in removedUrls {
+                backups.removeValue(forKey: url)
+                invalidBackups.remove(url)
+            }
+            backupUrls.removeAll { removedUrls.contains($0) }
         }
-        backupUrls.remove(atOffsets: offsets)
     }
 
     func showRenamePrompt(targetRenameBackupUrl: URL, initialName: String?) {
@@ -283,14 +293,26 @@ struct BackupsView: View {
 
 extension BackupsView {
     func loadBackupInfo() {
-        Task.detached { [backupUrls] in
+        backupInfoTask?.cancel()
+        let generation = UUID()
+        backupInfoGeneration = generation
+        let currentUrls = Set(backupUrls)
+        backups = backups.filter { currentUrls.contains($0.key) }
+        invalidBackups.formIntersection(currentUrls)
+        backupInfoTask = Task.detached { [backupUrls] in
             for backupUrl in backupUrls {
+                guard !Task.isCancelled else { return }
                 let backup = BackupInfo.load(from: backupUrl)
                 await MainActor.run {
+                    guard !Task.isCancelled,
+                          self.backupInfoGeneration == generation,
+                          self.backupUrls.contains(backupUrl)
+                    else { return }
                     if let backup {
                         self.backups[backupUrl] = backup
                         self.invalidBackups.remove(backupUrl)
                     } else {
+                        self.backups.removeValue(forKey: backupUrl)
                         self.invalidBackups.insert(backupUrl)
                     }
                 }

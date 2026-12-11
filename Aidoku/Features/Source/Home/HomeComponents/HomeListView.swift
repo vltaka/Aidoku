@@ -50,9 +50,8 @@ struct HomeListView: View {
 
     private let usesBookmarksState: Bool
 
-    @State private var loadingMore = false
     @State private var bookmarkedItemsState: Set<String> = .init()
-    @State private var loadedBookmarks: Bool
+    @State private var bookmarkGeneration = UUID()
     @State private var coverHeight: CGFloat = 100
     @State private var coverFit: Bool = false
     @State private var titleCellSize: CGFloat = 19
@@ -126,11 +125,9 @@ struct HomeListView: View {
         self.loadMore = loadMore
         self.onSelect = onSelect
         if let bookmarkedItems {
-            self._loadedBookmarks = State(initialValue: true)
             self._bookmarkedItems = bookmarkedItems
             self.usesBookmarksState = false
         } else {
-            self._loadedBookmarks = State(initialValue: false)
             self._bookmarkedItems = Binding.constant([])
             self.usesBookmarksState = true
         }
@@ -162,7 +159,11 @@ struct HomeListView: View {
         // global revision: translations landing in other sections or
         // sources no longer reload this whole list
         for entry in entries {
+            hasher.combine(entry.title)
+            hasher.combine(entry.imageUrl)
+            hasher.combine(entry.subtitle)
             if case .manga(let manga) = entry.value {
+                hasher.combine(manga.tags)
                 hasher.combine(titleStore.displayTitle(sourceKey: source.key, manga: manga))
                 hasher.combine(titleStore.isTranslated(sourceKey: source.key, mangaKey: manga.key))
                 hasher.combine(titleStore.isTranslating(sourceKey: source.key, mangaKey: manga.key))
@@ -172,6 +173,15 @@ struct HomeListView: View {
         for key in bookmarks.sorted() {
             hasher.combine(key)
         }
+        return hasher.finalize()
+    }
+
+    private var layoutToken: Int {
+        var hasher = Hasher()
+        hasher.combine(pageSize)
+        hasher.combine(entries.count)
+        hasher.combine(cellHeight)
+        hasher.combine(coverHeight)
         return hasher.finalize()
     }
 
@@ -189,10 +199,14 @@ struct HomeListView: View {
                 )
             }
 
-            if partial && entries.isEmpty {
-                PlaceholderMangaHomeList.mainView(itemCount: 6)
-                    .redacted(reason: .placeholder)
-                    .shimmering()
+            if entries.isEmpty {
+                if partial {
+                    PlaceholderMangaHomeList.mainView(itemCount: 6)
+                        .redacted(reason: .placeholder)
+                        .shimmering()
+                } else {
+                    EmptyView()
+                }
             } else {
                 Group {
                     if let pageSize {
@@ -216,7 +230,7 @@ struct HomeListView: View {
                             layout: UICollectionViewCompositionalLayout { _, layoutEnvironment in
                                 getSection(layoutEnvironment)
                             },
-                            layoutToken: cellHeight,
+                            layoutToken: layoutToken,
                             itemsToken: itemsToken
                         )
                         .frame(height: height)
@@ -234,20 +248,27 @@ struct HomeListView: View {
                         }
                     }
                 }
-                .task {
-                    if !loadedBookmarks {
-                        await loadBookmarked()
-                    }
+                .task(id: bookmarkGeneration) {
+                    await loadBookmarked()
                 }
                 .onChange(of: entries) { _ in
-                    loadingMore = false
-                    Task {
-                        if !loadedBookmarks {
-                            await loadBookmarked()
-                        }
-                    }
+                    bookmarkGeneration = UUID()
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+            guard usesBookmarksState,
+                  let id = notification.object as? MangaIdentifier,
+                  id.sourceKey == source.key else { return }
+            bookmarkedItemsState.insert(id.mangaKey)
+            bookmarkGeneration = UUID()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+            guard usesBookmarksState,
+                  let id = notification.object as? MangaIdentifier,
+                  id.sourceKey == source.key else { return }
+            bookmarkedItemsState.remove(id.mangaKey)
+            bookmarkGeneration = UUID()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.listCoverHeight.key))) { _ in
@@ -292,15 +313,11 @@ struct HomeListView: View {
 
     @ContentBuilder
     var loadMoreView: some View {
-        if loadingMore {
-            EmptyView()
-        } else {
-            Spacer()
-                .onAppear {
-                    loadingMore = true
-                    Task {
-                        await loadMore?()
-                    }
+        if let loadMore {
+            Color.clear
+                .frame(height: 1)
+                .task(id: entries.count) {
+                    await loadMore()
                 }
         }
     }
@@ -459,8 +476,13 @@ struct HomeListView: View {
     }
 
     func loadBookmarked() async {
-        guard !entries.isEmpty, usesBookmarksState else { return }
-        bookmarkedItemsState = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let generation = bookmarkGeneration
+        guard usesBookmarksState else { return }
+        guard !entries.isEmpty else {
+            bookmarkedItemsState = []
+            return
+        }
+        let bookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries {
                 let mangaId: MangaIdentifier? = switch entry.value {
@@ -478,7 +500,8 @@ struct HomeListView: View {
             }
             return keys
         }
-        loadedBookmarks = true
+        guard !Task.isCancelled, bookmarkGeneration == generation else { return }
+        bookmarkedItemsState = bookmarks
     }
 
     // the same tag sets are re-measured on every cell rebuild (every

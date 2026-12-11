@@ -19,11 +19,11 @@ final class AniListTracker: OAuthTracker {
     let callbackHost = "anilist-auth"
     var oauthClient: OAuthClient { api.oauth }
 
-    func getTrackerInfo() async -> TrackerInfo {
+    func getTrackerInfo() async throws -> TrackerInfo {
         let scoreType: TrackScoreType
         let scoreOptions: [(String, Int)]
         if isLoggedIn {
-            let scoreFormat = await api.getStoreType()
+            let scoreFormat = try await api.getStoreType()
             switch scoreFormat {
                 case "POINT_100":
                     scoreType = .hundredPoint
@@ -90,14 +90,18 @@ final class AniListTracker: OAuthTracker {
         guard let id = Int(trackId) else {
             throw AniListTrackerError.invalidId
         }
+        let generation = await oauthClient.currentSessionGeneration()
         // set status to reading if status doesn't already exist
-        let state = await api.getMediaState(id: id)
-        if state?.mediaListEntry?.status == nil {
+        guard let state = try await api.getMediaState(id: id) else {
+            throw AniListTrackerError.getStateFailed
+        }
+        try await oauthClient.validateSession(generation)
+        if state.mediaListEntry?.status == nil {
             try await api.update(media: id, update: TrackUpdate(
                 status: earliestReadDate != nil ? .reading : .planning,
                 lastReadChapter: highestChapterRead,
                 startReadDate: earliestReadDate
-            ))
+            ), generation: generation)
         }
         return nil
     }
@@ -106,26 +110,36 @@ final class AniListTracker: OAuthTracker {
         guard let id = Int(trackId) else {
             throw AniListTrackerError.invalidId
         }
+        let generation = await oauthClient.currentSessionGeneration()
         var update = update
-        let scoreType = await api.getStoreType()
-        if scoreType == "POINT_10" && update.score != nil {
-            update.score = update.score! * 10
+        let scoreType = try await api.getStoreType()
+        if let score = update.score {
+            update.score = try Self.apiScore(score, format: scoreType)
         }
-        try await api.update(media: id, update: update)
+        try await oauthClient.validateSession(generation)
+        try await api.update(media: id, update: update, generation: generation)
+    }
+
+    static func apiScore(_ score: Int, format: String?) throws -> Int {
+        guard format == "POINT_10" else { return score }
+        guard (0...10).contains(score) else { throw AniListTrackerError.invalidScore }
+        return score * 10
     }
 
     func getState(trackId: String) async throws -> TrackState {
         guard let id = Int(trackId) else {
             throw AniListTrackerError.invalidId
         }
-        guard let result = await api.getMediaState(id: id) else {
+        let generation = await oauthClient.currentSessionGeneration()
+        guard let result = try await api.getMediaState(id: id) else {
             throw AniListTrackerError.getStateFailed
         }
 
         let score: Int?
-        let scoreType = await api.getStoreType()
+        let scoreType = try await api.getStoreType()
+        try await oauthClient.validateSession(generation)
         if let scoreRaw = result.mediaListEntry?.score {
-            score = scoreType == "POINT_10" ? Int(scoreRaw / 10) : Int(scoreRaw)
+            score = Int(exactly: (scoreType == "POINT_10" ? scoreRaw / 10 : scoreRaw).rounded(.towardZero))
         } else {
             score = nil
         }
@@ -159,7 +173,7 @@ final class AniListTracker: OAuthTracker {
             let id = Int(pathComponents[2])
         {
             // use anilist url to search
-            guard let media = await api.getMedia(id: id) else { return [] }
+            guard let media = try await api.getMedia(id: id) else { return [] }
             return [TrackSearchItem(
                 id: String(media.id ?? 0),
                 title: media.title?.userPreferred,
@@ -212,8 +226,7 @@ final class AniListTracker: OAuthTracker {
             expiresIn: Int(params["expires_in"] ?? "0")
         )
 
-        token = oauth.accessToken
-        UserDefaults.standard.set(try? JSONEncoder().encode(oauth), forKey: "Tracker.\(id).oauth")
+        await oauthClient.setTokens(oauth)
     }
 }
 
@@ -261,5 +274,6 @@ private extension AniListTracker {
 
 enum AniListTrackerError: Error {
     case invalidId
+    case invalidScore
     case getStateFailed
 }

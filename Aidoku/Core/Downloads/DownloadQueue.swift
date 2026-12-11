@@ -41,6 +41,11 @@ actor DownloadQueue {
 
     private var paused = false
     private var cancellingAll = false
+    private var chapterCancellations: [ChapterIdentifier: Int] = [:]
+    private var pendingChapterAdds: Set<ChapterIdentifier> = []
+    private var pendingChapterCancellations: Set<ChapterIdentifier> = []
+    private var pendingChapterAddWaiters: [ChapterIdentifier: [CheckedContinuation<Void, Never>]] = [:]
+    private var cancellationGeneration = UUID()
     private var cancellationWaiters: [CheckedContinuation<Void, Never>] = []
     private var registeredTask = false
     private var totalDownloads: Int = 0
@@ -48,8 +53,8 @@ actor DownloadQueue {
     private var bgTask: ProgressReporting?
     private var bgTaskWaiter: Task<Void, Never>?
     private var bgTaskCompletion: DownloadBackgroundTaskCompletion?
-    private var bgTaskRequestPending = false
-    private var sendCancelNotification = true
+    private var bgTaskRequestID: UUID?
+    private var cancelNotificationSuppressionCount = 0
 
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".download"
 
@@ -69,26 +74,31 @@ actor DownloadQueue {
         guard !queue.isEmpty else { return }
 
 #if !targetEnvironment(simulator)
+        if bgTaskRequestID != nil { return }
         if
             bgTask == nil,
-            !bgTaskRequestPending,
             #available(iOS 26.0, *),
             AppSettings.downloads.background.get(),
             !ProcessInfo.processInfo.isMacCatalystApp
         {
+            let requestID = UUID()
+            bgTaskRequestID = requestID
             await register()
+            guard !paused, !cancellingAll, bgTaskRequestID == requestID else { return }
 
             let request = BGContinuedProcessingTaskRequest(
                 identifier: Self.taskIdentifier,
                 title: NSLocalizedString("DOWNLOADING"),
                 subtitle: NSLocalizedString("PROCESSING_QUEUE")
             )
-            bgTaskRequestPending = true
             do {
                 try await BGTaskScheduler.shared.submit(request: request)
                 return
             } catch {
-                bgTaskRequestPending = false
+                // A pause or another request may have replaced this submission
+                // while the scheduler was suspended. Do not clear its state.
+                guard bgTaskRequestID == requestID else { return }
+                bgTaskRequestID = nil
                 LogManager.logger.error("Failed to start background downloading: \(error)")
             }
         }
@@ -98,8 +108,9 @@ actor DownloadQueue {
     }
 
     private func initAndResumeTasks() async {
-        for (sourceKey, downloads) in queue {
-            guard !paused, !Task.isCancelled else { return }
+        for sourceKey in Array(queue.keys) {
+            guard !paused, !cancellingAll, !Task.isCancelled else { return }
+            guard let downloads = queue[sourceKey], !downloads.isEmpty else { continue }
             if tasks[sourceKey] == nil {
                 let task = DownloadTask(id: sourceKey, cache: cache, downloads: downloads)
                 tasks[sourceKey] = task
@@ -118,20 +129,16 @@ actor DownloadQueue {
         if #available(iOS 26.0, *), AppSettings.downloads.background.get() {
             if bgTask == nil {
                 await start()
-                if bgTaskRequestPending { return }
+                if bgTaskRequestID != nil || paused || cancellingAll { return }
             }
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for task in tasks.values {
-                group.addTask { await task.resume() }
-            }
-        }
+        await initAndResumeTasks()
     }
 
     func pause() async {
         paused = true
-        bgTaskRequestPending = false
+        bgTaskRequestID = nil
 #if !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
             // A request may have been submitted but not delivered yet. Cancel
@@ -155,15 +162,17 @@ actor DownloadQueue {
             bgTaskCompletion = nil
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for task in tasks.values {
-                group.addTask { await task.pause() }
-            }
+        let tasksToPause = Array(tasks.values)
+        for task in tasksToPause {
+            guard paused else { return }
+            await task.pause()
         }
     }
 
     @discardableResult
     func add(chapters: [AidokuRunner.Chapter], manga: AidokuRunner.Manga, autoStart: Bool = true) async -> [Download] {
+        guard !cancellingAll else { return [] }
+        let generation = cancellationGeneration
         var downloads: [Download] = []
         for chapter in chapters {
             let identifier = ChapterIdentifier(
@@ -171,8 +180,13 @@ actor DownloadQueue {
                 mangaKey: manga.key,
                 chapterKey: chapter.key
             )
+            guard pendingChapterAdds.insert(identifier).inserted else { continue }
+            defer { finishPendingChapterAdd(identifier) }
             guard !(await cache.isChapterDownloaded(identifier: identifier)),
                   !cancellingAll,
+                  cancellationGeneration == generation,
+                  chapterCancellations[identifier] == nil,
+                  !pendingChapterCancellations.contains(identifier),
                   !(queue[manga.sourceKey]?.contains { $0.chapterIdentifier == identifier } ?? false) else {
                 continue
             }
@@ -184,15 +198,13 @@ actor DownloadQueue {
 
             let download = Download.from(manga: manga, chapter: chapter)
             downloads.append(download)
-            if queue[manga.sourceKey] == nil {
-                queue[manga.sourceKey] = [download]
-            } else {
-                queue[manga.sourceKey]?.append(download)
-                await tasks[manga.sourceKey]?.add(download: download)
-            }
+            queue[manga.sourceKey, default: []].append(download)
+            totalDownloads += 1
+            bgTask?.progress.totalUnitCount = Int64(totalDownloads)
+            // The source worker can still exist while its last completion is
+            // in flight, even when the queue dictionary has no source entry.
+            await tasks[manga.sourceKey]?.add(download: download)
         }
-        totalDownloads += downloads.count
-        bgTask?.progress.totalUnitCount = Int64(totalDownloads)
         if autoStart {
             await start()
         }
@@ -200,49 +212,62 @@ actor DownloadQueue {
         return downloads
     }
 
+    private func finishPendingChapterAdd(_ chapter: ChapterIdentifier) {
+        pendingChapterAdds.remove(chapter)
+        pendingChapterCancellations.remove(chapter)
+        let waiters = pendingChapterAddWaiters.removeValue(forKey: chapter) ?? []
+        for waiter in waiters { waiter.resume() }
+    }
+
     func cancelDownload(for chapter: ChapterIdentifier) async {
-        if let task = tasks[chapter.sourceKey] {
-            await task.cancel(chapter: chapter)
-        } else {
-            // no longer in queue but the tmp download directory still exists, so we should remove it
-            cache.tmpDirectory(for: chapter).removeItem()
+        chapterCancellations[chapter, default: 0] += 1
+        defer {
+            let remaining = (chapterCancellations[chapter] ?? 1) - 1
+            chapterCancellations[chapter] = remaining > 0 ? remaining : nil
         }
+        var download = queue[chapter.sourceKey]?.first(where: { $0.chapterIdentifier == chapter })
+        if download == nil, pendingChapterAdds.contains(chapter) {
+            pendingChapterCancellations.insert(chapter)
+            await withCheckedContinuation { continuation in
+                pendingChapterAddWaiters[chapter, default: []].append(continuation)
+            }
+            download = queue[chapter.sourceKey]?.first(where: { $0.chapterIdentifier == chapter })
+        }
+        guard var download else { return }
+        if let task = tasks[chapter.sourceKey] {
+            await task.cancel(download: download)
+        }
+        // Also covers cancellation overtaking the worker's add message.
+        // Re-enqueue is excluded until both the worker and disk cleanup finish.
+        cache.tmpDirectory(for: chapter).removeItem()
+        download.status = .cancelled
+        removeQueuedDownload(download)
         saveQueueState()
     }
 
     func cancelDownloads(for chapters: [ChapterIdentifier]) async {
         // disable individual download cancelled notifications
-        sendCancelNotification = false
-        defer { sendCancelNotification = true }
+        let chapters = Array(Set(chapters))
+        for chapter in chapters { chapterCancellations[chapter, default: 0] += 1 }
+        cancelNotificationSuppressionCount += 1
+        defer {
+            cancelNotificationSuppressionCount -= 1
+            for chapter in chapters {
+                let remaining = (chapterCancellations[chapter] ?? 1) - 1
+                chapterCancellations[chapter] = remaining > 0 ? remaining : nil
+            }
+        }
         for chapter in chapters {
-            if let task = tasks[chapter.sourceKey] {
-                await task.cancel(chapter: chapter)
-            } else {
-                cache.tmpDirectory(for: chapter).removeItem()
-            }
-            if let queueItem = queue[chapter.sourceKey]?.firstIndex(where: {
-                $0.chapterIdentifier == chapter
-            }) {
-                queue[chapter.sourceKey]?.remove(at: queueItem)
-            }
+            await cancelDownload(for: chapter)
         }
         NotificationCenter.default.post(name: .downloadsCancelled, object: chapters)
         saveQueueState()
     }
 
     func cancelDownloads(for manga: MangaIdentifier) async {
-        if let task = tasks[manga.sourceKey] {
-            await task.cancel(manga: manga)
-        } else {
-            cache.directory(for: manga)
-                .contentsIncludingHidden
-                .filter {
-                    $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
-                        && !cache.hasFailureMarker(inTmpDirectory: $0)
-                }
-                .forEach { $0.removeItem() }
-        }
-        saveQueueState()
+        let queued = queue[manga.sourceKey]?.filter { $0.mangaIdentifier == manga }.map(\.chapterIdentifier) ?? []
+        let pending = pendingChapterAdds.filter { $0.mangaIdentifier == manga }
+        await cancelDownloads(for: Array(Set(queued).union(pending)))
     }
 
     func cancelAll() async {
@@ -251,15 +276,20 @@ actor DownloadQueue {
             return
         }
         cancellingAll = true
-        sendCancelNotification = false
+        cancellationGeneration = UUID()
+        cancelNotificationSuppressionCount += 1
         defer {
-            sendCancelNotification = true
+            cancelNotificationSuppressionCount -= 1
             cancellingAll = false
             let waiters = cancellationWaiters
             cancellationWaiters = []
             for waiter in waiters { waiter.resume() }
         }
         await pause()
+        let pendingChapters = Array(pendingChapterAdds)
+        for chapter in pendingChapters {
+            await cancelDownload(for: chapter)
+        }
         let tasksToCancel = Array(tasks.values)
         for task in tasksToCancel {
             await task.cancel()
@@ -291,7 +321,13 @@ actor DownloadQueue {
         else {
             return
         }
-        queue = queueState
+        queue = queueState.mapValues { downloads in
+            downloads.map { download in
+                var download = download
+                if download.queueEntryID == nil { download.queueEntryID = UUID() }
+                return download
+            }
+        }
         if !queue.isEmpty {
             await start()
         }
@@ -331,10 +367,7 @@ extension DownloadQueue {
                 guard completion.claim() else { return }
                 task.setTaskCompleted(success: false)
                 Task {
-                    let didExpire = await self?.expireBackgroundTask(task) ?? false
-                    if didExpire {
-                        await DownloadManager.shared.pauseDownloads()
-                    }
+                    await self?.expireBackgroundTask(task)
                 }
             }
 
@@ -349,12 +382,17 @@ extension DownloadQueue {
         _ task: BGContinuedProcessingTask,
         completion: DownloadBackgroundTaskCompletion
     ) async {
-        bgTaskRequestPending = false
         guard !completion.isCompleted else { return }
-        guard !paused, !cancellingAll, bgTask == nil else {
+        guard
+            bgTaskRequestID != nil,
+            !paused,
+            !cancellingAll,
+            bgTask == nil
+        else {
             if completion.claim() { task.setTaskCompleted(success: false) }
             return
         }
+        bgTaskRequestID = nil
         setBackgroundTask(task)
         bgTaskCompletion = completion
         bgTaskWaiter?.cancel()
@@ -390,16 +428,14 @@ extension DownloadQueue {
     }
 
     @available(iOS 26.0, *)
-    private func expireBackgroundTask(_ task: BGContinuedProcessingTask) -> Bool {
-        bgTaskRequestPending = false
+    private func expireBackgroundTask(_ task: BGContinuedProcessingTask) async {
         guard let currentTask = bgTask as? BGContinuedProcessingTask,
               currentTask === task
-        else { return false }
-        bgTaskWaiter?.cancel()
-        bgTaskWaiter = nil
-        bgTask = nil
-        bgTaskCompletion = nil
-        return true
+        else { return }
+        await pause()
+        guard paused else { return }
+        onCompletion?()
+        NotificationCenter.default.post(name: .downloadsPaused, object: nil)
     }
 #endif
 }
@@ -426,23 +462,38 @@ extension DownloadQueue: DownloadTaskDelegate {
         }
     }
 
+    private func containsEntry(_ download: Download) -> Bool {
+        queue[download.chapterIdentifier.sourceKey]?.contains {
+            $0.chapterIdentifier == download.chapterIdentifier && $0.queueEntryID == download.queueEntryID
+        } == true
+    }
+
     func downloadFinished(download: Download) async {
-        await downloadCancelled(download: download)
-        progressBlocks.removeValue(forKey: download.chapterIdentifier)
+        guard containsEntry(download) else { return }
+        removeQueuedDownload(download)
         onCompletion?()
         NotificationCenter.default.post(name: .downloadFinished, object: download)
     }
 
     func downloadFailed(download: Download) async {
-        await downloadCancelled(download: download)
-        progressBlocks.removeValue(forKey: download.chapterIdentifier)
+        guard containsEntry(download) else { return }
+        removeQueuedDownload(download)
         onCompletion?()
         NotificationCenter.default.post(name: .downloadFailed, object: download)
     }
 
     func downloadCancelled(download: Download) async {
+        removeQueuedDownload(download)
+    }
+
+    private func removeQueuedDownload(_ download: Download) {
+        guard queue[download.chapterIdentifier.sourceKey]?.contains(where: {
+            $0.chapterIdentifier == download.chapterIdentifier && $0.queueEntryID == download.queueEntryID
+        }) == true else { return }
         var sourceDownloads = queue[download.chapterIdentifier.sourceKey] ?? []
-        sourceDownloads.removeAll { $0 == download }
+        sourceDownloads.removeAll {
+            $0.chapterIdentifier == download.chapterIdentifier && $0.queueEntryID == download.queueEntryID
+        }
         if sourceDownloads.isEmpty {
             queue.removeValue(forKey: download.chapterIdentifier.sourceKey)
         } else {
@@ -450,7 +501,7 @@ extension DownloadQueue: DownloadTaskDelegate {
         }
         saveQueueState()
         progressBlocks.removeValue(forKey: download.chapterIdentifier)
-        if sendCancelNotification {
+        if cancelNotificationSuppressionCount == 0 {
             NotificationCenter.default.post(name: .downloadCancelled, object: download)
         }
 
@@ -468,7 +519,10 @@ extension DownloadQueue: DownloadTaskDelegate {
     }
 
     func downloadProgressChanged(download: Download) async {
-        if let index = queue[download.chapterIdentifier.sourceKey]?.firstIndex(where: { $0 == download }) {
+        guard containsEntry(download) else { return }
+        if let index = queue[download.chapterIdentifier.sourceKey]?.firstIndex(where: {
+            $0.chapterIdentifier == download.chapterIdentifier && $0.queueEntryID == download.queueEntryID
+        }) {
             queue[download.chapterIdentifier.sourceKey]?[index] = download
         }
         if let block = progressBlocks[download.chapterIdentifier] {

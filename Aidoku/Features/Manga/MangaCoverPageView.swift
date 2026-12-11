@@ -66,9 +66,8 @@ struct MangaCoverPageView: View {
                         if source != nil && hasEditedCover && !manga.isLocal() {
                             Button {
                                 Task {
-                                    let newUrl = await MangaManager.shared.resetCover(manga: manga)
-                                    if let newUrl {
-                                        setCover(url: newUrl, original: true)
+                                    if case let .saved(cover) = await MangaManager.shared.resetCoverResult(manga: manga) {
+                                        setCover(url: cover, original: true)
                                     }
                                 }
                             } label: {
@@ -139,7 +138,7 @@ struct MangaCoverPageView: View {
                                 Task {
                                     do {
                                         let image = try await loadImage(url: url)
-                                        image.saveToAlbum(viewController: viewController)
+                                        await image.saveToAlbum(viewController: viewController)
                                     } catch {
                                         LogManager.logger.error("Error loading image: \(error)")
                                     }
@@ -151,11 +150,9 @@ struct MangaCoverPageView: View {
                         if coverImage != manga.cover {
                             Button {
                                 Task {
-                                    await CoreDataManager.shared.setCover(
-                                        mangaId: manga.identifier,
-                                        coverUrl: coverImage
-                                    )
-                                    setCover(url: coverImage)
+                                    if await MangaManager.shared.setCover(manga: manga, coverUrl: coverImage) {
+                                        setCover(url: coverImage)
+                                    }
                                 }
                             } label: {
                                 Label(NSLocalizedString("SET_COVER_IMAGE"), systemImage: "book.closed")
@@ -196,10 +193,14 @@ struct MangaCoverPageView: View {
         try await ImagePipeline.shared.image(for: url)
     }
 
-    func setCover(url: String, original: Bool = false) {
-        if manga.cover == url {
+    func setCover(url: String?, original: Bool = false) {
+        if let url, manga.cover == url {
             // make the image view refresh with a unique url
-            manga.cover = url + "?edited=\(Date().timeIntervalSince1970)"
+            var components = URLComponents(string: url)
+            var queryItems = components?.queryItems ?? []
+            queryItems.append(URLQueryItem(name: "edited", value: String(Date().timeIntervalSince1970)))
+            components?.queryItems = queryItems
+            manga.cover = components?.string ?? url
         } else {
             manga.cover = url
         }

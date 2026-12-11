@@ -137,17 +137,13 @@ class DictionaryManager {
         )
         .compactMap {
             let values = try $0.resourceValues(forKeys: [.isDirectoryKey])
-            guard values.isDirectory == true else {
-                try? FileManager.default.removeItem(at: $0)
-                return nil
-            }
+            guard values.isDirectory == true else { return nil }
             guard
                 case let url = $0.appendingPathComponent("index.json"),
                 FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
                 let data = try? Data(contentsOf: url),
                 let index = try? JSONDecoder().decode(DictionaryIndex.self, from: data)
                     else {
-                try? FileManager.default.removeItem(at: $0)
                 return nil
             }
             let result = DictionaryInfo(index: index, path: $0)
@@ -265,11 +261,12 @@ class DictionaryManager {
     //    }
 
     func importDictionary(from urls: [URL]) async {
-        guard let dictionariesDir = try? Self.getDictionariesDirectory() else { return }
+        guard !isImporting, !isUpdating, !urls.isEmpty,
+              let dictionariesDir = try? Self.getDictionariesDirectory() else { return }
 
         isImporting = true
 
-        Task.detached {
+        await Task.detached {
             var imported: [String] = []
             var failed: [String] = []
 
@@ -286,37 +283,43 @@ class DictionaryManager {
                     }
                 }
 
-                let importResult = dictionary_importer.import(
-                    std.string(url.path(percentEncoded: false)),
-                    std.string(FileManager.default.temporaryDirectory.path(percentEncoded: false))
-                )
-
-                if importResult.success {
+                let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: tempRoot) }
+                do {
+                    try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+                    let importResult = dictionary_importer.import(
+                        std.string(url.path(percentEncoded: false)),
+                        std.string(tempRoot.path(percentEncoded: false))
+                    )
+                    guard importResult.success else { throw CocoaError(.fileReadCorruptFile) }
                     let title = String(importResult.title)
-                    let temp = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(String(title))
-                    defer { try? FileManager.default.removeItem(at: temp) }
-
+                    try Self.validateDictionaryTitle(title)
+                    let temp = tempRoot.appendingPathComponent(title)
                     let counts = importResult.summary.counts
-                    if counts.terms.total > 0 {
-                        let destination = dictionariesDir.appendingPathComponent(DictionaryType.term.rawValue).appendingPathComponent(title)
-                        try? FileManager.default.copyItem(at: temp, to: destination)
-                    }
-                    if counts.termMeta[std.string("freq")] != nil {
-                        let destination = dictionariesDir.appendingPathComponent(DictionaryType.frequency.rawValue).appendingPathComponent(title)
-                        try? FileManager.default.copyItem(at: temp, to: destination)
-                    }
+                    var types: [DictionaryType] = []
+                    if counts.terms.total > 0 { types.append(.term) }
+                    if counts.termMeta[std.string("freq")] != nil { types.append(.frequency) }
                     if counts.termMeta[std.string("pitch")] != nil || counts.termMeta[std.string("ipa")] != nil {
-                        let destination = dictionariesDir.appendingPathComponent(DictionaryType.pitch.rawValue).appendingPathComponent(title)
-                        try? FileManager.default.copyItem(at: temp, to: destination)
+                        types.append(.pitch)
                     }
-                    if counts.kanji.total > 0 {
-                        let destination = dictionariesDir.appendingPathComponent(DictionaryType.kanji.rawValue).appendingPathComponent(title)
-                        try? FileManager.default.copyItem(at: temp, to: destination)
+                    if counts.kanji.total > 0 { types.append(.kanji) }
+                    guard !types.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+                    var installed: [URL] = []
+                    do {
+                        for type in types {
+                            let parent = dictionariesDir.appendingPathComponent(type.rawValue)
+                            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                            let destination = parent.appendingPathComponent(title)
+                            try FileManager.default.copyItem(at: temp, to: destination)
+                            installed.append(destination)
+                        }
+                    } catch {
+                        for destination in installed { try? FileManager.default.removeItem(at: destination) }
+                        throw error
                     }
                     imported.append(current)
-                } else {
-                    failed.append(current)
+                } catch {
+                    failed.append("\(current): \(error.localizedDescription)")
                 }
             }
 
@@ -335,10 +338,11 @@ class DictionaryManager {
                     self.showError("some dictionaries could not be imported:\n\(failed.joined(separator: "\n"))")
                 }
             }
-        }
+        }.value
     }
 
     func updateDictionaries(showErrors: Bool = true, session: URLSession = .shared) {
+        guard !isImporting, !isUpdating, !updatableDictionaries.isEmpty else { return }
         let dictionaries = updatableDictionaries
         isUpdating = true
         Task.detached {
@@ -369,8 +373,9 @@ class DictionaryManager {
                                 let wasEnabled = self.isDictionaryEnabled(at: currentIndex, type: type)
                                 //                                let wasCollapsed = self.collapsedDictionaries.contains(old)
                                 let wasCategory = type == .term ? self.termDictionaries[currentIndex].category : .none
-                                self.deleteDictionary(indexSet: IndexSet(integer: currentIndex), type: type)
-                                let importedIndex = self.getDictionaryIndex(title: new, type: type)!
+                                guard self.getDictionaryIndex(title: new, type: type) != nil else { return }
+                                self.deleteDictionary(indexSet: IndexSet(integer: currentIndex), type: type, duringUpdate: true)
+                                guard let importedIndex = self.getDictionaryIndex(title: new, type: type) else { return }
                                 self.setDictionaryEnabled(index: importedIndex, enabled: wasEnabled, type: type)
                                 let newId = type == .term ? self.termDictionaries[importedIndex].id : nil
                                 self.moveDictionary(from: IndexSet(integer: importedIndex), to: currentIndex, type: type)
@@ -405,6 +410,7 @@ class DictionaryManager {
     }
 
     func downloadDictionary(indexUrl: String, type: DictionaryType) async -> Bool {
+        guard !isImporting, !isUpdating else { return false }
         isImporting = true
 
         return await Task.detached {
@@ -447,7 +453,8 @@ class DictionaryManager {
             return targetDictionaries.first(where: { $0.index.indexUrl == indexUrl })?.index
         }.value
 
-        let (data, _) = try await session.data(from: URL(string: indexUrl)!)
+        let (data, indexResponse) = try await session.data(from: Self.remoteURL(indexUrl))
+        try Self.validateResponse(indexResponse)
         let remoteIndex = try JSONDecoder().decode(DictionaryIndex.self, from: data)
 
         if existingIndex?.revision == remoteIndex.revision {
@@ -465,10 +472,11 @@ class DictionaryManager {
             }
         }
 
-        guard let downloadUrl = remoteIndex.downloadUrl else { return nil }
+        guard let downloadUrl = remoteIndex.downloadUrl else { throw URLError(.badURL) }
 
-        let (temp, _) = try await session.download(from: URL(string: downloadUrl)!)
+        let (temp, downloadResponse) = try await session.download(from: Self.remoteURL(downloadUrl))
         tempFiles.append(temp)
+        try Self.validateResponse(downloadResponse)
 
         await MainActor.run {
             self.currentImport = "Importing \(remoteIndex.title)"
@@ -489,18 +497,58 @@ class DictionaryManager {
         }
 
         let new = String(importResult.title)
+        try Self.validateDictionaryTitle(new)
         let old = existingIndex?.title
         let tempPath = tempDir.appendingPathComponent(new)
         let destPath = try await Self.getDictionariesDirectory()
             .appendingPathComponent(type.rawValue)
             .appendingPathComponent(new)
 
-        if new == old {
-            try? FileManager.default.removeItem(at: destPath)
-        }
-        try FileManager.default.moveItem(at: tempPath, to: destPath)
+        try Self.installDictionary(from: tempPath, to: destPath, replacing: new == old)
 
         return importResult
+    }
+
+    nonisolated static func validateDictionaryTitle(_ title: String) throws {
+        guard !title.isEmpty, title != ".", title != "..", !title.contains("/"), !title.contains("\\") else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+    }
+
+    nonisolated static func remoteURL(_ value: String) throws -> URL {
+        guard let url = URL(string: value),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = url.host, !host.isEmpty else { throw URLError(.badURL) }
+        return url
+    }
+
+    private nonisolated static func validateResponse(_ response: URLResponse) throws {
+        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    // Keep the installed version until the replacement has been staged on the same volume.
+    nonisolated static func installDictionary(from source: URL, to destination: URL, replacing: Bool) throws {
+        let manager = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staged = parent.appendingPathComponent(".install-\(UUID().uuidString)")
+        let backup = parent.appendingPathComponent(".backup-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: staged) }
+        try manager.copyItem(at: source, to: staged)
+        let exists = manager.fileExists(atPath: destination.path)
+        if exists {
+            guard replacing else { throw CocoaError(.fileWriteFileExists) }
+            try manager.moveItem(at: destination, to: backup)
+        }
+        do {
+            try manager.moveItem(at: staged, to: destination)
+        } catch {
+            if exists { try manager.moveItem(at: backup, to: destination) }
+            throw error
+        }
+        if exists { try? manager.removeItem(at: backup) }
     }
 
     func autoUpdateDictionaries() {
@@ -583,35 +631,59 @@ extension DictionaryManager {
         }
     }
 
-    func deleteDictionary(indexSet: IndexSet, type: DictionaryType) {
+    func deleteDictionary(path: URL, type: DictionaryType) {
+        let dictionaries = switch type {
+            case .term: termDictionaries
+            case .frequency: frequencyDictionaries
+            case .pitch: pitchDictionaries
+            case .kanji: kanjiDictionaries
+        }
+        guard let index = dictionaries.firstIndex(where: { $0.path == path }) else { return }
+        deleteDictionary(indexSet: IndexSet(integer: index), type: type)
+    }
+
+    private func removeDictionaryFiles(at path: URL) -> Bool {
+        do {
+            if FileManager.default.fileExists(atPath: path.path) {
+                try FileManager.default.removeItem(at: path)
+            }
+            return true
+        } catch {
+            showError(error.localizedDescription)
+            return false
+        }
+    }
+
+    func deleteDictionary(indexSet: IndexSet, type: DictionaryType, duringUpdate: Bool = false) {
+        guard !isImporting, !isUpdating || duringUpdate else { return }
         switch type {
             case .term:
-                for index in indexSet {
+                for index in indexSet.reversed() where termDictionaries.indices.contains(index) {
                     let dictionary = termDictionaries[index]
-                    try? FileManager.default.removeItem(at: dictionary.path)
+                    guard removeDictionaryFiles(at: dictionary.path) else { continue }
                     termDictionaries.remove(at: index)
-                    updatableDictionaries.removeAll { $0.0.index.title == dictionary.index.title }
+                    updatableDictionaries.removeAll { $0.1 == type && $0.0.path == dictionary.path }
                 }
             case .frequency:
-                for index in indexSet {
+                for index in indexSet.reversed() where frequencyDictionaries.indices.contains(index) {
                     let dictionary = frequencyDictionaries[index]
-                    try? FileManager.default.removeItem(at: dictionary.path)
+                    guard removeDictionaryFiles(at: dictionary.path) else { continue }
                     frequencyDictionaries.remove(at: index)
-                    updatableDictionaries.removeAll { $0.0.index.title == dictionary.index.title }
+                    updatableDictionaries.removeAll { $0.1 == type && $0.0.path == dictionary.path }
                 }
             case .pitch:
-                for index in indexSet {
+                for index in indexSet.reversed() where pitchDictionaries.indices.contains(index) {
                     let dictionary = pitchDictionaries[index]
-                    try? FileManager.default.removeItem(at: dictionary.path)
+                    guard removeDictionaryFiles(at: dictionary.path) else { continue }
                     pitchDictionaries.remove(at: index)
-                    updatableDictionaries.removeAll { $0.0.index.title == dictionary.index.title }
+                    updatableDictionaries.removeAll { $0.1 == type && $0.0.path == dictionary.path }
                 }
             case .kanji:
-                for index in indexSet {
+                for index in indexSet.reversed() where kanjiDictionaries.indices.contains(index) {
                     let dictionary = kanjiDictionaries[index]
-                    try? FileManager.default.removeItem(at: dictionary.path)
+                    guard removeDictionaryFiles(at: dictionary.path) else { continue }
                     kanjiDictionaries.remove(at: index)
-                    updatableDictionaries.removeAll { $0.0.index.title == dictionary.index.title }
+                    updatableDictionaries.removeAll { $0.1 == type && $0.0.path == dictionary.path }
                 }
         }
         updateOrder(type: type)

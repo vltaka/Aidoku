@@ -58,11 +58,18 @@ extension LocalFileImportView {
         @State private var volumeChapterEmpty = false
         @State private var nameValid = true
         @State private var volumeChapterValid = true
+        @State private var seriesValidationPending = false
+        @State private var chapterValidationPending = false
 
         // MARK: Presentation Bindings
         @State private var hasLoaded = false
         @State private var loadingFile = false
         @State private var loadingImport = false
+        @State private var uploading = false
+        @State private var didImport = false
+        @State private var seriesValidationGeneration = 0
+        @State private var chapterValidationGeneration = 0
+        @State private var selectionGeneration = 0
         @State private var importing = false
         @State private var showImportFailAlert = false
         @State private var showSeriesConfigurePage = false
@@ -122,7 +129,7 @@ extension LocalFileImportView.ContentView {
                                 Text(NSLocalizedString("IMPORT")).bold()
                             }
                         }
-                        .disabled(!volumeChapterValid || volumeChapterEmpty)
+                        .disabled(uploading || didImport || seriesValidationPending || chapterValidationPending || !volumeChapterValid || volumeChapterEmpty)
                     }
                 }
             }
@@ -341,14 +348,41 @@ extension LocalFileImportView.ContentView {
                 }
                 .onChange(of: selectedMangaId) { _ in
                     validateSeriesName()
+                    selectionGeneration += 1
+                    chapterValidationGeneration += 1
+                    let generation = selectionGeneration
+                    let inputGeneration = chapterValidationGeneration
+                    let candidateMangaId = selectedMangaId
+                    let candidateVolume = volume
+                    let candidateChapter = chapter
+                    if !candidateMangaId.isEmpty {
+                        chapterValidationPending = true
+                        volumeChapterValid = false
+                    }
                     Task {
-                        if !selectedMangaId.isEmpty {
+                        if !candidateMangaId.isEmpty {
+                            let nextChapter = await LocalFileDataManager.shared.getNextChapterNumber(series: candidateMangaId)
+                            guard
+                                !Task.isCancelled,
+                                generation == selectionGeneration,
+                                inputGeneration == chapterValidationGeneration,
+                                selectedMangaId == candidateMangaId,
+                                volume == candidateVolume,
+                                chapter == candidateChapter
+                            else { return }
                             volume = nil
-                            chapter = await LocalFileDataManager.shared.getNextChapterNumber(series: selectedMangaId)
+                            chapter = nextChapter
                             validateVolumeChapter()
                         } else {
+                            guard
+                                !Task.isCancelled,
+                                generation == selectionGeneration,
+                                inputGeneration == chapterValidationGeneration,
+                                selectedMangaId.isEmpty
+                            else { return }
                             volume = nil
                             chapter = 1
+                            chapterValidationPending = false
                             volumeChapterValid = true
                         }
                     }
@@ -392,6 +426,7 @@ extension LocalFileImportView.ContentView {
 extension LocalFileImportView.ContentView {
     func loadFileInfoFields() {
         guard let fileInfo else { return }
+        selectionGeneration += 1
         name = fileInfo.name.removingExtension()
         seriesName = fileInfo.comicInfo?.series ?? LocalFileNameParser.parseMangaSeries(from: fileInfo.name)
         if seriesName.isEmpty {
@@ -404,13 +439,30 @@ extension LocalFileImportView.ContentView {
         chapter = fileInfo.comicInfo?.number.flatMap { Float($0) }
             ?? LocalFileNameParser.getMangaChapterNumber(from: fileInfo.name)
             ?? 1
+
+        seriesValidationGeneration += 1
+        let generation = seriesValidationGeneration
+        let candidateSeriesName = seriesName
+        let candidateSeriesID = candidateSeriesName.normalized
+        let initialSelectedMangaId = selectedMangaId
+        let fileURL = fileInfo.url
+        seriesValidationPending = true
         Task {
-            let hasSeries = await LocalFileDataManager.shared.hasSeries(id: seriesName.percentEncoded())
+            let hasSeries = await LocalFileDataManager.shared.hasSeries(id: candidateSeriesID)
+            guard
+                !Task.isCancelled,
+                generation == seriesValidationGeneration,
+                self.fileInfo?.url == fileURL,
+                seriesName == candidateSeriesName,
+                selectedMangaId == initialSelectedMangaId
+            else { return }
+
+            seriesValidationPending = false
             nameEmpty = selectedMangaId.isEmpty ? seriesName.isEmpty : false
             nameValid = !hasSeries
             if hasSeries {
-                selectedMangaId = seriesName
-                selectedMangaTitle = seriesName
+                selectedMangaId = candidateSeriesID
+                selectedMangaTitle = candidateSeriesName
             }
         }
     }
@@ -419,35 +471,82 @@ extension LocalFileImportView.ContentView {
     // and there are no other chapters with those numbers (if a series is selected)
     func validateVolumeChapter() {
         volumeChapterEmpty = volume == nil && chapter == nil
-        if selectedMangaId.isEmpty {
+        chapterValidationGeneration += 1
+        let generation = chapterValidationGeneration
+        let candidateMangaId = selectedMangaId
+        let candidateVolume = volume
+        let candidateChapter = chapter
+        guard !candidateMangaId.isEmpty else {
+            chapterValidationPending = false
             volumeChapterValid = true
-        } else {
-            Task {
-                volumeChapterValid = !(await LocalFileDataManager.shared.hasChapter(
-                    series: selectedMangaId,
-                    volume: volume,
-                    chapter: chapter
-                ))
-            }
+            return
+        }
+
+        chapterValidationPending = true
+        volumeChapterValid = false
+        Task {
+            let hasChapter = await LocalFileDataManager.shared.hasChapter(
+                series: candidateMangaId,
+                volume: candidateVolume,
+                chapter: candidateChapter
+            )
+            guard
+                !Task.isCancelled,
+                generation == chapterValidationGeneration,
+                selectedMangaId == candidateMangaId,
+                volume == candidateVolume,
+                chapter == candidateChapter
+            else { return }
+            chapterValidationPending = false
+            volumeChapterValid = !hasChapter
         }
     }
 
     // ensure no series has the currently entered name (if we're making a new series)
     // and the name isn't empty (if we're making a new series)
     func validateSeriesName() {
-        if selectedMangaId.isEmpty {
-            nameEmpty = seriesName.isEmpty
-            Task {
-                nameValid = !(await LocalFileDataManager.shared.hasSeries(id: seriesName.percentEncoded()))
-            }
-        } else {
+        seriesValidationGeneration += 1
+        let generation = seriesValidationGeneration
+        guard selectedMangaId.isEmpty else {
+            seriesValidationPending = false
             nameEmpty = false
             nameValid = true
+            return
+        }
+
+        nameEmpty = seriesName.isEmpty
+        seriesValidationPending = true
+        let candidateSeriesName = seriesName
+        let candidateSeriesID = candidateSeriesName.normalized
+        Task {
+            let hasSeries = await LocalFileDataManager.shared.hasSeries(id: candidateSeriesID)
+            guard
+                !Task.isCancelled,
+                generation == seriesValidationGeneration,
+                selectedMangaId.isEmpty,
+                seriesName == candidateSeriesName
+            else { return }
+            seriesValidationPending = false
+            nameValid = !hasSeries
         }
     }
 
+    @MainActor
     func importFile() async {
-        guard let fileInfo else { return }
+        guard
+            !uploading,
+            !didImport,
+            !seriesValidationPending,
+            !chapterValidationPending,
+            nameValid,
+            !nameEmpty,
+            volumeChapterValid,
+            !volumeChapterEmpty,
+            let fileInfo
+        else { return }
+        uploading = true
+        defer { uploading = false }
+
         do {
             try await LocalFileManager.shared.uploadFile(
                 from: fileInfo.url,
@@ -459,9 +558,12 @@ extension LocalFileImportView.ContentView {
                 volume: volume,
                 chapter: chapter
             )
+            didImport = true
             NotificationCenter.default.post(name: .init("refresh-content"), object: nil)
+            guard !Task.isCancelled else { return }
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             LogManager.logger.error("Unable import file: \(error)")
             showImportFailAlert = true
         }
@@ -555,7 +657,7 @@ extension LocalFileImportView.ContentView {
                 } label: {
                     Text(NSLocalizedString("IMPORT")).bold()
                 }
-                .disabled(!nameValid || !volumeChapterValid || nameEmpty || volumeChapterEmpty)
+                .disabled(uploading || didImport || seriesValidationPending || chapterValidationPending || !nameValid || !volumeChapterValid || nameEmpty || volumeChapterEmpty)
             }
         }
         .navigationTitle(NSLocalizedString("NEW_SERIES"))
@@ -571,7 +673,6 @@ extension LocalFileImportView.ContentView {
 
         @State private var searchText = ""
         @State private var series: [LocalSeriesInfo] = []
-        @State private var searchTask: Task<(), Never>?
 
         var body: some View {
             ScrollView {
@@ -587,7 +688,7 @@ extension LocalFileImportView.ContentView {
 
                     ForEach(series, id: \.self) { item in
                         seriesView(
-                            id: item.name,
+                            id: item.id,
                             imageUrl: item.coverUrl,
                             title: item.name,
                             subtitle: {
@@ -605,17 +706,10 @@ extension LocalFileImportView.ContentView {
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always))
             .navigationTitle(NSLocalizedString("SELECT_SERIES"))
             .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: searchText) { _ in
-                searchTask?.cancel()
-                searchTask = Task {
-                    let results = await LocalFileDataManager.shared.fetchLocalSeriesInfo(query: searchText)
-                    withAnimation {
-                        series = results
-                    }
-                }
-            }
-            .task {
-                let results = await LocalFileDataManager.shared.fetchLocalSeriesInfo()
+            .task(id: searchText) {
+                let query = searchText
+                let results = await LocalFileDataManager.shared.fetchLocalSeriesInfo(query: query)
+                guard !Task.isCancelled, searchText == query else { return }
                 withAnimation {
                     series = results
                 }

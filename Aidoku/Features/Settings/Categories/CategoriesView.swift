@@ -15,6 +15,7 @@ struct CategoriesView: View {
 
     @State private var categoryTitle: String = ""
     @State private var showRenameFailedAlert = false
+    @State private var updatingList = false
 
     var body: some View {
         List {
@@ -48,6 +49,7 @@ struct CategoriesView: View {
             .onDelete(perform: onDelete)
             .onMove(perform: onMove)
         }
+        .disabled(updatingList)
         .animation(.default, value: categories)
         .environment(\.editMode, Binding.constant(.active))
         .navigationTitle(NSLocalizedString("CATEGORIES"))
@@ -75,43 +77,31 @@ struct CategoriesView: View {
     }
 
     func onDelete(at offsets: IndexSet) {
-        Task {
-            var removedOffsets: IndexSet = []
-            for offset in offsets {
-                let category = categories[offset]
-                let success = await self.removeCategory(title: category)
-                if success {
-                    removedOffsets.insert(offset)
-                }
-            }
-            categories.remove(atOffsets: removedOffsets)
-            NotificationCenter.default.post(name: .updateCategories, object: nil)
-        }
+        updateList(.delete(offsets))
     }
 
     func onMove(from source: IndexSet, to destination: Int) {
-        let sourceIndices = source.sorted()
-        var adjustedDestination = destination
+        updateList(.move(source: source, destination: destination))
+    }
 
-        // if moving down, adjust destination for each item removed before it
-        // e.g. moving [0] to the end of a three item list will have destination 3,
-        //      but we need to move it to index 2
-        if let first = sourceIndices.first, first < destination {
-            adjustedDestination -= sourceIndices.count
+    func updateList(_ mutation: CategoryListMutation) {
+        guard !updatingList else { return }
+        updatingList = true
+        let snapshot = categories
+        Task { @MainActor in
+            defer { updatingList = false }
+            guard let saved = await CoreDataManager.shared.updateCategoryList(
+                snapshotTitles: snapshot, group: false, mutation: mutation
+            ) else { return }
+            let removed = Set(snapshot).subtracting(saved)
+            if !removed.isEmpty {
+                AppSettings.library.lockedCategories.set(
+                    AppSettings.library.lockedCategories.get().filter { !removed.contains($0) }
+                )
+            }
+            categories = saved
+            NotificationCenter.default.post(name: .updateCategories, object: nil)
         }
-
-        let context = CoreDataManager.shared.context
-
-        for offset in sourceIndices.reversed() {
-            let category = categories[offset]
-            CoreDataManager.shared.moveCategory(title: category, toPosition: adjustedDestination, context: context)
-        }
-
-        categories = CoreDataManager.shared.getCategoryTitles(context: context)
-
-        CoreDataManager.shared.save()
-
-        NotificationCenter.default.post(name: .updateCategories, object: nil)
     }
 
     func showAddPrompt() {
@@ -167,34 +157,20 @@ extension CategoriesView {
     func addCategory(title: String) {
         if !title.isEmpty, title.lowercased() != "none", !categories.contains(title), !groupTitles.contains(title) {
             Task {
-                await CoreDataManager.shared.container.performBackgroundTask { context in
+                let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.createCategory(title: title, context: context)
                     do {
                         try context.save()
+                        return true
                     } catch {
+                        context.rollback()
                         LogManager.logger.error("Failed to save data when adding category: \(error)")
+                        return false
                     }
                 }
+                guard saved else { return }
                 categories.append(title)
                 NotificationCenter.default.post(name: .updateCategories, object: nil)
-            }
-        }
-    }
-
-    func removeCategory(title: String) async -> Bool {
-        await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.removeCategory(title: title, context: context)
-            do {
-                try context.save()
-                var locked = AppSettings.library.lockedCategories.get()
-                if let oldIndex = locked.firstIndex(of: title) {
-                    locked.remove(at: oldIndex)
-                    AppSettings.library.lockedCategories.set(locked)
-                }
-                return true
-            } catch {
-                LogManager.logger.error("CategoriesView.removeCategory(title: \(title)): \(error)")
-                return false
             }
         }
     }

@@ -155,7 +155,8 @@ class Manga: Codable, Hashable {
             coverUrl: coverUrl,
             title: title,
             author: author,
-            tags: tags
+            tags: tags,
+            url: url
         )
     }
 
@@ -207,7 +208,7 @@ extension Manga {
             contentRating: nsfw.toNew(),
             viewer: viewer.toNew(),
             updateStrategy: updateStrategy,
-            nextUpdateTime: nextUpdateTime.flatMap { Int($0.timeIntervalSince1970) },
+            nextUpdateTime: nextUpdateTime.flatMap { $0.unixTimeSeconds },
             chapters: chapters
         )
     }

@@ -17,6 +17,7 @@ class GetButtonView: UIView {
 
     var buttonState: State = .get {
         didSet {
+            button.isUserInteractionEnabled = buttonState != .downloading
             if buttonState == .downloading {
                 UIView.animate(withDuration: 0.3) {
                     self.button.setTitle("", for: .normal)

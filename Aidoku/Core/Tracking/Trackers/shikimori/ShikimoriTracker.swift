@@ -14,7 +14,11 @@ final class ShikimoriTracker: OAuthTracker {
     let name = "Shikimori"
     let icon = PlatformImage(named: "shikimori")
 
-    let api = ShikimoriApi()
+    let api: ShikimoriApi
+
+    init(api: ShikimoriApi = ShikimoriApi()) {
+        self.api = api
+    }
 
     let callbackHost = "shikimori-auth"
     var oauthClient: OAuthClient { api.oauth }
@@ -24,15 +28,15 @@ final class ShikimoriTracker: OAuthTracker {
     }
 
     func register(trackId: String, highestChapterRead: Float?, earliestReadDate: Date?) async throws -> String? {
-        await api.register(trackId: trackId, highestChapterRead: highestChapterRead, earliestReadDate: earliestReadDate)
+        try await api.register(trackId: trackId, highestChapterRead: highestChapterRead, earliestReadDate: earliestReadDate)
     }
 
-    func update(trackId: String, update: TrackUpdate) async {
-        await api.update(trackId: trackId, update: update)
+    func update(trackId: String, update: TrackUpdate) async throws {
+        try await api.update(trackId: trackId, update: update)
     }
 
-    func getState(trackId: String) async -> TrackState {
-        await api.getState(trackId)
+    func getState(trackId: String) async throws -> TrackState {
+        try await api.getState(trackId)
     }
 
     func getUrl(trackId: String) async -> URL? {
@@ -60,9 +64,7 @@ final class ShikimoriTracker: OAuthTracker {
 
     func handleAuthenticationCallback(url: URL) async {
         if let authCode = url.queryParameters?["code"] {
-            let oauth = await api.getAccessToken(authCode: authCode)
-            token = oauth?.accessToken
-            UserDefaults.standard.set(try? JSONEncoder().encode(oauth), forKey: "Tracker.\(id).oauth")
+            _ = await api.getAccessToken(authCode: authCode)
         }
     }
 }

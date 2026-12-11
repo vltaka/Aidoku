@@ -114,66 +114,78 @@ actor BackupManager {
     }
 
     func createBackup(name: String = "", options: BackupOptions) async -> Backup {
-        let sourceLists: [String] = if options.sourceLists {
+        var includedSections: Set<String> = ["sources"]
+        if options.libraryEntries { includedSections.formUnion(["library", "manga"]) }
+        if options.history { includedSections.insert("history") }
+        if options.chapters { includedSections.insert("chapters") }
+        if options.tracking { includedSections.insert("tracking") }
+        if options.readingSessions { includedSections.insert("readingSessions") }
+        if options.vocabulary { includedSections.insert("vocabulary") }
+        if options.updates { includedSections.insert("updates") }
+        if options.categories { includedSections.insert("categories") }
+        if options.sourceLists { includedSections.insert("sourceLists") }
+        if options.settings { includedSections.insert("settings") }
+
+        let sourceLists: [String]? = if options.sourceLists {
             await SourceManager.shared.getSourceListURLs().map { $0.absoluteString }
         } else {
-            []
+            nil
         }
         return await CoreDataManager.shared.container.performBackgroundTask { context in
-            let library: [BackupLibraryManga] = if options.libraryEntries {
+            let library: [BackupLibraryManga]? = if options.libraryEntries {
                 CoreDataManager.shared.getLibraryManga(context: context).map {
                     BackupLibraryManga(libraryObject: $0, skipCategories: !options.categories)
                 }
             } else {
-                []
+                nil
             }
-            let history: [BackupHistory] = if options.history {
+            let history: [BackupHistory]? = if options.history {
                 CoreDataManager.shared.getHistory(context: context).map {
                     BackupHistory(historyObject: $0)
                 }
             } else {
-                []
+                nil
             }
-            let manga: [BackupManga] = if options.libraryEntries {
+            let manga: [BackupManga]? = if options.libraryEntries {
                 CoreDataManager.shared.getManga(context: context).map {
                     BackupManga(mangaObject: $0)
                 }
             } else {
-                []
+                nil
             }
-            let chapters: [BackupChapter] = if options.chapters {
+            let chapters: [BackupChapter]? = if options.chapters {
                 CoreDataManager.shared.getChapters(context: context).map {
                     BackupChapter(chapterObject: $0)
                 }
             } else {
-                []
+                nil
             }
-            let trackItems: [BackupTrackItem] = if options.tracking {
+            let trackItems: [BackupTrackItem]? = if options.tracking {
                 CoreDataManager.shared.getTracks(context: context).compactMap {
                     BackupTrackItem(trackObject: $0)
                 }
             } else {
-                []
+                nil
             }
-            let sessionItems: [BackupReadingSession] = if options.readingSessions {
+            let sessionItems: [BackupReadingSession]? = if options.readingSessions {
                 CoreDataManager.shared.getSessions(context: context).compactMap(BackupReadingSession.init)
             } else {
-                []
+                nil
             }
-            let vocabulary: [BackupVocabEntry] = if options.vocabulary {
+            let vocabulary: [BackupVocabEntry]? = if options.vocabulary {
                 CoreDataManager.shared.getVocab(context: context).compactMap(BackupVocabEntry.init)
             } else {
-                []
+                nil
             }
-            let updateItems: [BackupUpdate] = if options.updates {
+            let updateItems: [BackupUpdate]? = if options.updates {
                 CoreDataManager.shared.getUpdates(context: context).compactMap(BackupUpdate.init)
             } else {
-                []
+                nil
             }
-            let categories: [BackupCategory] = if options.categories {
+            let categories: [BackupCategory]? = if options.categories {
                 CoreDataManager.shared.getCategories(context: context).compactMap(BackupCategory.init)
             } else {
-                []
+                nil
             }
             let sources: [BackupSource] = CoreDataManager.shared.getSources(context: context).compactMap(BackupSource.init)
 
@@ -196,6 +208,7 @@ actor BackupManager {
                 sources: sources,
                 sourceLists: sourceLists,
                 settings: settings,
+                includedSections: includedSections,
                 date: Date.now,
                 name: name.isEmpty ? nil : name,
                 automatic: options.automatic,
@@ -251,12 +264,19 @@ actor BackupManager {
     func renameBackup(url: URL, name: String?) -> Bool {
         guard var backup = Backup.load(from: url) else { return false }
         backup.name = name?.isEmpty ?? true ? nil : name
-        save(backup: backup, url: url)
-        return true
+        return save(backup: backup, url: url)
     }
 
-    func removeBackup(url: URL) {
-        try? FileManager.default.removeItem(at: url)
+    @discardableResult
+    func removeBackup(url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            LogManager.logger.error("Unable to delete backup: \(error)")
+            return false
+        }
     }
 }
 
@@ -292,8 +312,7 @@ extension BackupManager {
 
     func restore(from url: URL) async -> Bool {
         guard let backup = Backup.load(from: url) else { return false }
-        await doRestore(from: backup)
-        return true
+        return await doRestore(from: backup)
     }
 
     @discardableResult
@@ -545,12 +564,19 @@ extension BackupManager {
         let sourceTask = Task {
             await sourceListsTask.value
             if let sourceItems = backup.sources {
+                // Validate the entire source section before removing an installed source.
+                guard sourceItems.allSatisfy({ $0.config == nil || $0.apiVersion?.isEmpty == false }) else {
+                    throw BackupError.sources
+                }
                 let (result, needsRefresh) = await CoreDataManager.shared.container.performBackgroundTask { context in
                     var needsRefresh = false
                     for item in sourceItems {
                         guard item.config != nil else { continue }
                         CoreDataManager.shared.removeSource(key: item.id, context: context)
-                        _ = item.toObject(context: context)
+                        guard item.toObject(context: context) != nil else {
+                            context.rollback()
+                            return (false, false)
+                        }
                         needsRefresh = true
                     }
                     do {
@@ -571,15 +597,20 @@ extension BackupManager {
 
         var backupError: Error?
 
-        // wait for db changes to finish
-        do {
-            try await updatesTask.value
-            try await sessionsTask.value
-            try await vocabTask.value
-            try await trackTask.value
-            try await sourceTask.value
-        } catch {
-            backupError = error
+        // Await every task even after a failure. A dependent task can fail
+        // before another independent database operation has finished.
+        let restoreTasks = [
+            mangaTask, categoriesTask, libraryTask, historyTask, chaptersTask,
+            updatesTask, sessionsTask, vocabTask, trackTask, sourceTask
+        ]
+        for task in restoreTasks {
+            do {
+                try await task.value
+            } catch {
+                if backupError == nil {
+                    backupError = error
+                }
+            }
         }
 
         // Restore application and currently installed source settings as part of the initial restore.

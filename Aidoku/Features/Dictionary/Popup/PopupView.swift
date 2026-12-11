@@ -73,23 +73,25 @@ struct PopupLayout {
     }
 
     var width: CGFloat {
+        let availableWidth = max(0, availableFrame.width - screenBorderPadding * 2)
         if isFullWidth {
-            return availableFrame.width - screenBorderPadding * 2
+            return availableWidth
         }
 
         if isVertical {
-            return min(max(spaceLeft, spaceRight) - screenBorderPadding, maxWidth)
+            return max(0, min(max(spaceLeft, spaceRight) - screenBorderPadding, maxWidth, availableWidth))
         }
 
-        return min(availableFrame.width - screenBorderPadding * 2, maxWidth)
+        return max(0, min(availableWidth, maxWidth))
     }
 
     var height: CGFloat {
+        let availableHeight = max(0, availableFrame.height - screenBorderPadding * 2)
         if isVertical || isFullWidth {
-            return maxHeight
+            return max(0, min(maxHeight, availableHeight))
         }
 
-        return min(max(spaceAbove, spaceBelow) - screenBorderPadding, maxHeight)
+        return max(0, min(max(spaceAbove, spaceBelow) - screenBorderPadding, maxHeight, availableHeight))
     }
 
     var position: CGPoint {
@@ -97,7 +99,7 @@ struct PopupLayout {
         var y: CGFloat
 
         if isFullWidth {
-            x = width / 2 + screenBorderPadding
+            x = availableFrame.minX + width / 2 + screenBorderPadding
             y = availableFrame.maxY - height / 2 - screenBorderPadding
         } else {
             if isVertical {

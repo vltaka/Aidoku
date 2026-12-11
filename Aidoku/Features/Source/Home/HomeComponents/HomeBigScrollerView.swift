@@ -23,7 +23,7 @@ struct HomeBigScrollerView: View {
 
     @State private var autoScrollPaused = false
     @State private var bookmarkedItems: Set<String> = .init()
-    @State private var loadedBookmarks = false
+    @State private var bookmarkGeneration = UUID()
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
 
@@ -36,6 +36,10 @@ struct HomeBigScrollerView: View {
         for entry in entries {
             hasher.combine(entry.key)
             hasher.combine(entry.cover ?? "")
+            hasher.combine(entry.authors ?? [])
+            hasher.combine(entry.description ?? "")
+            hasher.combine(entry.tags ?? [])
+            hasher.combine(entry.contentRating)
             hasher.combine(titleStore.displayTitle(sourceKey: source.key, manga: entry))
             hasher.combine(titleStore.isTranslated(sourceKey: source.key, mangaKey: entry.key))
             hasher.combine(titleStore.isTranslating(sourceKey: source.key, mangaKey: entry.key))
@@ -191,7 +195,7 @@ struct HomeBigScrollerView: View {
                 .frame(height: carouselHeight) // todo: if accessible text sizes are enabled, this is wrong
                 // the carousel's layout is built once with its item
                 // height, so a new cover height needs a fresh one
-                .id(coverHeight)
+                .id(carouselHeight)
                 .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.listCoverHeight.key))) { _ in
                     coverHeight = CGFloat(AppSettings.appearance.listCoverHeight.get())
                 }
@@ -201,10 +205,8 @@ struct HomeBigScrollerView: View {
                 .onDisappear {
                     autoScrollPaused = true
                 }
-                .task {
-                    if !loadedBookmarks {
-                        await loadBookmarked()
-                    }
+                .task(id: bookmarkGeneration) {
+                    await loadBookmarked()
                 }
                 .task {
                     enqueueAutoTranslations()
@@ -215,20 +217,30 @@ struct HomeBigScrollerView: View {
                     // translating what is already on screen
                     enqueueAutoTranslations()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                    bookmarkGeneration = UUID()
+                    bookmarkedItems.insert(id.mangaKey)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                    bookmarkGeneration = UUID()
+                    bookmarkedItems.remove(id.mangaKey)
+                }
                 .onChange(of: entries) { _ in
-                    Task {
-                        if !loadedBookmarks {
-                            await loadBookmarked()
-                        }
-                    }
+                    bookmarkGeneration = UUID()
                 }
             }
         }
     }
 
     func loadBookmarked() async {
-        guard !entries.isEmpty else { return }
-        bookmarkedItems = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let generation = bookmarkGeneration
+        guard !entries.isEmpty else {
+            bookmarkedItems = []
+            return
+        }
+        let bookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries where CoreDataManager.shared.hasLibraryManga(
                 mangaId: entry.identifier,
@@ -238,7 +250,8 @@ struct HomeBigScrollerView: View {
             }
             return keys
         }
-        loadedBookmarks = true
+        guard !Task.isCancelled, bookmarkGeneration == generation else { return }
+        bookmarkedItems = bookmarks
     }
 
     private func enqueueAutoTranslations() {

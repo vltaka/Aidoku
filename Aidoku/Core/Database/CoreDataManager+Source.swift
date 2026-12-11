@@ -11,7 +11,7 @@ import AidokuRunner
 extension CoreDataManager {
     /// Remove all source objects.
     func clearSources(context: NSManagedObjectContext) {
-        clear(request: SourceObject.fetchRequest(), context: context)
+        _ = clear(request: SourceObject.fetchRequest(), context: context)
     }
 
     /// Gets all source objects.

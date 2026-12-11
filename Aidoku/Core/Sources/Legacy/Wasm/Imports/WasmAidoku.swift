@@ -33,11 +33,24 @@ extension WasmAidoku {
     ) -> Int32 {
         // swiftlint:disable:next line_length
         { id, idLen, coverUrl, coverUrlLen, title, titleLen, author, authorLen, artist, artistLen, description, descriptionLen, url, urlLen, tags, tagStrLens, tagCount, status, nsfw, viewer in
-            guard idLen > 0 else { return -1 }
+            guard idLen > 0, tagCount >= 0 else { return -1 }
             if let mangaId = self.globalStore.readString(offset: id, length: idLen) {
                 var tagList: [String] = []
-                let tagStrings: [Int32] = self.globalStore.readValues(offset: tags, length: tagCount) ?? []
-                let tagStringLengths: [Int32] = self.globalStore.readValues(offset: tagStrLens, length: tagCount) ?? []
+                let tagStrings: [Int32]
+                let tagStringLengths: [Int32]
+                if tagCount == 0 {
+                    tagStrings = []
+                    tagStringLengths = []
+                } else {
+                    guard
+                        let strings: [Int32] = self.globalStore.readValues(offset: tags, length: tagCount),
+                        let lengths: [Int32] = self.globalStore.readValues(offset: tagStrLens, length: tagCount),
+                        strings.count == Int(tagCount),
+                        lengths.count == Int(tagCount)
+                    else { return -1 }
+                    tagStrings = strings
+                    tagStringLengths = lengths
+                }
                 for i in 0..<Int(tagCount) {
                     if let str = self.globalStore.readString(offset: tagStrings[i], length: tagStringLengths[i]) {
                         tagList.append(str)

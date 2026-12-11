@@ -110,7 +110,7 @@ extension SettingSelectViewController {
         let cell = tableView.dequeueReusableCell(withIdentifier: "UITableViewCell", for: indexPath)
 
         if indexPath.row < item.values?.count ?? 0 {
-            cell.textLabel?.text = item.titles?[indexPath.row] ?? item.values?[indexPath.row]
+            cell.textLabel?.text = item.titles?[safe: indexPath.row] ?? item.values?[safe: indexPath.row]
             cell.accessoryType = .none
             if multi {
                 if indexes.contains(indexPath.row) {

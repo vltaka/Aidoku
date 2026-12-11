@@ -18,6 +18,10 @@ enum SourceLanguage {
         Set([multi] + Locale.preferredLanguages.map(normalized))
     }
 
+    static func matchesSelectedLanguage(_ languages: [String], selectedCodes: Set<String>) -> Bool {
+        languages.map(normalized).contains(where: selectedCodes.contains)
+    }
+
     static func compare(_ lhs: [String], _ rhs: [String]) -> ComparisonResult {
         compare(primaryCode(for: lhs), primaryCode(for: rhs))
     }

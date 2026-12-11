@@ -40,6 +40,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     private var currentPageIndex = 0
     private var currentCharacterOffset = 0  // Character offset for position restoration after repagination
     private var isLoadingChapter = false  // Prevent race conditions
+    private var chapterLoadGeneration = 0
     private var lastPaginationSize: CGSize = .zero  // Track size to avoid repagination loops
 
     /// Fixed text insets used by child page view controllers.
@@ -535,16 +536,36 @@ class ReaderPagedTextViewController: BaseObservingViewController {
 
     // MARK: - Chapter Loading
 
-    func loadChapter(_ chapter: AidokuRunner.Chapter, startPage: Int = 0) async {
+    func loadChapter(
+        _ chapter: AidokuRunner.Chapter,
+        startPage: Int = 0,
+        generation requestedGeneration: Int? = nil
+    ) async {
+        let generation: Int
+        if let requestedGeneration {
+            generation = requestedGeneration
+            guard generation == chapterLoadGeneration else { return }
+        } else {
+            chapterLoadGeneration += 1
+            generation = chapterLoadGeneration
+        }
         cancelProgressRestore()
         cachedTextPage = nil
         cachedText = nil
         isLoadingChapter = true
         hasPaginated = false
         self.chapter = chapter
+        defer {
+            if generation == chapterLoadGeneration {
+                isLoadingChapter = false
+            }
+        }
 
         await viewModel.loadPages(chapter: chapter)
-        guard self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else { return }
+        guard generation == chapterLoadGeneration,
+              self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else {
+            return
+        }
 
         guard !viewModel.pages.isEmpty else {
             isLoadingChapter = false
@@ -556,6 +577,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
         // controller handle the mode change.
         guard viewModel.pages.allSatisfy({ $0.isTextPage }) else {
             await MainActor.run {
+                guard generation == chapterLoadGeneration, self.chapter == chapter else { return }
                 delegate?.setPages(viewModel.pages)
                 isLoadingChapter = false
             }
@@ -563,6 +585,7 @@ class ReaderPagedTextViewController: BaseObservingViewController {
         }
 
         await MainActor.run {
+            guard generation == chapterLoadGeneration, self.chapter == chapter else { return }
             previousChapter = delegate?.getPreviousChapter()
             nextChapter = delegate?.getNextChapter()
 
@@ -601,14 +624,15 @@ extension ReaderPagedTextViewController: ReaderReaderDelegate {
     }
 
     func setChapter(_ chapter: AidokuRunner.Chapter, startPage: Int) {
+        // A duplicate request for the chapter already loading must not invalidate
+        // that load or paginate the view model's previous chapter pages.
+        if isLoadingChapter, self.chapter == chapter { return }
 
-        // Prevent reloading if we're already loading
-        if isLoadingChapter {
-            return
-        }
+        // A newer selection supersedes any chapter load or boundary preload.
+        chapterLoadGeneration += 1
+        cancelProgressRestore()
 
-        // Prevent reloading the same chapter if we already have paginated pages
-        if self.chapter?.key == chapter.key && !pages.isEmpty {
+        if !isLoadingChapter, hasPaginated, self.chapter == chapter, viewModel.chapter == chapter, !pages.isEmpty {
             if startPage > 0 && startPage <= pages.count {
                 move(toPage: startPage - 1, animated: false)
             }
@@ -617,7 +641,7 @@ extension ReaderPagedTextViewController: ReaderReaderDelegate {
 
         // Check if viewModel already has the page loaded (from ReaderViewController's initial load)
         // This prevents double-fetching the chapter
-        if !viewModel.pages.isEmpty, self.chapter == chapter {
+        if !viewModel.pages.isEmpty, self.chapter == chapter, viewModel.chapter == chapter {
             isLoadingChapter = true
             hasPaginated = false
             // Store the requested start page - repaginate will use this
@@ -629,55 +653,43 @@ extension ReaderPagedTextViewController: ReaderReaderDelegate {
             return
         }
 
+        let generation = chapterLoadGeneration
         Task {
-            await loadChapter(chapter, startPage: startPage)
+            await loadChapter(chapter, startPage: startPage, generation: generation)
         }
     }
 
     func loadPreviousChapter() {
-        guard let previousChapter else { return }
-        Task {
-            // Preload to check whether the chapter has text pages.
-            await viewModel.preload(chapter: previousChapter)
-            let preloaded = viewModel.preloadedPages
-            guard !preloaded.isEmpty else {
-                await MainActor.run { snapBackToTransitionPage() }
-                return
-            }
-            guard preloaded.allSatisfy({ $0.isTextPage }) else {
-                // Non-text chapter: hand off to the parent controller, which
-                // switches to the appropriate reader and reloads the chapter.
-                await MainActor.run {
-                    delegate?.setChapter(previousChapter)
-                    delegate?.setPages(preloaded)
-                }
-                return
-            }
-            delegate?.setChapter(previousChapter)
-            await loadChapter(previousChapter, startPage: Int.max)
-        }
+        guard let previousChapter, !isLoadingChapter else { return }
+        loadAdjacentChapter(previousChapter, startPage: Int.max)
     }
 
     func loadNextChapter() {
-        guard let nextChapter else { return }
+        guard let nextChapter, !isLoadingChapter else { return }
+        loadAdjacentChapter(nextChapter, startPage: 0)
+    }
+
+    private func loadAdjacentChapter(_ target: AidokuRunner.Chapter, startPage: Int) {
+        chapterLoadGeneration += 1
+        let generation = chapterLoadGeneration
+        cancelProgressRestore()
+        isLoadingChapter = true
         Task {
-            await viewModel.preload(chapter: nextChapter)
-            let preloaded = viewModel.preloadedPages
+            defer {
+                if generation == chapterLoadGeneration { isLoadingChapter = false }
+            }
+            let preloaded = await viewModel.preload(chapter: target)
+            guard generation == chapterLoadGeneration, !Task.isCancelled else { return }
             guard !preloaded.isEmpty else {
-                await MainActor.run { snapBackToTransitionPage() }
+                snapBackToTransitionPage()
                 return
             }
+            delegate?.setChapter(target)
             guard preloaded.allSatisfy({ $0.isTextPage }) else {
-                // Non-text chapter: hand off to the parent controller, which
-                // switches to the appropriate reader and reloads the chapter.
-                await MainActor.run {
-                    delegate?.setChapter(nextChapter)
-                    delegate?.setPages(preloaded)
-                }
+                delegate?.setPages(preloaded)
                 return
             }
-            delegate?.setChapter(nextChapter)
-            await loadChapter(nextChapter, startPage: 0)
+            await loadChapter(target, startPage: startPage, generation: generation)
         }
     }
 

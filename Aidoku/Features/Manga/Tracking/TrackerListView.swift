@@ -12,6 +12,7 @@ struct TrackerListView: View {
     let manga: AidokuRunner.Manga
 
     @State private var refresh = false
+    @State private var isLoading = true
     @State private var availableTrackers: [Tracker] = []
     @State private var trackItems: [TrackItem] = []
     @State private var trackerInfo: [String: TrackerInfo] = [:]
@@ -20,7 +21,7 @@ struct TrackerListView: View {
 
     var body: some View {
         VStack {
-            if availableTrackers.isEmpty {
+            if isLoading {
                 VStack {
                     ProgressView().progressViewStyle(.circular)
                 }
@@ -65,19 +66,23 @@ struct TrackerListView: View {
             }
         }
         .task {
+            isLoading = true
             var trackers: [Tracker] = []
             for tracker in TrackerManager.trackers {
                 let canRegister = tracker.canRegister(mangaId: manga.identifier)
                 if canRegister {
                     let info = try? await tracker.getTrackerInfo()
+                    guard !Task.isCancelled else { return }
                     guard let info else { continue }
                     trackers.append(tracker)
                     trackerInfo[tracker.id] = info
                 }
             }
+            guard !Task.isCancelled else { return }
             loadTrackItems()
             withAnimation {
                 availableTrackers = trackers
+                isLoading = false
             }
         }
     }

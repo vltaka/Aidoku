@@ -30,11 +30,17 @@ final class MangaBakaTracker: OAuthTracker {
             throw MangaBakaTrackerError.invalidId
         }
         // set status to reading if status doesn't already exist
-        let entry = try? await api.getLibraryEntry(seriesId: id)
-        if entry == nil {
+        let missingEntry: Bool
+        do {
+            _ = try await api.getLibraryEntry(seriesId: id)
+            missingEntry = false
+        } catch TrackingRequestError.httpStatus(404) {
+            missingEntry = true
+        }
+        if missingEntry {
             try await api.updateLibraryEntry(seriesId: id, create: true, data: .init(
                 state: highestChapterRead != nil ? .reading : .planToRead,
-                progressChapter: highestChapterRead.flatMap { Int(floor($0)) },
+                progressChapter: highestChapterRead.flatMap(TrackUpdate.chapterInteger),
                 startDate: earliestReadDate?.dateString(format: dateFormat)
             ))
         }
@@ -50,7 +56,7 @@ final class MangaBakaTracker: OAuthTracker {
             seriesId: nil,
             state: update.status.flatMap(MangaBakaLibraryState.init),
             rating: update.score,
-            progressChapter: update.lastReadChapter.flatMap { Int(floor($0)) },
+            progressChapter: update.lastReadChapter.flatMap(TrackUpdate.chapterInteger),
             progressVolume: update.lastReadVolume,
             startDate: update.startReadDate?.dateString(format: dateFormat),
             finishDate: update.finishReadDate?.dateString(format: dateFormat)
@@ -115,14 +121,10 @@ final class MangaBakaTracker: OAuthTracker {
 
     func handleAuthenticationCallback(url: URL) async {
         if let authCode = url.queryParameters?["code"] {
-            guard let oauth = await api.oauth.getAccessToken(
+            _ = await api.oauth.getAccessToken(
                 authCode: authCode,
                 redirectUri: "aidoku://\(callbackHost)"
-            ) else {
-                return
-            }
-            token = oauth.accessToken
-            UserDefaults.standard.set(try? JSONEncoder().encode(oauth), forKey: "Tracker.\(id).oauth")
+            )
         }
     }
 }

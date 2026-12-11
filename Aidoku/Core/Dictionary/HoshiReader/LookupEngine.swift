@@ -106,10 +106,17 @@ class LookupEngine {
             return body(Data())
         }
         let data = Data(bytesNoCopy: ptr, count: size, deallocator: .none)
-        return body(data)
+        return withExtendedLifetime(bundle) {
+            body(data)
+        }
     }
 
     func getMediaFile(dictName: String, mediaPath: String) -> Data {
-        withMediaFile(dictName: dictName, mediaPath: mediaPath) { Data($0) }
+        withMediaFile(dictName: dictName, mediaPath: mediaPath) { borrowedData in
+            borrowedData.withUnsafeBytes { bytes in
+                guard let baseAddress = bytes.baseAddress else { return Data() }
+                return Data(bytes: baseAddress, count: bytes.count)
+            }
+        }
     }
 }

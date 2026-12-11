@@ -37,6 +37,7 @@ class SourceTableViewCell: UITableViewCell {
     let getButton = GetButtonView()
 
     private var imageTask: ImageTask?
+    private var iconGeneration = UUID()
 
     var buttonTitle: String? {
         get {
@@ -158,7 +159,11 @@ class SourceTableViewCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         imageTask?.cancel()
+        imageTask = nil
+        iconGeneration = UUID()
         info = nil
+        section = nil
+        getButton.buttonState = .get
         iconView.image = UIImage(named: "MangaPlaceholder")
     }
 
@@ -174,8 +179,13 @@ class SourceTableViewCell: UITableViewCell {
     }
 
     func setSourceInfo(_ info: SourceInfo, section: BrowseViewController.Section) {
+        let sourceChanged = self.info?.sourceId != info.sourceId
+        let sectionChanged = self.section != section
         self.info = info
         self.section = section
+        if sourceChanged || sectionChanged {
+            getButton.buttonState = .get
+        }
 
         titleLabel.text = info.name
         versionLabel.text = "v" + String(info.version)
@@ -191,11 +201,14 @@ class SourceTableViewCell: UITableViewCell {
         selectionStyle = info.disabled || section == .updates ? .none : .default
 
         imageTask?.cancel()
+        let generation = UUID()
+        iconGeneration = generation
+        iconView.image = UIImage(named: "MangaPlaceholder")
 
         // load icon
         if let iconUrl = info.iconUrl {
             Task {
-                await loadIcon(url: iconUrl)
+                await loadIcon(url: iconUrl, generation: generation)
             }
         } else {
             switch info.sourceId {
@@ -208,12 +221,13 @@ class SourceTableViewCell: UITableViewCell {
                 case let x where x.hasPrefix(SuwayomiSourceRunner.sourceKeyPrefix):
                     iconView.image = UIImage.suwayomi
                 default:
-                    break
+                    iconView.image = UIImage(named: "MangaPlaceholder")
             }
         }
     }
 
-    private func loadIcon(url: URL) async {
+    private func loadIcon(url: URL, generation: UUID) async {
+        guard iconGeneration == generation else { return }
         let request = ImageRequest(
             url: url,
             processors: [DownsampleProcessor(width: bounds.width)]
@@ -225,6 +239,7 @@ class SourceTableViewCell: UITableViewCell {
             switch result {
                 case .success(let response):
                     Task { @MainActor in
+                        guard self.iconGeneration == generation else { return }
                         if wasCached {
                             self.iconView.image = response.image
                         } else {
@@ -234,7 +249,10 @@ class SourceTableViewCell: UITableViewCell {
                         }
                     }
                 case .failure:
-                    imageTask = nil
+                    Task { @MainActor in
+                        guard self.iconGeneration == generation else { return }
+                        self.imageTask = nil
+                    }
             }
         }
     }

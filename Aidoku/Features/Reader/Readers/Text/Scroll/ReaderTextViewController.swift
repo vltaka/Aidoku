@@ -13,7 +13,7 @@ class ReaderTextViewController: BaseViewController {
     let viewModel: ReaderTextViewModel
 
     var readingMode: ReadingMode = .rtl
-    var delegate: (any ReaderHoldingDelegate)?
+    weak var delegate: (any ReaderHoldingDelegate)?
 
     // MARK: - Multi-chapter section tracking for infinite scroll
 
@@ -38,12 +38,15 @@ class ReaderTextViewController: BaseViewController {
     private var nextChapter: AidokuRunner.Chapter?
 
     private var isLoadingChapter = false
+    private var chapterLoadGeneration = 0
+    private var scrollRestoreRevision = UUID()
     private var loadingNext = false
     private var loadingPrevious = false
     private var hasReachedEnd = false
 
     private var isSliding = false
     private var estimatedPageCount = 1
+    private var estimatedPageCountChapter: AidokuRunner.Chapter?
     private var pendingScrollRestore = false
     private var isReportingProgress = false
     private var lastReportedPage = 0
@@ -60,16 +63,13 @@ class ReaderTextViewController: BaseViewController {
 
     /// Load previously saved reading progress for a chapter.
     private func loadReadingProgress(for chapterKey: String) async -> CGFloat? {
-        await CoreDataManager.shared.container.performBackgroundTask { [weak self] context in
-            guard let self else { return nil }
-            let object = CoreDataManager.shared.getHistory(
-                chapterId: .init(
-                    sourceKey: self.viewModel.manga.sourceKey,
-                    mangaKey: self.viewModel.manga.key,
-                    chapterKey: chapterKey
-                ),
-                context: context
-            )
+        let identifier = ChapterIdentifier(
+            sourceKey: viewModel.manga.sourceKey,
+            mangaKey: viewModel.manga.key,
+            chapterKey: chapterKey
+        )
+        return await CoreDataManager.shared.container.performBackgroundTask { context in
+            let object = CoreDataManager.shared.getHistory(chapterId: identifier, context: context)
             return object?.scrollPosition.map { CGFloat($0.doubleValue) }
         }
     }
@@ -387,8 +387,10 @@ extension ReaderTextViewController {
 
         needsPageCountUpdate = false
         let newCount = max(1, Int(ceil(sectionHeight / screenHeight)))
-        if newCount != estimatedPageCount, let firstPage = section.pages.first {
+        guard let firstPage = section.pages.first else { return }
+        if newCount != estimatedPageCount || estimatedPageCountChapter != section.chapter {
             estimatedPageCount = newCount
+            estimatedPageCountChapter = section.chapter
             let virtualPages = Array(repeating: firstPage, count: newCount)
             delegate?.setPages(virtualPages)
         }
@@ -475,15 +477,25 @@ extension ReaderTextViewController {
     // MARK: - Initial Chapter Load
 
     func loadInitialChapter(_ chapter: AidokuRunner.Chapter, restorePosition: Bool = true) async {
+        chapterLoadGeneration += 1
+        let generation = chapterLoadGeneration
+        scrollRestoreRevision = UUID()
+        let restoreRevision = scrollRestoreRevision
+        pendingScrollRestore = false
         isLoadingChapter = true
+        defer {
+            if generation == chapterLoadGeneration { isLoadingChapter = false }
+        }
         hasReachedEnd = false
         self.chapter = chapter
 
         await viewModel.loadPages(chapter: chapter)
-        guard self.chapter == chapter, viewModel.chapter == chapter, !Task.isCancelled else { return }
+        guard generation == chapterLoadGeneration, self.chapter == chapter,
+              viewModel.chapter == chapter, !Task.isCancelled else { return }
         delegate?.setPages(viewModel.pages)
 
         await MainActor.run {
+            guard generation == chapterLoadGeneration, self.chapter == chapter else { return }
             previousChapter = delegate?.getPreviousChapter()
             nextChapter = delegate?.getNextChapter()
 
@@ -518,7 +530,14 @@ extension ReaderTextViewController {
                 pendingScrollRestore = true
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let savedProgress = await self.loadReadingProgress(for: chapter.key) {
+                    let progress = await self.loadReadingProgress(for: chapter.key)
+                    guard generation == self.chapterLoadGeneration,
+                          restoreRevision == self.scrollRestoreRevision,
+                          self.chapter == chapter,
+                          !self.sections.isEmpty, !Task.isCancelled else { return }
+                    defer { self.pendingScrollRestore = false }
+                    if let progress, progress.isFinite {
+                        let savedProgress = min(1, max(0, progress))
                         self.updateEstimatedPageCount()
                         let sectionHeight = self.sectionContentHeight(at: 0)
                         let screenHeight = self.scrollView.frame.size.height
@@ -536,7 +555,6 @@ extension ReaderTextViewController {
                             self.delegate?.setCurrentPage(currentPage, position: savedProgress)
                         }
                     }
-                    self.pendingScrollRestore = false
                 }
             } else {
                 scrollView.setContentOffset(.init(x: 0, y: prevHeight - safeTop), animated: false)
@@ -561,13 +579,15 @@ extension ReaderTextViewController {
     // MARK: - Infinite Scroll: Append Next Chapter
 
     private func appendNextChapter() {
-        guard let nextCh = nextChapter, !loadingNext else { return }
+        guard let nextCh = nextChapter, !loadingNext, !loadingPrevious, !isLoadingChapter,
+              !sections.contains(where: { $0.chapter == nextCh }) else { return }
+        let generation = chapterLoadGeneration
         loadingNext = true
 
         Task {
-            // Preload the next chapter's pages
-            await viewModel.preload(chapter: nextCh)
-            let newPages = viewModel.preloadedPages
+            defer { loadingNext = false }
+            let newPages = await viewModel.preload(chapter: nextCh)
+            guard generation == chapterLoadGeneration, !Task.isCancelled else { return }
             guard !newPages.isEmpty else {
                 loadingNext = false
                 return
@@ -577,6 +597,7 @@ extension ReaderTextViewController {
             // switches to the appropriate reader and reloads the chapter.
             guard newPages.allSatisfy({ $0.isTextPage }) else {
                 await MainActor.run {
+                    guard generation == chapterLoadGeneration else { return }
                     delegate?.setChapter(nextCh)
                     delegate?.setPages(newPages)
                 }
@@ -585,6 +606,7 @@ extension ReaderTextViewController {
             }
 
             await MainActor.run {
+                guard generation == chapterLoadGeneration else { return }
                 // Add an inline transition view after the last section
                 guard let lastSection = sections.last else {
                     loadingNext = false
@@ -617,14 +639,9 @@ extension ReaderTextViewController {
                     hostingControllers: newHCs
                 ))
 
-                // Update chapter navigation pointers
-                // Tell the delegate about the new chapter so it can update its internal state
-                delegate?.setChapter(nextCh)
-                nextChapter = delegate?.getNextChapter()
-                // Switch back to the original current chapter in the delegate
-                if let currentCh = chapter {
-                    delegate?.setChapter(currentCh)
-                }
+                // Update chapter navigation pointers without changing the
+                // parent's current reading chapter or session state.
+                nextChapter = delegate?.getNextChapter(after: nextCh)
 
                 // Update the bottom boundary transition view
                 updateBoundaryTransitionViews()
@@ -638,12 +655,15 @@ extension ReaderTextViewController {
     // MARK: - Infinite Scroll: Prepend Previous Chapter
 
     private func prependPreviousChapter() {
-        guard let prevCh = previousChapter, !loadingPrevious else { return }
+        guard let prevCh = previousChapter, !loadingPrevious, !loadingNext, !isLoadingChapter,
+              !sections.contains(where: { $0.chapter == prevCh }) else { return }
+        let generation = chapterLoadGeneration
         loadingPrevious = true
 
         Task {
-            await viewModel.preload(chapter: prevCh)
-            let newPages = viewModel.preloadedPages
+            defer { loadingPrevious = false }
+            let newPages = await viewModel.preload(chapter: prevCh)
+            guard generation == chapterLoadGeneration, !Task.isCancelled else { return }
             guard !newPages.isEmpty else {
                 loadingPrevious = false
                 return
@@ -653,6 +673,7 @@ extension ReaderTextViewController {
             // switches to the appropriate reader and reloads the chapter.
             guard newPages.allSatisfy({ $0.isTextPage }) else {
                 await MainActor.run {
+                    guard generation == chapterLoadGeneration else { return }
                     delegate?.setChapter(prevCh)
                     delegate?.setPages(newPages)
                 }
@@ -661,6 +682,7 @@ extension ReaderTextViewController {
             }
 
             await MainActor.run {
+                guard generation == chapterLoadGeneration else { return }
                 let screenHeight = transitionPageHeight
                 let oldContentHeight = scrollView.contentSize.height
                 let oldOffset = scrollView.contentOffset.y
@@ -699,12 +721,8 @@ extension ReaderTextViewController {
                 )
                 sections.insert(newSection, at: 0)
 
-                // Update chapter navigation pointers
-                delegate?.setChapter(prevCh)
-                previousChapter = delegate?.getPreviousChapter()
-                if let currentCh = chapter {
-                    delegate?.setChapter(currentCh)
-                }
+                // Update navigation without mutating the reader's current chapter.
+                previousChapter = delegate?.getPreviousChapter(before: prevCh)
 
                 updateBoundaryTransitionViews()
                 view.layoutIfNeeded()
@@ -727,13 +745,14 @@ extension ReaderTextViewController {
         let sectionChapter = sections[index].chapter
         guard sectionChapter != chapter else { return }
 
+        chapterLoadGeneration += 1
         chapter = sectionChapter
         delegate?.setChapter(sectionChapter)
 
-        // Refresh navigation pointers
-        previousChapter = delegate?.getPreviousChapter()
-        nextChapter = delegate?.getNextChapter()
-
+        // `previousChapter` and `nextChapter` describe the loaded window's
+        // boundaries, not the chapter currently under the viewport. Keep them
+        // unchanged while moving between already loaded sections; the append /
+        // prepend paths update the boundaries when the window itself changes.
         hasReachedEnd = false
         lastReportedPage = 0
 
@@ -792,6 +811,9 @@ extension ReaderTextViewController: ReaderReaderDelegate {
     }
 
     func sliderMoved(value: CGFloat) {
+        guard value.isFinite else { return }
+        scrollRestoreRevision = UUID()
+        pendingScrollRestore = false
         isSliding = true
 
         // Slider operates on the current chapter's section only
@@ -834,8 +856,13 @@ extension ReaderTextViewController: ReaderReaderDelegate {
 
 // MARK: - Scroll View Delegate
 extension ReaderTextViewController: UIScrollViewDelegate {
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        scrollRestoreRevision = UUID()
+        pendingScrollRestore = false
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isSliding, !pendingScrollRestore, !isReportingProgress else { return }
+        guard !isLoadingChapter, !isSliding, !pendingScrollRestore, !isReportingProgress else { return }
 
         // Detect if current chapter changed due to scrolling
         updateCurrentChapterFromScroll()

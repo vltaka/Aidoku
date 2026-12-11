@@ -27,9 +27,16 @@ actor LocalFileManager {
 
     private var suppressFileEvents = false
 
-    private init() {
-        Task {
-            await startFileSystemListener()
+    private let database: LocalFileDataManager
+    private let documentsDirectory: URL
+
+    init(database: LocalFileDataManager = .shared, documentsDirectory: URL? = nil, startListening: Bool = true) {
+        self.database = database
+        self.documentsDirectory = documentsDirectory ?? FileManager.default.documentDirectory
+        if startListening {
+            Task {
+                await startFileSystemListener()
+            }
         }
     }
 
@@ -85,7 +92,7 @@ extension LocalFileManager {
 
         // extract the first three images for preview
         let previewImages = pageEntries
-            .filter { LocalFileManager.allowedImageExtensions.contains($0.path.lowercased()) }
+            .filter { LocalFileManager.allowedImageExtensions.contains($0.path.pathExtension().lowercased()) }
             .prefix(3)
             .compactMap { entry -> PlatformImage? in
                 var imageData = Data()
@@ -122,10 +129,10 @@ extension LocalFileManager {
 extension LocalFileManager {
     // fetch pages for a chapter from file system
     func fetchPages(mangaId: String, chapterId: String) async -> [AidokuRunner.Page] {
-        guard let cbzPath = await LocalFileDataManager.shared.fetchChapterArchivePath(mangaId: mangaId, chapterId: chapterId)
+        guard let cbzPath = await database.fetchChapterArchivePath(mangaId: mangaId, chapterId: chapterId)
         else { return [] }
 
-        let documentsDir = FileManager.default.documentDirectory
+        let documentsDir = documentsDirectory
         let archiveURL = documentsDir.appendingPathComponent(cbzPath)
         return readPages(from: archiveURL)
     }
@@ -177,7 +184,7 @@ extension LocalFileManager {
                     .flatMap({ Int($0) }),
                 index > 0,
                 index <= pages.count
-            else { break }
+            else { continue }
 
             do {
                 var descriptionData = Data()
@@ -220,7 +227,7 @@ extension LocalFileManager {
         self.suppressFileEvents = true
         defer { self.suppressFileEvents = false }
 
-        let documentsDirectory = FileManager.default.documentDirectory
+        let documentsDirectory = self.documentsDirectory
 
         // ensure the file is one we can parse
         guard Self.allowedFileExtensions.contains(url.pathExtension.lowercased()) else {
@@ -292,7 +299,7 @@ extension LocalFileManager {
 
         // create new folder for the manga
         let fileManager = FileManager.default
-        let localFolder = fileManager.documentDirectory.appendingPathComponent("Local", isDirectory: true)
+        let localFolder = documentsDirectory.appendingPathComponent("Local", isDirectory: true)
         localFolder.createDirectory()
         let mangaFolder = localFolder.appendingPathComponent(resolvedMangaId, isDirectory: true)
         mangaFolder.createDirectory()
@@ -304,7 +311,7 @@ extension LocalFileManager {
             } else if let chapter = LocalFileNameParser.getMangaChapterNumber(from: url.lastPathComponent) {
                 chapter
             } else if let mangaId {
-                await LocalFileDataManager.shared.getNextChapterNumber(series: mangaId)
+                await database.getNextChapterNumber(series: mangaId)
             } else {
                 Float(1)
             }
@@ -371,7 +378,7 @@ extension LocalFileManager {
             }
         } else if mangaId == nil {
             // copy first page image to use as cover image
-            let firstImageEntry = pageEntries.first(where: { LocalFileManager.allowedImageExtensions.contains($0.path.lowercased()) })
+            let firstImageEntry = pageEntries.first(where: { LocalFileManager.allowedImageExtensions.contains($0.path.pathExtension().lowercased()) })
             if let firstImageEntry {
                 let coverExt = (firstImageEntry.path as NSString).pathExtension
                 let coverFileName = "cover.\(coverExt)"
@@ -393,11 +400,7 @@ extension LocalFileManager {
         }
 
         // create the objects in db
-        let hasMangaObject = if let mangaId {
-            await LocalFileDataManager.shared.hasSeries(id: mangaId)
-        } else {
-            false
-        }
+        let hasMangaObject = await database.hasSeries(id: resolvedMangaId)
         if !hasMangaObject {
             let cover = coverURL?.toAidokuImageUrl()?.absoluteString ?? {
                 // if no cover url, try finding one in the directory
@@ -409,14 +412,14 @@ extension LocalFileManager {
                 }
                 return nil
             }()
-            await LocalFileDataManager.shared.createManga(
+            guard await database.createManga(
                 url: mangaFolder,
                 id: resolvedMangaId,
                 title: mangaTitle,
                 cover: cover,
                 description: mangaDescription,
                 comicInfo: comicInfo
-            )
+            ) else { throw .databaseSaveFailed }
         }
 
         let title = if let chapterName {
@@ -425,7 +428,9 @@ extension LocalFileManager {
             url.deletingPathExtension().lastPathComponent
         }
 
-        await LocalFileDataManager.shared.createChapter(
+        // A scan/retry may revisit an archive after the manga commit succeeded.
+        if skipUpload, await database.hasArchive(mangaId: resolvedMangaId, url: destURL) { return }
+        guard await database.createChapter(
             mangaId: resolvedMangaId,
             url: destURL,
             id: UUID().uuidString,
@@ -433,40 +438,48 @@ extension LocalFileManager {
             volume: volume,
             chapter: chapter,
             comicInfo: comicInfo
-        )
+        ) else { throw .databaseSaveFailed }
     }
 }
 
 extension LocalFileManager {
     func setCover(for mangaKey: String, image: PlatformImage) async -> String? {
-        let mangaData = await LocalFileDataManager.shared.fetchLocalSeries(id: mangaKey)
-
-        // remove the cover image file if it exists
-        if let cover = mangaData?.cover, let url = URL(string: cover) {
-            let fileURL = url.toAidokuFileUrl() ?? url
-            if fileURL.isFileURL {
-                fileURL.removeItem()
-            }
-        }
-
-        // upload the new cover
         let fileManager = FileManager.default
-        let localFolder = fileManager.documentDirectory.appendingPathComponent("Local", isDirectory: true)
+        let localFolder = documentsDirectory.appendingPathComponent("Local", isDirectory: true)
         let mangaFolder = localFolder.appendingPathComponent(mangaKey, isDirectory: true)
-        let coverFileName = "cover.png"
-        let newCoverURL = mangaFolder.appendingPathComponent(coverFileName)
+        mangaFolder.createDirectory()
+
+        // Use a unique filename so a failed database save cannot overwrite
+        // the currently referenced cover on disk.
+        let newCoverURL = mangaFolder.appendingPathComponent("cover.\(UUID().uuidString).png")
+        guard let imageData = image.pngData(),
+              let coverUrl = newCoverURL.toAidokuImageUrl()?.absoluteString
+        else { return nil }
         do {
-            try image.pngData()?.write(to: newCoverURL)
+            try imageData.write(to: newCoverURL, options: .atomic)
         } catch {
             LogManager.logger.error("Failed to write cover image for manga \(mangaKey): \(error)")
             return nil
         }
 
-        // set cover image in coredata
-        return await CoreDataManager.shared.setCover(
+        let result = await CoreDataManager.shared.setCover(
             mangaId: .init(sourceKey: LocalSourceRunner.sourceKey, mangaKey: mangaKey),
-            coverUrl: newCoverURL.toAidokuImageUrl()?.absoluteString
+            coverUrl: coverUrl
         )
+        guard case let .saved(previousCover) = result else {
+            try? fileManager.removeItem(at: newCoverURL)
+            return nil
+        }
+
+        if let previousCover,
+           let previousURL = URL(string: previousCover)?.toAidokuFileUrl(),
+           previousURL.isFileURL,
+           previousURL.deletingLastPathComponent().standardizedFileURL == mangaFolder.standardizedFileURL,
+           previousURL.lastPathComponent.hasPrefix("cover."),
+           previousURL.standardizedFileURL != newCoverURL.standardizedFileURL {
+            try? fileManager.removeItem(at: previousURL)
+        }
+        return coverUrl
     }
 }
 
@@ -475,14 +488,14 @@ extension LocalFileManager {
     // remove all db objects and local files associated with a given mangaId
     func removeManga(with mangaId: String) async {
         // remove from db
-        let filePath = await LocalFileDataManager.shared.removeManga(with: mangaId)
+        let filePath = await database.removeManga(with: mangaId)
         guard let filePath else { return }
 
         // disable file listener while we make changes to the disk
         self.suppressFileEvents = true
         defer { self.suppressFileEvents = false }
 
-        let documentsDir = FileManager.default.documentDirectory
+        let documentsDir = documentsDirectory
         let fileURL = documentsDir.appendingPathComponent(filePath)
         if fileURL.exists {
             try? FileManager.default.removeItem(at: fileURL)
@@ -492,14 +505,14 @@ extension LocalFileManager {
     // remove a chapter from a given local manga
     func removeChapter(mangaId: String, chapterId: String) async {
         // remove from db
-        let filePath = await LocalFileDataManager.shared.removeChapter(mangaId: mangaId, chapterId: chapterId)
+        let filePath = await database.removeChapter(mangaId: mangaId, chapterId: chapterId)
 
         if let filePath {
             // disable file listener while we make changes to the disk
             self.suppressFileEvents = true
             defer { self.suppressFileEvents = false }
 
-            let documentsDir = FileManager.default.documentDirectory
+            let documentsDir = documentsDirectory
             let fileURL = documentsDir.append(path: filePath)
             if fileURL.exists {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -507,7 +520,7 @@ extension LocalFileManager {
         }
 
         // remove the manga entry once no chapters remain
-        if await LocalFileDataManager.shared.fetchChapters(mangaId: mangaId).isEmpty {
+        if await database.fetchChapters(mangaId: mangaId).isEmpty {
             await removeManga(with: mangaId)
         }
     }
@@ -518,7 +531,7 @@ extension LocalFileManager {
         self.suppressFileEvents = true
 
         let fileManager = FileManager.default
-        let documentsDir = fileManager.documentDirectory
+        let documentsDir = documentsDirectory
         let localFolder = documentsDir.appendingPathComponent("Local", isDirectory: true)
         do {
             try fileManager.removeItem(at: localFolder)
@@ -554,15 +567,14 @@ extension LocalFileManager {
         }
 
         scanTask = Task {
-            let fileManager = FileManager.default
-            let documentsDir = fileManager.documentDirectory
+            let documentsDir = documentsDirectory
             let localFolder = documentsDir.appendingPathComponent("Local", isDirectory: true)
             localFolder.createDirectory()
 
             // get all manga folders
             let mangaFolders = localFolder.contents.filter { $0.isDirectory }
 
-            let (toRemove, toAdd) = await LocalFileDataManager.shared.findMangaDiskChanges(mangaFolders: mangaFolders)
+            let (toRemove, toAdd) = await database.findMangaDiskChanges(mangaFolders: mangaFolders)
 
             // remove manga from db that no longer exist on disk
             for mangaId in toRemove {
@@ -596,7 +608,7 @@ extension LocalFileManager {
                     // add missing chapters
                     let cbzFileNames = Set(cbzFiles.map { $0.lastPathComponent })
 
-                    let dbChapterFileNames = await LocalFileDataManager.shared.removeMissingChapters(
+                    let dbChapterFileNames = await database.removeMissingChapters(
                         mangaId: mangaId,
                         availableChapters: cbzFileNames
                     )
@@ -624,7 +636,7 @@ extension LocalFileManager {
 extension LocalFileManager {
     // start listening for file system changes in the local folder
     func startFileSystemListener() {
-        let localFolder = FileManager.default.documentDirectory
+        let localFolder = documentsDirectory
             .appendingPathComponent("Local", isDirectory: true)
         localFolder.createDirectory()
 

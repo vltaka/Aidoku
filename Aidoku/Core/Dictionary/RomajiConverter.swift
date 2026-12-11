@@ -42,8 +42,12 @@ enum RomajiConverter {
 
         var results = Set<String>()
         var stack: [(index: String.Index, current: String)] = [(input.startIndex, "")]
+        // Ambiguous n/ny spellings can branch exponentially when a suffix has no
+        // conversion. Bound exploration as well as the number of completed results.
+        var remainingStates = 4096
 
-        while let state = stack.popLast(), results.count < 32 {
+        while let state = stack.popLast(), results.count < 32, remainingStates > 0 {
+            remainingStates -= 1
             guard state.index < input.endIndex else {
                 results.insert(state.current)
                 continue

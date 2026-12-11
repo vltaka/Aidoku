@@ -100,20 +100,7 @@ final class LegacySourceRunner: AidokuRunner.Runner {
 
     func getImageRequest(url: String, context _: AidokuRunner.PageContext?) async throws -> URLRequest {
         let sourceImageRequest = try await source.getImageRequest(url: url)
-        guard
-            let urlString = sourceImageRequest.url,
-            let url = URL(string: urlString)
-        else {
-            throw SourceError.missingResult
-        }
-        var request = URLRequest(url: url)
-        for (key, value) in sourceImageRequest.headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        if let body = sourceImageRequest.body {
-            request.httpBody = body
-        }
-        return request
+        return try sourceImageRequest.toURLRequest()
     }
 
     func handleDeepLink(url: String) async throws -> DeepLinkResult? {
@@ -127,5 +114,18 @@ final class LegacySourceRunner: AidokuRunner.Runner {
 
     func handleNotification(notification: String) async throws {
         await source.actor.handleNotification(notification: notification)
+    }
+}
+
+extension Source.ImageRequest {
+    func toURLRequest() throws -> URLRequest {
+        guard let url, let url = URL(string: url) else { throw SourceError.missingResult }
+        var request = URLRequest(url: url)
+        request.httpMethod = method?.stringValue ?? "GET"
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = body
+        return request
     }
 }

@@ -60,7 +60,7 @@ struct BackupChapter: Codable, Hashable {
         obj.dateUploaded = dateUploaded
         obj.thumbnail = thumbnail
         obj.locked = locked ?? false
-        obj.sourceOrder = Int16(sourceOrder)
+        obj.sourceOrder = Int16(clamping: sourceOrder)
         return obj
     }
 }

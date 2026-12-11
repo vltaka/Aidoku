@@ -28,13 +28,14 @@ final class KomgaTracker: EnhancedTracker, PageTracker {
 
         let (sourceKey, seriesId) = try getIdParts(from: trackId)
 
-        let state = try? await api.getState(sourceKey: sourceKey, seriesId: seriesId)
-        if state?.lastReadVolume == nil || highestChapterRead > state?.lastReadChapter ?? 0 {
-            let useChapters = await api.shouldUseChapters(mangaId: .init(sourceKey: sourceKey, mangaKey: seriesId))
+        let state = try await api.getState(sourceKey: sourceKey, seriesId: seriesId)
+        let useChapters = await api.shouldUseChapters(mangaId: .init(sourceKey: sourceKey, mangaKey: seriesId))
+        let remoteProgress = useChapters ? state?.lastReadChapter : state?.lastReadVolume.map(Float.init)
+        if highestChapterRead > (remoteProgress ?? 0) {
             let update: TrackUpdate = if useChapters {
                 .init(lastReadChapter: highestChapterRead)
             } else {
-                .init(lastReadVolume: Int(floor(highestChapterRead)))
+                .init(lastReadVolume: TrackUpdate.chapterInteger(highestChapterRead))
             }
             try await api.update(
                 sourceKey: sourceKey,
@@ -100,27 +101,11 @@ final class KomgaTracker: EnhancedTracker, PageTracker {
         fatalError("logout not implemented for komga tracker")
     }
 
-    func removeTrackItems(sourceKey: String) async {
-        await CoreDataManager.shared.container.performBackgroundTask { context in
-            let request = TrackObject.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "trackerId == %@", self.id
-            )
-            do {
-                let items = try? context.fetch(request)
-                guard let items else { return }
-                for item in items {
-                    guard let id = item.id else { continue }
-                    let (itemSourceKey, _) = try self.getIdParts(from: id)
-                    if itemSourceKey == sourceKey {
-                        context.delete(item)
-                    }
-                }
-                try context.save()
-            } catch {
-                LogManager.logger.error("Error removing komga track items: \(error)")
-            }
+    func removeTrackItems(sourceKey: String) async throws {
+        let result: Result<Void, Error> = await CoreDataManager.shared.container.performBackgroundTask { context in
+            Result { try EnhancedTrackingStore.removeTrackItems(trackerId: self.id, sourceKey: sourceKey, context: context) }
         }
+        try result.get()
     }
 }
 

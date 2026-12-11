@@ -30,7 +30,9 @@ class MangaListSelectionHeader: UICollectionReusableView {
             updateMenu()
         }
     }
-    var selectedOption: Int = 0
+    var selectedOption: Int = 0 {
+        didSet { updateMenu() }
+    }
     var lockedOptions: [Int] = [] {
         didSet {
             updateMenu()
@@ -90,23 +92,18 @@ class MangaListSelectionHeader: UICollectionReusableView {
                     title: option,
                     image: lockedOptions.contains(i) ? UIImage(systemName: "lock.fill") : nil,
                     state: selectedOption == i ? .on : .off
-                ) { _ in
-                    self.setSelectedOption(i)
+                ) { [weak self] _ in
+                    self?.setSelectedOption(i)
                 }
             )
         }
         let menu = UIMenu(title: "", image: nil, identifier: nil, options: [], children: children)
         menuButton.menu = menu
-        if options.count > selectedOption {
-            menuButton.setTitle(options[selectedOption], for: .normal)
-        } else {
-            menuButton.setTitle("", for: .normal)
-        }
+        menuButton.setTitle(options[safe: selectedOption] ?? "", for: .normal)
     }
 
     func setSelectedOption(_ option: Int) {
         selectedOption = option
-        updateMenu()
         delegate?.optionSelected(selectedOption)
     }
 }

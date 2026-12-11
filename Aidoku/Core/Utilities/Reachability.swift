@@ -24,7 +24,7 @@ actor Reachability {
     nonisolated static func getConnectionType() -> NetworkDataType {
         guard let reachability = SCNetworkReachabilityCreateWithName(
             kCFAllocatorDefault,
-            "www.apple.com/library/test/success.html"
+            "www.apple.com"
         ) else {
             return .none
         }
@@ -49,7 +49,9 @@ actor Reachability {
 
         monitor.pathUpdateHandler = { path in
             let connectionType: NetworkDataType
-            if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
+            if path.status != .satisfied {
+                connectionType = .none
+            } else if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
                 connectionType = .wifi
             } else if path.usesInterfaceType(.cellular) {
                 connectionType = .cellular

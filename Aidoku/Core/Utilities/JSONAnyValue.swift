@@ -73,13 +73,9 @@ extension JSONAnyValue: Codable {
             type = .int
             intValue = int
             doubleValue = Double(int)
-        } else if let float = try? container.decode(Float.self) {
-            type = .double
-            intValue = Int(float)
-            doubleValue = Double(float)
         } else if let double = try? container.decode(Double.self) {
             type = .double
-            intValue = Int(double)
+            intValue = Int(exactly: double.rounded(.towardZero))
             doubleValue = double
         } else if let string = try? container.decode(String.self) {
             type = .string
@@ -101,7 +97,7 @@ extension JSONAnyValue: Codable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         switch type {
-            case .null: break
+            case .null: try container.encodeNil()
             case .int: try container.encode(intValue)
             case .string: try container.encode(stringValue)
             case .bool: try container.encode(boolValue)
@@ -132,7 +128,7 @@ extension JSONAnyValue {
     }
 
     static func double(_ value: Double) -> JSONAnyValue {
-        .init(type: .double, intValue: Int(value), doubleValue: value)
+        .init(type: .double, intValue: Int(exactly: value.rounded(.towardZero)), doubleValue: value)
     }
 
     static func bool(_ value: Bool) -> JSONAnyValue {

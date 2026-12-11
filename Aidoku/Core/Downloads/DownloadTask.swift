@@ -27,6 +27,7 @@ actor DownloadTask: Identifiable {
 
     private let cache: DownloadCache
     private var downloads: [Download]
+    private var cancelledEntryIDs: Set<UUID> = []
     private weak var delegate: DownloadTaskDelegate?
 
     private var currentPage: Int = 0
@@ -42,11 +43,13 @@ actor DownloadTask: Identifiable {
 
     private func finishStopping() {
         stoppingCount -= 1
-        if stoppingCount == 0, resumePending, running {
-            resumePending = false
-            running = false
-            resume()
-        }
+        guard stoppingCount == 0, resumePending else { return }
+        // A resume request may have arrived while the old worker was being
+        // awaited. Clear the running marker before calling resume(), otherwise
+        // resume() returns early and no replacement worker is created.
+        resumePending = false
+        running = false
+        resume()
     }
 
     private static let maxConcurrentPageTasks = 5
@@ -57,6 +60,7 @@ actor DownloadTask: Identifiable {
 
     enum DownloadError: Error {
         case pageProcessorFailed
+        case metadataWriteFailed
     }
 
     init(id: String, cache: DownloadCache, downloads: [Download]) {
@@ -102,6 +106,8 @@ actor DownloadTask: Identifiable {
     }
 
     func cancel(manga: MangaIdentifier? = nil, chapter: ChapterIdentifier? = nil) async {
+        if let chapter, !downloads.contains(where: { $0.chapterIdentifier == chapter }) { return }
+        if chapter == nil, let manga, !downloads.contains(where: { $0.mangaIdentifier == manga }) { return }
         stoppingCount += 1
         defer { finishStopping() }
         let revision = UUID()
@@ -137,10 +143,10 @@ actor DownloadTask: Identifiable {
                 downloads[i].status = .cancelled
                 cancelled.append(downloads[i])
             }
+            downloads.removeAll { $0.mangaIdentifier == manga }
             for download in cancelled {
                 await delegate?.downloadCancelled(download: download)
             }
-            downloads.removeAll { $0.mangaIdentifier == manga }
             await cancelledWorker?.value
             cache.directory(for: manga)
                 .contentsIncludingHidden
@@ -180,7 +186,20 @@ actor DownloadTask: Identifiable {
         }
     }
 
+    // A queue cancellation can overtake the cross-actor add. Remember that
+    // entry even when it has not reached this worker yet.
+    func cancel(download: Download) async {
+        guard downloads.contains(where: {
+            $0.chapterIdentifier == download.chapterIdentifier && $0.queueEntryID == download.queueEntryID
+        }) else {
+            if let entryID = download.queueEntryID { cancelledEntryIDs.insert(entryID) }
+            return
+        }
+        await cancel(chapter: download.chapterIdentifier)
+    }
+
     func add(download: Download) {
+        if let entryID = download.queueEntryID, cancelledEntryIDs.remove(entryID) != nil { return }
         guard !downloads.contains(where: { $0 == download }) else { return }
         downloads.append(download)
     }
@@ -553,8 +572,13 @@ extension DownloadTask {
         } else {
             var finalizeSucceeded = false
             do {
-                // Save chapter metadata after successful download
-                await DownloadManager.shared.saveChapterMetadata(manga: download.manga, chapter: download.chapter, to: tmpDirectory)
+                guard await DownloadManager.shared.saveChapterMetadata(
+                    manga: download.manga,
+                    chapter: download.chapter,
+                    to: tmpDirectory
+                ) else {
+                    throw DownloadError.metadataWriteFailed
+                }
 
                 guard running, !Task.isCancelled, downloads.first == download else { return }
                 let directory = cache.directory(for: download.chapterIdentifier)

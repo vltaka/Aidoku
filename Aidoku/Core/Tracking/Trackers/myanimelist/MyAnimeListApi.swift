@@ -14,64 +14,59 @@ actor MyAnimeListApi {
     let baseApiUrl = "https://api.myanimelist.net/v2"
 
     // Registered under Skitty's MAL account
-    nonisolated let oauth = OAuthClient(
-        id: "myanimelist",
-        clientId: "50cc1b37e2af29f668b087485ba46a46",
-        baseUrl: "https://myanimelist.net/v1/oauth2",
-        challengeMethod: .plain
-    )
+    nonisolated let oauth: OAuthClient
+    private let session: URLSession
+
+    init(session: URLSession = .shared, oauth: OAuthClient? = nil) {
+        self.session = session
+        self.oauth = oauth ?? OAuthClient(
+            id: "myanimelist",
+            clientId: "50cc1b37e2af29f668b087485ba46a46",
+            baseUrl: "https://myanimelist.net/v1/oauth2",
+            challengeMethod: .plain
+        )
+    }
 
     private func requestData(url: URL) async throws -> Data {
         try await requestData(urlRequest: oauth.authorizedRequest(for: url))
     }
 
-    func refreshAccessToken() async -> OAuthResponse? {
-        guard let refreshToken = await oauth.tokens?.refreshToken else { return nil }
-
-        guard let url = URL(string: oauth.baseUrl + "/token") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = [
-            "client_id": oauth.clientId,
-            "refresh_token": refreshToken,
-            "grant_type": "refresh_token"
-        ].percentEncoded()
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+    private func refreshAccessToken(generation: UUID, authorization: String?) async -> OAuthResponse? {
+        await oauth.refreshTokens(
+            session: session,
+            rejectedAuthorization: authorization,
+            generation: generation
+        )
     }
 
     private func requestData(urlRequest: URLRequest) async throws -> Data {
-        var (data, response) = try await URLSession.shared.data(for: urlRequest)
+        let generation = try await oauth.generation(for: urlRequest)
+        var (data, response) = try await session.data(for: urlRequest)
+        try await oauth.validateSession(generation)
         let statusCode = (response as? HTTPURLResponse)?.statusCode
 
-        if await oauth.tokens == nil {
-            await oauth.loadTokens()
-        }
-
-        let tokenExpired = await oauth.tokens?.expired == true
-
         // check if token expired
-        if statusCode == 400 || statusCode == 401 || statusCode == 403 || tokenExpired {
+        if statusCode == 400 || statusCode == 401 || statusCode == 403 {
             // ensure we have a refresh token, otherwise we need to fully re-auth
             let reloginNeeded = await oauth.checkIfReloginNeeded(trackerName: "MyAnimeList")
             guard !reloginNeeded else {
+                try TrackingRequestError.validate(response)
                 return data
             }
 
-            // refresh access token
-            if await refreshAccessToken() != nil {
-                // try request again with refreshed token
-                let newAuthorization = await oauth.authorizedRequest(for: URL(string: oauth.baseUrl + "/token")!)
-                    .value(forHTTPHeaderField: "Authorization")
-                if let newAuthorization {
-                    var newRequest = urlRequest
-                    newRequest.setValue(newAuthorization, forHTTPHeaderField: "Authorization")
-                    (data, _) = try await URLSession.shared.data(for: newRequest)
-                }
+            if let refreshed = await refreshAccessToken(
+                generation: generation,
+                authorization: urlRequest.value(forHTTPHeaderField: "Authorization")
+            ), let accessToken = refreshed.accessToken {
+                try await oauth.validateSession(generation)
+                var retryRequest = urlRequest
+                retryRequest.setValue("\(refreshed.tokenType ?? "Bearer") \(accessToken)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await session.data(for: retryRequest)
             }
         }
 
+        try await oauth.validateSession(generation)
+        try TrackingRequestError.validate(response)
         return data
     }
 
@@ -107,20 +102,20 @@ extension MyAnimeListApi {
         return try? await self.request(url: url)
     }
 
-    func getMangaStatus(id: Int) async -> MyAnimeListMangaStatus? {
+    func getMangaStatus(id: Int) async throws -> MyAnimeListMangaStatus? {
         guard var url = URL(string: baseApiUrl + "/manga/\(id)") else { return nil }
         url.queryParameters = [
             "fields": "my_list_status"
         ]
-        return (try? await self.request(url: url) as MyAnimeListManga)?.myListStatus
+        return (try await self.request(url: url) as MyAnimeListManga).myListStatus
     }
 
-    func updateMangaStatus(id: Int, status: MyAnimeListMangaStatus) async {
+    func updateMangaStatus(id: Int, status: MyAnimeListMangaStatus) async throws {
         guard let url = URL(string: baseApiUrl + "/manga/\(id)/my_list_status") else { return }
         var request = await oauth.authorizedRequest(for: url)
         request.httpMethod = "PATCH"
         request.httpBody = status.percentEncoded()
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        _ = try? await self.requestData(urlRequest: request)
+        _ = try await self.requestData(urlRequest: request)
     }
 }

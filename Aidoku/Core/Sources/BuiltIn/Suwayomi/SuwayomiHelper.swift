@@ -96,7 +96,7 @@ struct SuwayomiHelper: Sendable {
         var components = URLComponents()
         components.queryItems = [
             URLQueryItem(name: "user", value: username),
-            URLQueryItem(name: "pass", value: password)
+            URLQueryItem(name: "password", value: password)
         ]
 
         var request = URLRequest(url: loginUrl)

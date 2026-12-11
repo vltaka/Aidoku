@@ -34,7 +34,7 @@ actor KavitaApi {
             }
         }
 
-        let latestChapter: KavitaVolume.Chapter? = try? await helper.request(path: "api/Tachiyomi/latest-chapter?seriesId=\(seriesId)")
+        let latestChapter: KavitaVolume.Chapter? = try await helper.request(path: "api/Tachiyomi/latest-chapter?seriesId=\(seriesId)")
 
         return .init(
             lastReadChapter: latestChapter.flatMap { chapter -> Float? in
@@ -77,11 +77,7 @@ actor KavitaApi {
         }
         let response: Response = try await helper.request(path: "api/reader/chapter-info?chapterId=\(chapterId)")
 
-        let pageNum = if progress.completed {
-            response.pages + 1
-        } else {
-            progress.page
-        }
+        let pageIndex = progress.completed ? max(response.pages, 0) : (progress.page > 0 ? progress.page - 1 : 0)
 
         struct Payload: Encodable {
             let libraryId: Int
@@ -95,15 +91,42 @@ actor KavitaApi {
             seriesId: seriesId,
             volumeId: response.volumeId,
             chapterId: chapterId,
-            pageNum: pageNum - 1
+            pageNum: pageIndex
         )
 
-        // newer versions return an empty response instead of a bool, so we ignore the thrown error
-        let _: Bool? = try? await helper.request(
-            path: "api/reader/progress",
-            method: .POST,
-            body: JSONEncoder().encode(payload)
-        )
+        // Empty successful responses are valid, but transport and HTTP failures
+        // must propagate so the pending page update remains retryable.
+        let body = try JSONEncoder().encode(payload)
+        let servers = [try helper.getConfiguredServer()] + helper.getMirrors()
+        var networkError: Error = TrackingRequestError.invalidResponse
+        for server in servers {
+            guard let url = URL(string: "api/reader/progress", relativeTo: server) else { continue }
+            var request = URLRequest(url: url)
+            if servers.count > 1 { request.timeoutInterval = 5 }
+            guard helper.authorize(request: &request) else { throw KavitaTrackerError.notLoggedIn }
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let response: URLResponse
+            do {
+                let (_, receivedResponse) = try await URLSession.shared.data(for: request)
+                response = receivedResponse
+            } catch {
+                if Task.isCancelled { throw error }
+                networkError = error
+                continue
+            }
+            if (response as? HTTPURLResponse)?.statusCode == 401, try await helper.refreshToken() {
+                guard helper.authorize(request: &request) else { throw KavitaTrackerError.notLoggedIn }
+                let (_, retryResponse) = try await URLSession.shared.data(for: request)
+                try TrackingRequestError.validate(retryResponse)
+            } else {
+                try TrackingRequestError.validate(response)
+            }
+            return
+        }
+        throw networkError
     }
 
     func getSeriesReadProgress(sourceKey: String, seriesId: String) async throws -> [String: ChapterReadProgress] {
@@ -121,7 +144,7 @@ actor KavitaApi {
                 }
                 progressMap["\(chapter.id)"] = .init(
                     completed: completed,
-                    page: chapter.pagesRead + 1,
+                    page: chapter.pagesRead == Int.max ? Int.max : chapter.pagesRead + 1,
                     date: chapter.lastReadingProgressUtc
                 )
             }

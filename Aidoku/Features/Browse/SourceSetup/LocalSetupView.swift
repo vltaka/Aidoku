@@ -9,6 +9,8 @@ import SwiftUI
 
 struct LocalSetupView: View {
     @EnvironmentObject private var path: NavigationCoordinator
+    @State private var isSubmitting = false
+    @State private var showCreationFailedAlert = false
 
     var body: some View {
         List {
@@ -28,6 +30,7 @@ struct LocalSetupView: View {
                             await submit()
                         }
                     }
+                    .disabled(isSubmitting)
                 } else {
                     Button {
                         Task {
@@ -36,8 +39,12 @@ struct LocalSetupView: View {
                     } label: {
                         Text(NSLocalizedString("ADD")).bold()
                     }
+                    .disabled(isSubmitting)
                 }
             }
+        }
+        .alert(NSLocalizedString("UNKNOWN_ERROR"), isPresented: $showCreationFailedAlert) {
+            Button(NSLocalizedString("OK"), role: .cancel) {}
         }
         .navigationTitle(NSLocalizedString("LOCAL_FILES_SETUP"))
         .navigationBarTitleDisplayMode(.inline)
@@ -68,7 +75,14 @@ struct LocalSetupView: View {
     }
 
     func submit() async {
-        await SourceManager.shared.createCustomSource(.local)
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        guard await SourceManager.shared.createCustomSource(.local) != nil else {
+            showCreationFailedAlert = true
+            return
+        }
 
         path.dismiss()
     }

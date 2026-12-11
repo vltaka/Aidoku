@@ -7,10 +7,50 @@
 
 import CoreData
 
+struct MangaUpdatesCursor: Sendable {
+    let date: Date?
+    let sourceId: String?
+    let mangaId: String?
+    let chapterId: String?
+
+    init(_ update: MangaUpdateObject) {
+        date = update.date
+        sourceId = update.sourceId
+        mangaId = update.mangaId
+        chapterId = update.chapterId
+    }
+
+    /// Match the same lexicographic order as the fetch, including legacy nil fields.
+    var followingPredicate: NSPredicate {
+        let keys = ["date", "sourceId", "mangaId", "chapterId"]
+        let values: [Any?] = [date, sourceId, mangaId, chapterId]
+        var prefix: [NSPredicate] = []
+        var alternatives: [NSPredicate] = []
+        for (index, key) in keys.enumerated() {
+            let following: NSPredicate
+            if let value = values[index] {
+                let comparison = NSPredicate(format: index == 0 ? "%K < %@" : "%K > %@", argumentArray: [key, value])
+                following = index == 0
+                    ? NSCompoundPredicate(orPredicateWithSubpredicates: [comparison, NSPredicate(format: "%K == nil", key)])
+                    : comparison
+                alternatives.append(NSCompoundPredicate(andPredicateWithSubpredicates: prefix + [following]))
+                prefix.append(NSPredicate(format: "%K == %@", argumentArray: [key, value]))
+            } else {
+                if index != 0 {
+                    following = NSPredicate(format: "%K != nil", key)
+                    alternatives.append(NSCompoundPredicate(andPredicateWithSubpredicates: prefix + [following]))
+                }
+                prefix.append(NSPredicate(format: "%K == nil", key))
+            }
+        }
+        return NSCompoundPredicate(orPredicateWithSubpredicates: alternatives)
+    }
+}
+
 extension CoreDataManager {
     /// Remove all update objects.
     func clearUpdates(context: NSManagedObjectContext) {
-        clear(request: MangaUpdateObject.fetchRequest(), context: context)
+        _ = clear(request: MangaUpdateObject.fetchRequest(), context: context)
     }
 
     /// Gets all update objects.
@@ -33,12 +73,21 @@ extension CoreDataManager {
     }
 
     /// Gets sorted manga update objects.
-    func getRecentMangaUpdates(limit: Int, offset: Int, context: NSManagedObjectContext) -> [MangaUpdateObject] {
+    func getRecentMangaUpdates(
+        limit: Int,
+        after cursor: MangaUpdatesCursor? = nil,
+        context: NSManagedObjectContext
+    ) throws -> [MangaUpdateObject] {
         let request = MangaUpdateObject.fetchRequest()
-        request.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
-        request.fetchLimit = limit
-        request.fetchOffset = offset
-        return (try? context.fetch(request)) ?? []
+        request.sortDescriptors = [
+            NSSortDescriptor(key: "date", ascending: false),
+            NSSortDescriptor(key: "sourceId", ascending: true),
+            NSSortDescriptor(key: "mangaId", ascending: true),
+            NSSortDescriptor(key: "chapterId", ascending: true)
+        ]
+        request.fetchLimit = max(1, limit)
+        request.predicate = cursor?.followingPredicate
+        return try context.fetch(request)
     }
 
     func hasMangaUpdate(
@@ -79,7 +128,8 @@ extension CoreDataManager {
     func removeMangaUpdates(
         updates: [ChapterIdentifier],
         context: NSManagedObjectContext
-    ) {
+    ) throws {
+        guard !updates.isEmpty else { return }
         let request = MangaUpdateObject.fetchRequest()
 
         var predicates: [NSPredicate] = []
@@ -91,10 +141,8 @@ extension CoreDataManager {
         }
         request.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
 
-        if let fetchedUpdates = try? context.fetch(request) {
-            for update in fetchedUpdates {
-                context.delete(update)
-            }
+        for update in try context.fetch(request) {
+            context.delete(update)
         }
     }
 
@@ -128,6 +176,7 @@ extension CoreDataManager {
             try context.save()
             return unviewedUpdates
         } catch {
+            context.rollback()
             LogManager.logger.error("CoreDataManager.setMangaUpdatesViewed: \(error.localizedDescription)")
             return []
         }

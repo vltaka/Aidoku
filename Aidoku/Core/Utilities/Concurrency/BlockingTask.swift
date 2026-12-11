@@ -8,42 +8,42 @@
 import Foundation
 
 final class BlockingTask<T>: @unchecked Sendable {
-    let semaphore = DispatchSemaphore(value: 0)
+    private let completion = DispatchGroup()
     private var result: T?
 
     init(block: @escaping @Sendable () async -> T) {
+        completion.enter()
         Task {
             result = await block()
-            semaphore.signal()
+            completion.leave()
         }
     }
 
     func get() -> T {
-        if let result { return result }
-        semaphore.wait()
+        completion.wait()
         return result!
     }
 }
 
 final class BlockingThrowingTask<T>: @unchecked Sendable {
-    let semaphore = DispatchSemaphore(value: 0)
+    private let completion = DispatchGroup()
     private var result: T?
     private var error: Error?
 
     init(block: @escaping @Sendable () async throws -> T) {
+        completion.enter()
         Task {
             do {
                 result = try await block()
             } catch {
                 self.error = error
             }
-            semaphore.signal()
+            completion.leave()
         }
     }
 
     func get() throws -> T {
-        if let result { return result }
-        semaphore.wait()
+        completion.wait()
         if let error {
             throw error
         }

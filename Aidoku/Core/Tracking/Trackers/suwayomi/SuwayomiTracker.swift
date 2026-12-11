@@ -25,7 +25,7 @@ final class SuwayomiTracker: EnhancedTracker, PageTracker {
         guard let highestChapterRead else { return nil }
         let (sourceKey, seriesId) = try getIdParts(from: trackId)
 
-        let state = try? await api.getState(sourceKey: sourceKey, seriesId: seriesId)
+        let state = try await api.getState(sourceKey: sourceKey, seriesId: seriesId)
         if state?.lastReadChapter == nil || highestChapterRead > state?.lastReadChapter ?? 0 {
             try await api.update(
                 sourceKey: sourceKey,
@@ -97,28 +97,11 @@ final class SuwayomiTracker: EnhancedTracker, PageTracker {
         fatalError("logout not implemented for suwayomi tracker")
     }
 
-    func removeTrackItems(sourceKey: String) async {
-        await CoreDataManager.shared.container.performBackgroundTask { context in
-            let request = TrackObject.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "trackerId == %@",
-                self.id
-            )
-            do {
-                let items = try? context.fetch(request)
-                guard let items else { return }
-                for item in items {
-                    guard let id = item.id else { continue }
-                    let (itemSourceKey, _) = try self.getIdParts(from: id)
-                    if itemSourceKey == sourceKey {
-                        context.delete(item)
-                    }
-                }
-                try context.save()
-            } catch {
-                LogManager.logger.error("Error removing suwayomi track items: \(error)")
-            }
+    func removeTrackItems(sourceKey: String) async throws {
+        let result: Result<Void, Error> = await CoreDataManager.shared.container.performBackgroundTask { context in
+            Result { try EnhancedTrackingStore.removeTrackItems(trackerId: self.id, sourceKey: sourceKey, context: context) }
         }
+        try result.get()
     }
 }
 

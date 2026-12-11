@@ -61,7 +61,7 @@ struct DownloadsView: View {
                         .listRowBackground(Color.clear)
                 }
             } else {
-                ForEach(viewModel.groupedManga, id: \.source) { group in
+                ForEach(viewModel.groupedManga, id: \.sourceId) { group in
                     Section(header: Text(group.source)) {
                         ForEach(group.manga) { manga in
                             NavigationLink(destination: DownloadedMangaView(manga: manga).environmentObject(path)) {

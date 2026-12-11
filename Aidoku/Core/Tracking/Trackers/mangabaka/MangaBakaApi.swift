@@ -11,64 +11,59 @@ actor MangaBakaApi {
     let baseApiUrl = URL(string: "https://api.mangabaka.org")!
 
     // registered under skitty's MangaBaka account
-    nonisolated let oauth = OAuthClient(
-        id: "mangabaka",
-        clientId: "rhqyADkXfqdmFVZcslegTvgLvLeOpFdz",
-        baseUrl: "https://mangabaka.org/auth/oauth2",
-        challengeMethod: .s256
-    )
+    nonisolated let oauth: OAuthClient
+    private let session: URLSession
+
+    init(session: URLSession = .shared, oauth: OAuthClient? = nil) {
+        self.session = session
+        self.oauth = oauth ?? OAuthClient(
+            id: "mangabaka",
+            clientId: "rhqyADkXfqdmFVZcslegTvgLvLeOpFdz",
+            baseUrl: "https://mangabaka.org/auth/oauth2",
+            challengeMethod: .s256
+        )
+    }
 
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    private func refreshAccessToken() async -> OAuthResponse? {
-        guard let refreshToken = await oauth.tokens?.refreshToken else { return nil }
-
-        guard let url = URL(string: oauth.baseUrl + "/token") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = [
-            "client_id": oauth.clientId,
-            "refresh_token": refreshToken,
-            "grant_type": "refresh_token",
-            "redirect_uri": "aidoku://mangabaka-auth"
-        ].percentEncoded()
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+    private func refreshAccessToken(generation: UUID, authorization: String?) async -> OAuthResponse? {
+        await oauth.refreshTokens(
+            session: session,
+            parameters: ["redirect_uri": "aidoku://mangabaka-auth"],
+            rejectedAuthorization: authorization,
+            generation: generation
+        )
     }
 
     private func requestData(urlRequest: URLRequest) async throws -> Data {
-        var (data, response) = try await URLSession.shared.data(for: urlRequest)
+        let generation = try await oauth.generation(for: urlRequest)
+        var (data, response) = try await session.data(for: urlRequest)
+        try await oauth.validateSession(generation)
         let statusCode = (response as? HTTPURLResponse)?.statusCode
 
-        if await oauth.tokens == nil {
-            await oauth.loadTokens()
-        }
-
-        let tokenExpired = await oauth.tokens?.expired == true
-
         // check if token expired
-        if statusCode == 400 || statusCode == 401 || statusCode == 403 || tokenExpired {
+        if statusCode == 400 || statusCode == 401 || statusCode == 403 {
             // ensure we have a refresh token, otherwise we need to fully re-auth
             let reloginNeeded = await oauth.checkIfReloginNeeded(trackerName: "MangaBaka")
             guard !reloginNeeded else {
+                try TrackingRequestError.validate(response)
                 return data
             }
 
-            // refresh access token
-            if await refreshAccessToken() != nil {
-                // try request again with refreshed token
-                let newAuthorization = await oauth.authorizedRequest(for: URL(string: oauth.baseUrl + "/token")!)
-                    .value(forHTTPHeaderField: "Authorization")
-                if let newAuthorization {
-                    var newRequest = urlRequest
-                    newRequest.setValue(newAuthorization, forHTTPHeaderField: "Authorization")
-                    (data, _) = try await URLSession.shared.data(for: newRequest)
-                }
+            if let refreshed = await refreshAccessToken(
+                generation: generation,
+                authorization: urlRequest.value(forHTTPHeaderField: "Authorization")
+            ), let accessToken = refreshed.accessToken {
+                try await oauth.validateSession(generation)
+                var retryRequest = urlRequest
+                retryRequest.setValue("\(refreshed.tokenType ?? "Bearer") \(accessToken)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await session.data(for: retryRequest)
             }
         }
 
+        try await oauth.validateSession(generation)
+        try TrackingRequestError.validate(response)
         return data
     }
 
@@ -164,7 +159,7 @@ extension MangaBakaApi {
         }
         var request = await oauth.authorizedRequest(for: url)
         request.httpMethod = create ? "POST" : "PATCH"
-        request.httpBody = try? encoder.encode(data)
+        request.httpBody = try encoder.encode(data)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         _ = try await requestData(urlRequest: request)
     }

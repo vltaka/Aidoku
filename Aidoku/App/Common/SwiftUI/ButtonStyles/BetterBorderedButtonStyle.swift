@@ -33,13 +33,24 @@ private extension Color {
     func mix(with color: Color, by percentage: Double) -> Color {
         let clampedPercentage = min(max(percentage, 0), 1)
 
-        let components1 = UIColor(self).cgColor.components!
-        let components2 = UIColor(color).cgColor.components!
+        var red1: CGFloat = 0
+        var green1: CGFloat = 0
+        var blue1: CGFloat = 0
+        var alpha1: CGFloat = 0
+        var red2: CGFloat = 0
+        var green2: CGFloat = 0
+        var blue2: CGFloat = 0
+        var alpha2: CGFloat = 0
 
-        let red = (1 - clampedPercentage) * components1[0] + clampedPercentage * components2[0]
-        let green = (1 - clampedPercentage) * components1[1] + clampedPercentage * components2[1]
-        let blue = (1 - clampedPercentage) * components1[2] + clampedPercentage * components2[2]
-        let alpha = (1 - clampedPercentage) * components1[3] + clampedPercentage * components2[3]
+        guard
+            UIColor(self).getRed(&red1, green: &green1, blue: &blue1, alpha: &alpha1),
+            UIColor(color).getRed(&red2, green: &green2, blue: &blue2, alpha: &alpha2)
+        else { return self }
+
+        let red = (1 - clampedPercentage) * red1 + clampedPercentage * red2
+        let green = (1 - clampedPercentage) * green1 + clampedPercentage * green2
+        let blue = (1 - clampedPercentage) * blue1 + clampedPercentage * blue2
+        let alpha = (1 - clampedPercentage) * alpha1 + clampedPercentage * alpha2
 
         return Color(red: red, green: green, blue: blue, opacity: alpha)
     }

@@ -9,17 +9,32 @@ import UIKit
 
 class TrackerSettingOptionViewCoordinator: NSObject, UIPickerViewDelegate, UIPickerViewDataSource {
 
-    var total: Int
-    var numberType: NumberType
+    let total: Int
+    let numberType: NumberType
 
     let pickerView = UIPickerView(frame: CGRect(x: 10, y: 40, width: 250, height: 150))
 
-    init(total: Int = 0, numberType: NumberType = .int) {
-        self.total = total
+    init(total: Float? = nil, numberType: NumberType = .int) {
+        let multiplier = numberType == .int ? 1 : 10
+        let maximumTotal = (Int.max - 1) / multiplier
+        if let total, total.isFinite, total > 0,
+           let integerTotal = Int(exactly: Double(total).rounded(.towardZero)) {
+            self.total = min(integerTotal, maximumTotal)
+        } else {
+            self.total = 2000
+        }
         self.numberType = numberType
         super.init()
         pickerView.delegate = self
         pickerView.dataSource = self
+    }
+
+    func selectedRow(for count: Float?) -> Int {
+        let value = Double((count ?? 0) * (numberType == .int ? 1 : 10))
+        guard value.isFinite, value > 0 else { return 0 }
+        let maximumRow = pickerView(pickerView, numberOfRowsInComponent: 0) - 1
+        guard let row = Int(exactly: value.rounded(.towardZero)) else { return maximumRow }
+        return min(row, maximumRow)
     }
 
     func numberOfComponents(in pickerView: UIPickerView) -> Int {

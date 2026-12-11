@@ -12,6 +12,15 @@ import SafariServices
 import SwiftUI
 
 class NewSourceViewController: UIViewController {
+    static func isValidWebsiteURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
+    }
+
     let source: AidokuRunner.Source
     // if the listings/home should be hidden and the search view shown by default
     private let onlySearch: Bool
@@ -22,6 +31,7 @@ class NewSourceViewController: UIViewController {
     private var originalNavbarEdgeAppearance: UINavigationBarAppearance?
 
     private var cancellable: AnyCancellable?
+    private var contentConstraints: [NSLayoutConstraint] = []
 
     private lazy var searchOverlayView = {
         let scrollView = UIView()
@@ -335,10 +345,12 @@ class NewSourceViewController: UIViewController {
     }
 
     private func constrain() {
+        NSLayoutConstraint.deactivate(contentConstraints)
+
         searchOverlayView.translatesAutoresizingMaskIntoConstraints = false
         searchViewController.view.translatesAutoresizingMaskIntoConstraints = false
 
-        NSLayoutConstraint.activate([
+        var constraints: [NSLayoutConstraint] = [
             searchOverlayView.topAnchor.constraint(equalTo: view.topAnchor),
             searchOverlayView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             searchOverlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -348,7 +360,7 @@ class NewSourceViewController: UIViewController {
             searchViewController.view.bottomAnchor.constraint(equalTo: searchOverlayView.bottomAnchor),
             searchViewController.view.leadingAnchor.constraint(equalTo: searchOverlayView.leadingAnchor),
             searchViewController.view.trailingAnchor.constraint(equalTo: searchOverlayView.trailingAnchor)
-        ])
+        ]
 
         if !onlySearch {
             mainHostingController.view.translatesAutoresizingMaskIntoConstraints = false
@@ -357,7 +369,7 @@ class NewSourceViewController: UIViewController {
                 let searchBar = searchController.searchBar
                 listingHeaderController.view.translatesAutoresizingMaskIntoConstraints = false
 
-                NSLayoutConstraint.activate([
+                constraints.append(contentsOf: [
                     listingHeaderController.view.topAnchor.constraint(equalTo: searchBar.topAnchor),
                     listingHeaderController.view.bottomAnchor.constraint(equalTo: searchBar.bottomAnchor),
                     listingHeaderController.view.leadingAnchor.constraint(equalTo: searchBar.safeAreaLayoutGuide.leadingAnchor),
@@ -365,13 +377,16 @@ class NewSourceViewController: UIViewController {
                 ])
             }
 
-            NSLayoutConstraint.activate([
+            constraints.append(contentsOf: [
                 mainHostingController.view.topAnchor.constraint(equalTo: view.topAnchor),
                 mainHostingController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
                 mainHostingController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 mainHostingController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
             ])
         }
+
+        contentConstraints = constraints
+        NSLayoutConstraint.activate(contentConstraints)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -615,8 +630,7 @@ extension NewSourceViewController {
             Task {
                 guard
                     let url = (try? await self.source.getBaseUrl()) ?? self.source.urls.first,
-                    let scheme = url.scheme,
-                    scheme.hasPrefix("http")
+                    Self.isValidWebsiteURL(url)
                 else {
                     let alert = UIAlertController(
                         title: NSLocalizedString("INVALID_URL"),

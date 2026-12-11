@@ -66,9 +66,9 @@ struct BackupVocabEntry: Codable, Hashable {
         object.word = word
         object.reading = reading
         object.sentence = sentence
-        object.clozeOffset = clozeOffset.map(Int16.init) ?? 0
+        object.clozeOffset = clozeOffset.map { Int16(clamping: $0) } ?? 0
         object.clozeText = clozeText
-        object.page = Int16(page)
+        object.page = Int16(clamping: page)
         object.createdDate = createdDate
         return object
     }

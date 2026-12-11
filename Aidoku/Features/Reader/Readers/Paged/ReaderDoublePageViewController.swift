@@ -34,6 +34,8 @@ class ReaderDoublePageViewController: BaseObservingViewController {
     private var secondPageSet = false
     private var firstPage: Page?
     private var secondPage: Page?
+    private var firstPageGeneration = UUID()
+    private var secondPageGeneration = UUID()
     private var pageLayoutConstraints: [NSLayoutConstraint] = []
 
     init(firstPage: ReaderPageViewController, secondPage: ReaderPageViewController, direction: Direction) {
@@ -183,19 +185,21 @@ class ReaderDoublePageViewController: BaseObservingViewController {
         }
     }
 
-    // TODO: fix `SWIFT TASK CONTINUATION MISUSE: setPageImage(url:sourceId:) leaked its continuation!`
     func setPage(_ page: Page, sourceId: String? = nil, for pos: ReaderPagedViewController.PagePosition) {
         let pageView: ReaderPageView?
         let reloadButton: UIButton
+        let generation = UUID()
         switch pos {
             case .first:
                 firstPageSet = true
                 firstPage = page
+                firstPageGeneration = generation
                 pageView = firstPageController.pageView
                 reloadButton = firstReloadButton
             case .second:
                 secondPageSet = true
                 secondPage = page
+                secondPageGeneration = generation
                 pageView = secondPageController.pageView
                 reloadButton = secondReloadButton
         }
@@ -205,6 +209,11 @@ class ReaderDoublePageViewController: BaseObservingViewController {
         updateDoubleTapZoomSetting()
         Task {
             let result = await pageView.setPage(page, sourceId: sourceId)
+            let isCurrentGeneration = switch pos {
+                case .first: firstPageGeneration == generation
+                case .second: secondPageGeneration == generation
+            }
+            guard isCurrentGeneration else { return }
             if !result {
                 if pos == .first {
                     firstPageSet = false

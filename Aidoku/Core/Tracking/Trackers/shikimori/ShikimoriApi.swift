@@ -13,13 +13,18 @@ actor ShikimoriApi {
     private let userAgent = "Aidoku"
     private let dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSxxx"
 
-    // Registered under Skitty's Shikimori account
-    nonisolated let oauth = OAuthClient(
-        id: "shikimori",
-        clientId: "0pRPZsB87w9mp0gQe1HZbSiGt7FfVzJohPGhJKjayW4",
-        clientSecret: "42vg9aoyPBnrvFoH1ey2GxbO24eVufOe8D0B6P756e8",
-        baseUrl: "https://shikimori.io"
-    )
+    nonisolated let oauth: OAuthClient
+    private let session: URLSession
+
+    init(session: URLSession = .shared, oauth: OAuthClient? = nil) {
+        self.session = session
+        self.oauth = oauth ?? OAuthClient(
+            id: "shikimori",
+            clientId: "0pRPZsB87w9mp0gQe1HZbSiGt7FfVzJohPGhJKjayW4",
+            clientSecret: "42vg9aoyPBnrvFoH1ey2GxbO24eVufOe8D0B6P756e8",
+            baseUrl: "https://shikimori.io"
+        )
+    }
 }
 
 extension ShikimoriApi {
@@ -39,29 +44,19 @@ extension ShikimoriApi {
             "scope": "users_rate",
             "code": authCode
         ], boundary: boundary)
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+        return await oauth.exchangeTokens(request: request, session: session)
     }
 
-    func refreshAccessToken() async -> OAuthResponse? {
-        guard let refreshToken = await oauth.tokens?.refreshToken else { return nil }
-
-        guard let url = URL(string: oauth.baseUrl + "/oauth/token") else { return nil }
-        var request = URLRequest(url: url)
-        let boundary = "--" + String(UUID().hashValue)
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.httpMethod = "POST"
-        request.httpBody = multipart(params: [
-            "client_id": oauth.clientId,
-            "client_secret": oauth.clientSecret!,
-            "refresh_token": refreshToken,
-            "grant_type": "refresh_token"
-        ], boundary: boundary)
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+    private func refreshAccessToken(generation: UUID, authorization: String?) async -> OAuthResponse? {
+        await oauth.refreshTokens(
+            session: session,
+            path: "/oauth/token",
+            parameters: ["client_secret": oauth.clientSecret ?? ""],
+            headers: ["User-Agent": userAgent],
+            multipart: true,
+            rejectedAuthorization: authorization,
+            generation: generation
+        )
     }
 
     // MARK: API Methods - Data
@@ -78,9 +73,12 @@ extension ShikimoriApi {
         )
     }
 
-    func register(trackId: String, highestChapterRead: Float?, earliestReadDate: Date?) async -> String? {
+    func register(trackId: String, highestChapterRead: Float?, earliestReadDate: Date?) async throws -> String? {
+        let generation = await oauth.currentSessionGeneration()
+        let user = try await getUser()
+        try await oauth.validateSession(generation)
         var query: [String: String] = [:]
-        query["user_rate[user_id]"] = await getUser()
+        query["user_rate[user_id]"] = user
         query["user_rate[target_id]"] = trackId
         query["user_rate[target_type]"] = "Manga"
         query["user_rate[status]"] = highestChapterRead != nil ? "watching" : "planned"
@@ -88,20 +86,18 @@ extension ShikimoriApi {
             query["user_rate[chapters]"] = String(highestChapterRead)
         }
 
-        guard var url = URL(string: oauth.baseUrl + "/api/v2/user_rates") else { return nil }
+        guard var url = URL(string: oauth.baseUrl + "/api/v2/user_rates") else { throw TrackingRequestError.invalidResponse }
         url.queryParameters = query
         var request = await authorizedRequest(for: url)
         request.httpMethod = "POST"
 
-        guard
-            let data = try? await requestData(urlRequest: request),
-            let rate = try? decoder.decode(ShikimoriUserRate.self, from: data)
-        else { return nil }
-
+        try await oauth.validateSession(generation)
+        let data = try await requestData(urlRequest: request, expectedGeneration: generation)
+        let rate = try decoder.decode(ShikimoriUserRate.self, from: data)
         return String(rate.id)
     }
 
-    func update(trackId: String, update: TrackUpdate) async {
+    func update(trackId: String, update: TrackUpdate) async throws {
         var query: [String: String] = [:]
         if let status = update.status {
             query["user_rate[status]"] = getStatusFromTrack(status: status)
@@ -116,26 +112,20 @@ extension ShikimoriApi {
             query["user_rate[volumes]"] = String(lastReadVolume)
         }
 
-        guard var url = URL(string: oauth.baseUrl + "/api/v2/user_rates/\(trackId)") else { return }
+        guard var url = URL(string: oauth.baseUrl + "/api/v2/user_rates/\(trackId)") else { throw TrackingRequestError.invalidResponse }
         url.queryParameters = query
         var request = await authorizedRequest(for: url)
         request.httpMethod = "PATCH"
 
-        do {
-            try await requestData(urlRequest: request)
-        } catch {
-            LogManager.logger.error("Shikimori Tracker: error updating tracker for \(trackId)")
-        }
+        try await requestData(urlRequest: request)
     }
 
-    func getState(_ trackId: String) async -> TrackState {
-        guard
-            let url = URL(string: oauth.baseUrl + "/api/v2/user_rates/\(trackId)"),
-            let data = try? await requestData(urlRequest: authorizedRequest(for: url)),
-            let rate = try? decoder.decode(ShikimoriUserRate.self, from: data)
-        else {
-            return TrackState()
+    func getState(_ trackId: String) async throws -> TrackState {
+        guard let url = URL(string: oauth.baseUrl + "/api/v2/user_rates/\(trackId)") else {
+            throw TrackingRequestError.invalidResponse
         }
+        let data = try await requestData(urlRequest: authorizedRequest(for: url))
+        let rate = try decoder.decode(ShikimoriUserRate.self, from: data)
         return TrackState(
             score: rate.score,
             status: getStatusFromString(status: rate.status),
@@ -199,20 +189,12 @@ private extension ShikimoriApi {
         }
     }
 
-    func getUser() async -> String? {
-        let key: String = "Tracker.\(oauth.id).user_id"
-        if UserDefaults.standard.string(forKey: key) == nil {
-            guard
-                let url = URL(string: oauth.baseUrl + "/api/users/whoami"),
-                let data = try? await requestData(urlRequest: authorizedRequest(for: url)),
-                let resp = try? decoder.decode(ShikimoriUser.self, from: data)
-            else {
-                return nil
-            }
-            UserDefaults.standard.set(String(resp.userId), forKey: key)
-            return String(resp.userId)
+    func getUser() async throws -> String {
+        guard let url = URL(string: oauth.baseUrl + "/api/users/whoami") else {
+            throw TrackingRequestError.invalidResponse
         }
-        return UserDefaults.standard.string(forKey: key)
+        let data = try await requestData(urlRequest: authorizedRequest(for: url))
+        return String(try decoder.decode(ShikimoriUser.self, from: data).userId)
     }
 
     private func requestGraphQL<T: Codable, D: Encodable>(_ data: D) async -> GraphQLResponse<T>? {
@@ -223,7 +205,7 @@ private extension ShikimoriApi {
         request.httpMethod = "POST"
         request.httpBody = try? encoder.encode(data)
 
-        return try? await URLSession.shared.object(from: request)
+        return try? await session.object(from: request)
     }
 
     func authorizedRequest(for url: URL) async -> URLRequest {
@@ -231,38 +213,35 @@ private extension ShikimoriApi {
     }
 
     @discardableResult
-    func requestData(urlRequest: URLRequest) async throws -> Data {
-        var (data, response) = try await URLSession.shared.data(for: urlRequest)
+    func requestData(urlRequest: URLRequest, expectedGeneration: UUID? = nil) async throws -> Data {
+        let generation = try await oauth.generation(for: urlRequest)
+        if let expectedGeneration, expectedGeneration != generation { throw CancellationError() }
+        var (data, response) = try await session.data(for: urlRequest)
+        try await oauth.validateSession(generation)
         let statusCode = (response as? HTTPURLResponse)?.statusCode
 
-        if await oauth.tokens == nil {
-            await oauth.loadTokens()
-        }
-
-        let tokenExpired = await oauth.tokens?.expired == true
-
         // check if token expired
-        if statusCode == 401 || tokenExpired {
+        if statusCode == 401 {
             // ensure we have a refresh token, otherwise we need to fully re-auth
             let reloginNeeded = await oauth.checkIfReloginNeeded(trackerName: "Shikimori")
             guard !reloginNeeded else {
+                try TrackingRequestError.validate(response)
                 return data
             }
 
-            // refresh access token
-            if await refreshAccessToken() != nil {
-                // try request again with refreshed token
-                let retryUrl = URL(string: oauth.baseUrl + "/oauth/token")!
-                let newRequest = await authorizedRequest(for: retryUrl)
-                if let newAuthorization = newRequest.value(forHTTPHeaderField: "Authorization") {
-                    var retryRequest = urlRequest
-                    retryRequest.setValue(newAuthorization, forHTTPHeaderField: "Authorization")
-                    retryRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-                    (data, _) = try await URLSession.shared.data(for: retryRequest)
-                }
+            if let refreshed = await refreshAccessToken(
+                generation: generation,
+                authorization: urlRequest.value(forHTTPHeaderField: "Authorization")
+            ), let accessToken = refreshed.accessToken {
+                try await oauth.validateSession(generation)
+                var retryRequest = urlRequest
+                retryRequest.setValue("\(refreshed.tokenType ?? "Bearer") \(accessToken)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await session.data(for: retryRequest)
             }
         }
 
+        try await oauth.validateSession(generation)
+        try TrackingRequestError.validate(response)
         return data
     }
 }

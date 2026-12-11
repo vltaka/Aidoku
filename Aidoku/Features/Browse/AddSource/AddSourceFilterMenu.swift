@@ -22,7 +22,7 @@ struct AddSourceFilterMenu: View {
 
     init() {
         self._contentRatings = State(initialValue: AppSettings.browse.contentRatings.get())
-        self._selectedLanguages = State(initialValue: AppSettings.browse.languages.get())
+        self._selectedLanguages = State(initialValue: Set(AppSettings.browse.languages.get().map(SourceLanguage.normalized)))
     }
 
     var body: some View {
@@ -96,14 +96,20 @@ struct AddSourceFilterMenu: View {
         .task {
             guard languages.isEmpty else { return }
 
-            var languageCodes = await SourceManager.shared.getSourceListLanguages().sorted {
+            let availableLanguages = await SourceManager.shared.getSourceListLanguages()
+            guard !Task.isCancelled else { return }
+            var languageCodes = Set(availableLanguages
+                .filter { $0.caseInsensitiveCompare("All") != .orderedSame }
+                .map(SourceLanguage.normalized)
+            ).sorted {
                 SourceLanguage.compare($0, $1) == .orderedAscending
             }
 
-            // bring local language to top
-            languageCodes.removeAll { $0 == Locale.current.languageCode || $0 == "multi" || $0 == "All" }
-            if let code = Locale.current.languageCode {
-                languageCodes.insert(code, at: 0)
+            // Normalize before de-duplicating regional/legacy identifiers.
+            let localLanguage = Locale.current.languageCode.map(SourceLanguage.normalized)
+            languageCodes.removeAll { $0 == localLanguage || $0 == SourceLanguage.multi }
+            if let localLanguage {
+                languageCodes.insert(localLanguage, at: 0)
             }
 
             self.languages = ([SourceLanguage.multi] + languageCodes).map { code in

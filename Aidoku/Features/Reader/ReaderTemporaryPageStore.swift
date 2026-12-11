@@ -37,10 +37,11 @@ actor ReaderTemporaryPageStore {
         }
 
         let fileExtension = "png"
-        let filename = "\(chapterKey.hashValue)-\(pageIndex).\(fileExtension)"
+        let filename = "\(UUID().uuidString).\(fileExtension)"
         let url = directory.appendingPathComponent(filename)
 
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
             return url
         } catch {
@@ -64,6 +65,7 @@ actor ReaderTemporaryPageStore {
             .appendingPathExtension(fileExtension)
 
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let archive = try Archive(url: archiveURL, accessMode: .read)
             guard let entry = archive.entry(at: path) else {
                 return nil
@@ -89,6 +91,7 @@ actor ReaderTemporaryPageStore {
     }
 
     func removeAll() {
+        extractedArchiveEntries.removeAll()
         directory.removeItem()
     }
 

@@ -20,7 +20,7 @@ struct HomeChapterListView: View {
     private let listing: AidokuRunner.Listing?
 
     @State private var bookmarkedItems: Set<String> = .init()
-    @State private var loadedBookmarks = false
+    @State private var bookmarkGeneration = UUID()
     // chapter list rows share the manga list cover height slider
     @State private var coverHeight: CGFloat = 100
 
@@ -50,7 +50,10 @@ struct HomeChapterListView: View {
         var hasher = Hasher()
         for entry in entries {
             hasher.combine(entry.manga.key)
+            hasher.combine(entry.manga.cover ?? "")
+            hasher.combine(entry.chapter.key)
             hasher.combine(entry.chapter.formattedTitle())
+            hasher.combine(entry.chapter.dateUploaded)
         }
         hasher.combine(coverHeight)
         // keyed on what this section's cells actually display
@@ -64,6 +67,16 @@ struct HomeChapterListView: View {
         for key in bookmarkedItems.sorted() {
             hasher.combine(key)
         }
+        return hasher.finalize()
+    }
+
+    // fingerprint of everything the cells display, so the collection
+    // view can skip reloading when nothing actually changed
+    private var layoutToken: Int {
+        var hasher = Hasher()
+        hasher.combine(pageSize ?? 0)
+        hasher.combine(entries.count)
+        hasher.combine(coverHeight)
         return hasher.finalize()
     }
 
@@ -81,10 +94,14 @@ struct HomeChapterListView: View {
                 )
             }
 
-            if partial && entries.isEmpty {
-                PlaceholderMangaHomeList.mainView(itemCount: 6)
-                    .redacted(reason: .placeholder)
-                    .shimmering()
+            if entries.isEmpty {
+                if partial {
+                    PlaceholderMangaHomeList.mainView(itemCount: 6)
+                        .redacted(reason: .placeholder)
+                        .shimmering()
+                } else {
+                    EmptyView()
+                }
             } else {
                 Group {
                     if let pageSize {
@@ -104,7 +121,7 @@ struct HomeChapterListView: View {
                             layout: UICollectionViewCompositionalLayout { _, layoutEnvironment in
                                 getSection(layoutEnvironment)
                             },
-                            layoutToken: coverHeight,
+                            layoutToken: layoutToken,
                             itemsToken: itemsToken
                         )
                         .frame(height: height)
@@ -116,10 +133,8 @@ struct HomeChapterListView: View {
                         }
                     }
                 }
-                .task {
-                    if !loadedBookmarks {
-                        await loadBookmarked()
-                    }
+                .task(id: bookmarkGeneration) {
+                    await loadBookmarked()
                 }
                 .task {
                     enqueueAutoTranslations()
@@ -130,12 +145,18 @@ struct HomeChapterListView: View {
                     // translating what is already on screen
                     enqueueAutoTranslations()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                    bookmarkGeneration = UUID()
+                    bookmarkedItems.insert(id.mangaKey)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                    bookmarkGeneration = UUID()
+                    bookmarkedItems.remove(id.mangaKey)
+                }
                 .onChange(of: entries) { _ in
-                    Task {
-                        if !loadedBookmarks {
-                            await loadBookmarked()
-                        }
-                    }
+                    bookmarkGeneration = UUID()
                 }
             }
         }
@@ -208,8 +229,12 @@ struct HomeChapterListView: View {
     }
 
     func loadBookmarked() async {
-        guard !entries.isEmpty else { return }
-        bookmarkedItems = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let generation = bookmarkGeneration
+        guard !entries.isEmpty else {
+            bookmarkedItems = []
+            return
+        }
+        let bookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries where CoreDataManager.shared.hasLibraryManga(
                 mangaId: entry.manga.identifier,
@@ -219,7 +244,8 @@ struct HomeChapterListView: View {
             }
             return keys
         }
-        loadedBookmarks = true
+        guard !Task.isCancelled, bookmarkGeneration == generation else { return }
+        bookmarkedItems = bookmarks
     }
 
     private func enqueueAutoTranslations() {

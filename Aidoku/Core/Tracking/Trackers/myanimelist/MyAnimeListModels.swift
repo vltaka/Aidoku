@@ -46,30 +46,28 @@ struct MyAnimeListMangaStatus: Codable {
     }
 
     func percentEncoded() -> Data? {
-        var params: [String] = []
-        if let isRereading { params.append("is_rereading=\(isRereading)") }
-        if let numVolumesRead { params.append("num_volumes_read=\(numVolumesRead)") }
-        if let numChaptersRead { params.append("num_chapters_read=\(numChaptersRead)") }
+        var params: [String: String] = [:]
+        if let isRereading { params["is_rereading"] = String(isRereading) }
+        if let numVolumesRead { params["num_volumes_read"] = String(numVolumesRead) }
+        if let numChaptersRead { params["num_chapters_read"] = String(numChaptersRead) }
         if let startDate {
-            if startDate == "1969-12-31" || startDate == "1970-01-01" {
-                params.append("start_date=")
+            params["start_date"] = if startDate == "1969-12-31" || startDate == "1970-01-01" {
+                ""
             } else {
-                params.append("start_date=\(startDate)")
+                startDate
             }
         }
         if let finishDate {
-            if finishDate == "1969-12-31" || finishDate == "1970-01-01" {
-                params.append("finish_date=")
+            params["finish_date"] = if finishDate == "1969-12-31" || finishDate == "1970-01-01" {
+                ""
             } else {
-                params.append("finish_date=\(finishDate)")
+                finishDate
             }
         }
-        if let status { params.append("status=\(status)") }
-        if let score { params.append("score=\(score)") }
-        if let comments { params.append("comments=\(comments)") }
-        return params
-            .joined(separator: "&")
-            .data(using: .utf8)
+        if let status { params["status"] = status }
+        if let score { params["score"] = String(score) }
+        if let comments { params["comments"] = comments }
+        return params.percentEncoded()
     }
 }
 

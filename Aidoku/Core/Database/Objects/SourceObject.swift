@@ -17,8 +17,7 @@ extension SourceObject {
             source.apiVersion
         }
         if let url = source.url {
-            path = url.pathComponents[url.pathComponents.count - 2..<url.pathComponents.count]
-                .joined(separator: "/")
+            path = url.pathComponents.suffix(2).joined(separator: "/")
         }
     }
 

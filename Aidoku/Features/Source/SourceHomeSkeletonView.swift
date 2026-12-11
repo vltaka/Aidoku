@@ -15,11 +15,18 @@ struct SourceHomeSkeletonView: View {
 
     init(source: AidokuRunner.Source) {
         self.source = source
-        let components = UserDefaults.standard.array(forKey: "\(source.key).homeComponents") as? [Int]
-        if let components {
-            self._components = .init(initialValue: components.chunked(into: 2))
+        let storedComponents = UserDefaults.standard.array(forKey: "\(source.key).homeComponents") as? [Int]
+        let validComponents = storedComponents?.chunked(into: 2).compactMap { component -> [Int]? in
+            guard component.count == 2, (0...6).contains(component[0]) else { return nil }
+            guard component[0] == 3 || component[0] == 4 else { return component }
+            guard component[1] >= 0 else { return nil }
+            return [component[0], min(component[1], 100)]
+        } ?? []
+        if !validComponents.isEmpty {
+            self._components = .init(initialValue: validComponents)
         } else {
-            // fall back to default skeleton layout
+            // fall back to default skeleton layout when the cached value is
+            // absent or was written incompletely.
             self._components = .init(initialValue: [[1, 0], [3, 5], [2, 0]])
         }
     }

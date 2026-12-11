@@ -206,13 +206,16 @@ extension ZoomableCollectionView {
             self.zoomTimer = nil
         }
 
+        guard scrollNode.view.bounds.width > 0, scrollNode.view.bounds.height > 0 else { return }
         let location = sender.location(in: sender.view)
         let xLoc = (location.x - scrollNode.view.contentOffset.x) / scrollNode.view.bounds.width
         let yLoc = (location.y - scrollNode.view.contentOffset.y) / scrollNode.view.bounds.height
         let startY = scrollNode.view.contentOffset.y
         let startX = scrollNode.view.contentOffset.x
 
-        let steps = 120
+        // Eighteen updates over 300 ms match a 60 Hz display instead of
+        // scheduling 400 timer callbacks per second.
+        let steps = 18
         let out = scrollNode.view.zoomScale > 1
         let from = scrollNode.view.zoomScale
         let to = out ? scrollNode.view.zoomScale : 2
@@ -261,6 +264,7 @@ extension ZoomableCollectionView {
         )
     }
 
+    @MainActor
     @objc func handleZoomTimer(_ timer: Timer) {
         guard timer.isValid, let info = timer.userInfo as? ZoomInfo else {
             timer.invalidate()
@@ -273,17 +277,15 @@ extension ZoomableCollectionView {
         let scale = info.scales[info.value]
         let point = info.points[info.value]
         let zoomOut = info.zoomOut
-        Task { @MainActor in
-            self.scrollNode.view.zoomScale = scale
-            self.scrollViewDidZoom(self.scrollNode.view)
-            if zoomOut {
-                self.scrollNode.view.setContentOffset(
-                    CGPoint(x: point.x, y: self.scrollNode.view.contentOffset.y),
-                    animated: false
-                )
-            } else {
-                self.scrollNode.view.setContentOffset(point, animated: false)
-            }
+        scrollNode.view.zoomScale = scale
+        scrollViewDidZoom(scrollNode.view)
+        if zoomOut {
+            scrollNode.view.setContentOffset(
+                CGPoint(x: point.x, y: scrollNode.view.contentOffset.y),
+                animated: false
+            )
+        } else {
+            scrollNode.view.setContentOffset(point, animated: false)
         }
         info.value += 1
     }

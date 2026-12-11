@@ -286,7 +286,7 @@ private struct DictionaryInfoView: View {
                 }
                 Section {
                     Button(NSLocalizedString("REMOVE_DICTIONARY"), role: .destructive) {
-                        DictionaryManager.shared.deleteDictionary(indexSet: dictionary.index, type: dictionary.type)
+                        DictionaryManager.shared.deleteDictionary(path: dictionary.info.path, type: dictionary.type)
                         NotificationCenter.default.post(name: .dictionaryDictionariesChanged, object: nil)
                         dismiss()
                     }
@@ -401,7 +401,7 @@ private struct DictionaryRecommendedListView: View {
                     }
                 }
             }
-            .sheet(isPresented: .init(get: { safariUrl != nil }, set: { _ in })) {
+            .sheet(isPresented: .init(get: { safariUrl != nil }, set: { if !$0 { safariUrl = nil } })) {
                 SafariView(url: $safariUrl)
             }
         }

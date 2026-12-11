@@ -13,12 +13,15 @@ struct OIDCLoginView: View {
     let cookieHandler: ([HTTPCookie]) -> Void
 
     @State private var webViewURL: URL?
+    @State private var isFinished = false
 
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         PlatformNavigationStack {
             OIDCLoginControllerView(loginURL: loginURL, webViewURL: $webViewURL) { cookies in
+                guard !isFinished else { return }
+                isFinished = true
                 cookieHandler(cookies)
                 dismiss()
             }
@@ -28,10 +31,14 @@ struct OIDCLoginView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     CloseButton {
+                        isFinished = true
                         dismiss()
                     }
                 }
             }
+        }
+        .onDisappear {
+            isFinished = true
         }
     }
 }
@@ -48,14 +55,22 @@ private struct OIDCLoginControllerView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: OIDCLoginController, context: Context) {
         webViewURL = uiViewController.webView.url
     }
+
+    static func dismantleUIViewController(_ uiViewController: OIDCLoginController, coordinator: ()) {
+        uiViewController.cancelLogin()
+    }
 }
 
 private class OIDCLoginController: UIViewController, WKNavigationDelegate {
     let loginURL: URL
     let cookieHandler: ([HTTPCookie]) -> Void
+    private var didHandleLoginCallback = false
+    private var isCancelled = false
 
     lazy var webView: WKWebView = {
         let config = WKWebViewConfiguration()
+        // Keep login cookies isolated from other self-hosted servers.
+        config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: self.view.bounds, configuration: config)
         webView.navigationDelegate = self
         return webView
@@ -74,22 +89,43 @@ private class OIDCLoginController: UIViewController, WKNavigationDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         self.view.addSubview(webView)
+        guard !isCancelled else { return }
         let request = URLRequest(url: loginURL)
         webView.load(request)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
-        if let url = navigationAction.request.url, url.scheme == "aidoku" {
-            fetchCookies()
-            return .cancel
-        } else {
+        guard !isCancelled else { return .cancel }
+        guard let url = navigationAction.request.url, url.scheme?.lowercased() == "aidoku" else {
             return .allow
         }
+
+        guard
+            navigationAction.targetFrame?.isMainFrame != false,
+            url.host?.lowercased() == "oidc-auth",
+            url.path.isEmpty || url.path == "/",
+            !didHandleLoginCallback
+        else {
+            return .cancel
+        }
+
+        didHandleLoginCallback = true
+        fetchCookies()
+        return .cancel
+    }
+
+    func cancelLogin() {
+        isCancelled = true
+        guard isViewLoaded else { return }
+        webView.stopLoading()
+        webView.navigationDelegate = nil
     }
 
     func fetchCookies() {
+        guard !isCancelled else { return }
         let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
-        cookieStore.getAllCookies { cookies in
+        cookieStore.getAllCookies { [weak self] cookies in
+            guard let self, !self.isCancelled else { return }
             self.cookieHandler(cookies)
         }
     }

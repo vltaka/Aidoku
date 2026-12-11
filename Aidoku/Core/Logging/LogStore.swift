@@ -46,19 +46,30 @@ actor LogStore {
         entries = []
     }
 
-    func export(to fileUrl: URL) {
+    func export(to fileUrl: URL) -> Bool {
         let string = entries
             .map { $0.formatted() }
             .joined(separator: "\n")
         do {
             try string.write(to: fileUrl, atomically: true, encoding: .utf8)
+            return true
         } catch {
             LogManager.logger.error("Failed to export log store \(error.localizedDescription)")
+            return false
         }
     }
 
+    // Clear (when requested), register, and return the snapshot without releasing the actor.
+    func snapshotAndStream(clearing: Bool = false) -> (entries: [LogEntry], stream: AsyncStream<LogEntry>) {
+        if clearing {
+            clear()
+        }
+        let stream = logStream()
+        return (entries, stream)
+    }
+
     func logStream() -> AsyncStream<LogEntry> {
-        AsyncStream { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(Self.maximumStoredEntries)) { continuation in
             let id = UUID()
             continuations[id] = continuation
             continuation.onTermination = { [weak self] _ in

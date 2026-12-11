@@ -87,58 +87,78 @@ class SourceErrorView: UIView {
         ])
     }
 
+    private var retryAvailable = false
+
     func setError(_ error: Error?) {
         textLabel.text = error?.aidokuDescription() ?? NSLocalizedString("UNKNOWN_ERROR")
 
-        if onRetry != nil {
-            if let error = error as? SourceError {
-                if case .unimplemented = error {
-                    button.isHidden = true
-                } else {
-                    button.isHidden = false
-                }
+        retryAvailable = false
+        if onRetry != nil, let error = error as? SourceError {
+            if case .unimplemented = error {
+                retryAvailable = false
             } else {
-                button.isHidden = true
+                retryAvailable = true
             }
         }
+        button.isHidden = !retryAvailable || loadingIndicator.isAnimating
     }
 
+    private var visibilityGeneration = UUID()
+
     func show(animated: Bool = true) {
-        guard isHidden else { return }
+        // Invalidate a pending hide even while it still reports isHidden == false.
+        visibilityGeneration = UUID()
+        let wasHidden = isHidden
+        isHidden = false
         if animated {
-            alpha = 0
-            isHidden = false
-            UIView.animate(withDuration: CATransaction.animationDuration()) {
+            if wasHidden { alpha = 0 }
+            UIView.animate(
+                withDuration: CATransaction.animationDuration(),
+                delay: 0,
+                options: [.beginFromCurrentState]
+            ) {
                 self.alpha = 1
             }
         } else {
-            isHidden = false
+            layer.removeAllAnimations()
+            alpha = 1
         }
     }
 
     func hide(animated: Bool = true) {
+        visibilityGeneration = UUID()
+        let generation = visibilityGeneration
         guard !isHidden else { return }
         if animated {
-            UIView.animate(withDuration: CATransaction.animationDuration()) {
+            UIView.animate(
+                withDuration: CATransaction.animationDuration(),
+                delay: 0,
+                options: [.beginFromCurrentState]
+            ) {
                 self.alpha = 0
-            } completion: { _ in
+            } completion: { [weak self] _ in
+                guard let self, self.visibilityGeneration == generation else { return }
                 self.isHidden = true
                 self.alpha = 1
             }
         } else {
+            layer.removeAllAnimations()
             isHidden = true
+            alpha = 1
         }
     }
 
     @objc private func retryPressed() {
+        guard retryAvailable, !loadingIndicator.isAnimating else { return }
         if let onRetry {
             button.isHidden = true
             loadingIndicator.isHidden = false
             loadingIndicator.startAnimating()
             Task {
                 await onRetry()
+                loadingIndicator.stopAnimating()
                 loadingIndicator.isHidden = true
-                button.isHidden = false
+                button.isHidden = !retryAvailable || self.onRetry == nil
             }
         }
     }

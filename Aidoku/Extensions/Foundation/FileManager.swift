@@ -38,11 +38,16 @@ extension URL {
             at: self,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) {
-            return urls.sorted {
-                ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast)
-                >
-                ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast)
-            }
+            return urls
+                .map { url in
+                    (
+                        url,
+                        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                            ?? Date.distantPast
+                    )
+                }
+                .sorted { $0.1 > $1.1 }
+                .map { $0.0 }
         }
         return self.contents
     }
@@ -85,16 +90,19 @@ extension FileManager {
         urls(for: .cachesDirectory, in: .userDomainMask)[0]
     }
 
-    func moveFiles(in sourceDirectory: URL, to destinationDirectory: URL) {
-        if !destinationDirectory.exists {
-            destinationDirectory.createDirectory()
+    func moveFiles(in sourceDirectory: URL, to destinationDirectory: URL) throws {
+        let source = sourceDirectory.standardizedFileURL
+        let destination = destinationDirectory.standardizedFileURL
+        guard source != destination else {
+            throw CocoaError(.fileWriteFileExists)
         }
 
-        let oldFileURLs = try? contentsOfDirectory(at: sourceDirectory, includingPropertiesForKeys: nil, options: [])
+        try createDirectory(at: destination, withIntermediateDirectories: true, attributes: nil)
+        let oldFileURLs = try contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: [])
 
-        for fileURL in oldFileURLs ?? [] {
-            let destinationURL = destinationDirectory.appendingPathComponent(fileURL.lastPathComponent)
-            try? moveItem(at: fileURL, to: destinationURL)
+        for fileURL in oldFileURLs {
+            let destinationURL = destination.appendingPathComponent(fileURL.lastPathComponent)
+            try moveItem(at: fileURL, to: destinationURL)
         }
     }
 

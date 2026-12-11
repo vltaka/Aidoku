@@ -15,6 +15,18 @@ import WebKit
 
 /// View for a given AidokuRunner Setting.
 struct SettingView: View {
+    enum OAuthLoginFlow: Equatable {
+        case callback
+        case tokenExchange(String)
+        case invalidPKCE
+
+        static func resolve(pkceEnabled: Bool, tokenURL: String?) -> Self {
+            guard pkceEnabled else { return .callback }
+            guard let tokenURL, !tokenURL.isEmpty else { return .invalidPKCE }
+            return .tokenExchange(tokenURL)
+        }
+    }
+
     let source: AidokuRunner.Source?
     let setting: Setting
     var namespace: String?
@@ -840,7 +852,7 @@ extension SettingView {
                     .lineLimit(1)
             }
         }
-        .disabled(disabled)
+        .disabled(disabled || loginLoading)
         .alert(setting.title, isPresented: $showLoginAlert) {
             // todo: if useEmail is true, we could verify that the email entered is valid before enabling the log in button
             let useEmail = value.useEmail ?? false
@@ -1088,6 +1100,16 @@ extension SettingView {
     }
 
     private func handleOAuthLogin(value: LoginSetting) {
+        guard !loginLoading else { return }
+        let loginFlow = OAuthLoginFlow.resolve(
+            pkceEnabled: value.pkce ?? false,
+            tokenURL: value.tokenUrl
+        )
+        guard loginFlow != .invalidPKCE else {
+            LogManager.logger.error("PKCE login is missing a token URL")
+            showLoginFailAlert = true
+            return
+        }
         let url: URL?
 
         if let urlString = value.url {
@@ -1109,7 +1131,7 @@ extension SettingView {
         var clientId: String?
         var redirectUri: String?
 
-        if value.pkce ?? false {
+        if case .tokenExchange(_) = loginFlow {
             guard var urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
                 LogManager.logger.error("Malformed URL: \(url)")
                 return
@@ -1136,87 +1158,82 @@ extension SettingView {
             url: url,
             callbackURLScheme: value.callbackScheme ?? "aidoku"
         ) { callback, error in
-            guard let callback else {
-                LogManager.logger.error("No callback URL received")
-                return
-            }
-
-            loginLoading = true
-
-            defer {
-                loginLoading = false
-            }
-
-            if value.pkce ?? false, let tokenUrlString = value.tokenUrl {
-                guard
-                    let codeVerifier,
-                    let urlComponents = URLComponents(url: callback, resolvingAgainstBaseURL: false),
-                    let code = urlComponents.queryItems?.first(where: { $0.name == "code" })?.value
-                else {
-                    LogManager.logger.error("Missing code verifier or code")
+            Task { @MainActor in
+                defer { loginLoading = false }
+                guard error == nil, let callback else {
+                    LogManager.logger.error("OAuth login did not return a successful callback")
                     return
                 }
 
-                guard let tokenUrl = URL(string: tokenUrlString) else {
-                    LogManager.logger.error("Invalid token URL: \(tokenUrlString)")
-                    return
-                }
-
-                var request = URLRequest(url: tokenUrl)
-                request.httpMethod = "POST"
-                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-
-                var parameters: [String: String] = [
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "code_verifier": codeVerifier
-                ]
-                if let redirectUri {
-                    parameters["redirect_uri"] = redirectUri
-                }
-                if let clientId {
-                    parameters["client_id"] = clientId
-                }
-
-                let bodyString = parameters.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
-                request.httpBody = bodyString.data(using: .utf8)
-
-                let task = URLSession.shared.dataTask(with: request) { data, _, error in
-                    if let error {
-                        LogManager.logger.error("Error requesting access token: \(error.localizedDescription)")
+                switch loginFlow {
+                case let .tokenExchange(tokenUrlString):
+                    guard
+                        let codeVerifier,
+                        let urlComponents = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+                        let code = urlComponents.queryItems?.first(where: { $0.name == "code" })?.value
+                    else {
+                        LogManager.logger.error("Missing code verifier or code")
+                        showLoginFailAlert = true
                         return
                     }
 
-                    guard let data else {
-                        LogManager.logger.error("No data received from access token request")
+                    guard let tokenUrl = URL(string: tokenUrlString) else {
+                        LogManager.logger.error("Invalid token URL")
+                        showLoginFailAlert = true
                         return
                     }
 
-                    let result = String(decoding: data, as: Unicode.UTF8.self)
+                    var request = URLRequest(url: tokenUrl)
+                    request.httpMethod = "POST"
+                    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                    var parameters: [String: String] = [
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "code_verifier": codeVerifier
+                    ]
+                    if let redirectUri {
+                        parameters["redirect_uri"] = redirectUri
+                    }
+                    if let clientId {
+                        parameters["client_id"] = clientId
+                    }
+                    request.httpBody = parameters.percentEncoded()
 
-                    Task { @MainActor in
+                    do {
+                        let (data, response) = try await URLSession.shared.data(for: request)
+                        guard let response = response as? HTTPURLResponse,
+                              (200..<300).contains(response.statusCode),
+                              let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let accessToken = payload["access_token"] as? String,
+                              !accessToken.isEmpty,
+                              payload["error"] == nil
+                        else {
+                            LogManager.logger.error("Access token request did not succeed")
+                            showLoginFailAlert = true
+                            return
+                        }
+                        let result = String(decoding: data, as: Unicode.UTF8.self)
                         SettingsStore.shared.set(key: key, value: result)
+                    } catch {
+                        LogManager.logger.error("Error requesting access token: \(error.localizedDescription)")
+                        showLoginFailAlert = true
                     }
-                }
+                case .callback:
+                    SettingsStore.shared.set(key: key, value: callback.absoluteString)
 
-                task.resume()
-            } else {
-                if let error {
-                    LogManager.logger.error("Error during login: \(error.localizedDescription)")
-                }
-                SettingsStore.shared.set(key: key, value: callback.absoluteString)
-
-                if let notification = setting.notification {
-                    if let source {
-                        Task {
+                    if let notification = setting.notification {
+                        if let source {
                             do {
                                 try await source.handleNotification(notification: notification)
                             } catch {
                                 LogManager.logger.error("Error handling setting notification for \(source.key): \(error)")
                             }
                         }
+                        NotificationCenter.default.post(name: Notification.Name(notification), object: nil)
                     }
-                    NotificationCenter.default.post(name: Notification.Name(notification), object: nil)
+                case .invalidPKCE:
+                    LogManager.logger.error("PKCE login is missing a token URL")
+                    showLoginFailAlert = true
                 }
             }
         }
@@ -1224,7 +1241,10 @@ extension SettingView {
         guard let session else { return }
 
         session.presentationContextProvider = Self.loginShimController
-        session.start()
+        loginLoading = true
+        if !session.start() {
+            loginLoading = false
+        }
     }
 }
 

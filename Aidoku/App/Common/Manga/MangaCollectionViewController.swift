@@ -35,6 +35,15 @@ class MangaCollectionViewController: BaseCollectionViewController {
     lazy var dataSource = makeDataSource()
     lazy var refreshControl = UIRefreshControl()
     lazy var errorView = SourceErrorView()
+    private lazy var continueLoadingButton: UIButton = {
+        let button = UIButton(type: .system)
+        button.setTitle(NSLocalizedString("CONTINUE"), for: .normal)
+        button.addTarget(self, action: #selector(continueLoading), for: .touchUpInside)
+        button.isHidden = true
+        return button
+    }()
+    var onContinueLoading: (() -> Void)?
+    private var bookmarkOverrides: [MangaIdentifier: Bool] = [:]
 
     var entries: [AidokuRunner.Manga] = []
     var bookmarkedItems: Set<String> = []
@@ -106,6 +115,7 @@ class MangaCollectionViewController: BaseCollectionViewController {
 
         errorView.hide(animated: false)
         view.addSubview(errorView)
+        view.addSubview(continueLoadingButton)
 
         addChild(skeletonViewController)
         collectionView.addSubview(skeletonViewController.view)
@@ -116,9 +126,13 @@ class MangaCollectionViewController: BaseCollectionViewController {
         super.constrain()
 
         errorView.translatesAutoresizingMaskIntoConstraints = false
+        continueLoadingButton.translatesAutoresizingMaskIntoConstraints = false
         skeletonViewController.view.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
+            continueLoadingButton.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            continueLoadingButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            continueLoadingButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             errorView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             errorView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             errorView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
@@ -166,31 +180,27 @@ class MangaCollectionViewController: BaseCollectionViewController {
         }
 
         addObserver(forName: .addToLibrary) { [weak self] notification in
+            guard let self, let id = notification.object as? MangaIdentifier else { return }
+            self.bookmarkDidChange(id, inLibrary: true)
             guard
-                let self,
-                let id = notification.object as? MangaIdentifier,
-                let index = self.entries.firstIndex(where: { $0.identifier == id }),
-                let entry = self.dataSource.itemIdentifier(for: IndexPath(item: index, section: 0))
+                let entry = self.entries.first(where: { $0.identifier == id })
             else {
                 return
             }
-            if self.bookmarkedItems.insert(entry.key).inserted {
-                self.updateBookmarkBadge(for: entry)
-            }
+            self.bookmarkedItems.insert(entry.key)
+            self.updateBookmarkBadge(for: entry)
         }
 
         addObserver(forName: .removeFromLibrary) { [weak self] notification in
+            guard let self, let id = notification.object as? MangaIdentifier else { return }
+            self.bookmarkDidChange(id, inLibrary: false)
             guard
-                let self,
-                let id = notification.object as? MangaIdentifier,
-                let index = self.entries.firstIndex(where: { $0.identifier == id }),
-                let entry = self.dataSource.itemIdentifier(for: IndexPath(item: index, section: 0))
+                let entry = self.entries.first(where: { $0.identifier == id })
             else {
                 return
             }
-            if self.bookmarkedItems.remove(entry.key) != nil {
-                self.updateBookmarkBadge(for: entry)
-            }
+            self.bookmarkedItems.remove(entry.key)
+            self.updateBookmarkBadge(for: entry)
         }
 
         // Capture before UIKit changes the collection's geometry for the
@@ -217,6 +227,10 @@ class MangaCollectionViewController: BaseCollectionViewController {
             guard let self, scrollRestorePending, isViewLoaded, view.window != nil else { return }
             attemptScrollRestore()
         }
+    }
+
+    func bookmarkDidChange(_ id: MangaIdentifier, inLibrary: Bool) {
+        bookmarkOverrides[id] = inLibrary
     }
 
     /// Update a manga's bookmark badge in place, without reloading its cell.
@@ -261,6 +275,28 @@ class MangaCollectionViewController: BaseCollectionViewController {
 }
 
 extension MangaCollectionViewController {
+    @objc private func continueLoading() {
+        continueLoadingButton.isHidden = true
+        onContinueLoading?()
+    }
+
+    func setContinueLoadingVisible(_ visible: Bool) {
+        continueLoadingButton.isHidden = !visible
+    }
+
+    func mergingBookmarks(_ keys: Set<String>, for manga: [AidokuRunner.Manga]) -> Set<String> {
+        var result = keys
+        for entry in manga {
+            guard let inLibrary = bookmarkOverrides[entry.identifier] else { continue }
+            if inLibrary {
+                result.insert(entry.key)
+            } else {
+                result.remove(entry.key)
+            }
+        }
+        return result
+    }
+
     @objc func refresh(_ control: UIRefreshControl) {
         control.endRefreshing()
     }

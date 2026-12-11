@@ -25,6 +25,8 @@ actor SourceViewModel {
     @MainActor
     private var savedSelectedFilters: [FilterBase]?
     private var searchTask: Task<(), any Error>?
+    private var paginationGeneration = UUID()
+    private var loadingPageGeneration: UUID?
 
     func loadListings() async {
         guard let source = source else { return }
@@ -45,41 +47,62 @@ actor SourceViewModel {
         }
     }
 
+    private func invalidatePagination() {
+        paginationGeneration = UUID()
+        loadingPageGeneration = nil
+        searchTask?.cancel()
+        searchTask = nil
+    }
+
     func loadNextMangaPage() async {
-        guard let source = source else { return }
+        guard let source else { return }
+        if let searchTask, searchTask.isCancelled { return }
+        let listing = currentListing
+        let query = titleQuery
+        await loadNextMangaPage { page, filters in
+            if let listing {
+                return try await source.getMangaListing(listing: listing, page: page)
+            } else if let query {
+                return try await source.fetchSearchManga(query: query, filters: filters, page: page)
+            } else {
+                return try await source.getMangaList(filters: filters, page: page)
+            }
+        }
+    }
+
+    func loadNextMangaPage(
+        using fetch: (Int, [FilterBase]) async throws -> MangaPageResult
+    ) async {
+        let generation = paginationGeneration
+        guard loadingPageGeneration != generation else { return }
+        loadingPageGeneration = generation
+        defer {
+            if loadingPageGeneration == generation {
+                loadingPageGeneration = nil
+            }
+        }
+
         if currentPage == nil {
             manga = []
         }
         let page = (currentPage ?? 0) + 1
-        let result: MangaPageResult?
-        if let currentListing = currentListing {
-            // load current listing
-            result = try? await source.getMangaListing(listing: currentListing, page: page)
-        } else if let titleQuery = titleQuery {
-            // load search results
-            if let searchTask = searchTask { // ensure active search task wasn't cancelled
-                guard !searchTask.isCancelled else { return }
-            }
-            result = try? await source.fetchSearchManga(query: titleQuery, filters: selectedFilters.filters, page: page)
-        } else {
-            // load regular manga list
-            result = try? await source.getMangaList(filters: selectedFilters.filters, page: page)
-        }
-        guard !Task.isCancelled else { return }
-        let mangaInfo = result?.manga.map { $0.toInfo() } ?? []
+        let filters = await selectedFilters.filters
+        guard !Task.isCancelled, paginationGeneration == generation else { return }
+        guard let result = try? await fetch(page, filters) else { return }
+        guard !Task.isCancelled, paginationGeneration == generation else { return }
+        let mangaInfo = result.manga.map { $0.toInfo() }
         currentPage = page
-        hasMore = result?.hasNextPage ?? false
+        hasMore = result.hasNextPage
         manga.append(contentsOf: mangaInfo)
     }
 
     func search(titleQuery: String?) async -> Bool {
+        invalidatePagination()
         manga = []
         currentPage = nil
         hasMore = true
         self.titleQuery = titleQuery?.isEmpty ?? true ? nil : titleQuery
-        if searchTask != nil {
-            searchTask?.cancel()
-        }
+        let generation = paginationGeneration
         let task = Task {
             // delay search in case it's cancelled immediately
             try await Task.sleep(nanoseconds: 500_000_000) // 500ms
@@ -87,7 +110,7 @@ actor SourceViewModel {
         }
         searchTask = task
         try? await task.value
-        if task == searchTask {
+        if paginationGeneration == generation {
             searchTask = nil
         }
         return !task.isCancelled
@@ -165,6 +188,7 @@ actor SourceViewModel {
 extension SourceViewModel {
 
     func setSource(_ source: Source?) {
+        invalidatePagination()
         self.source = source
     }
 
@@ -172,11 +196,18 @@ extension SourceViewModel {
         self.manga = manga
     }
 
+    func uniqueManga() -> [MangaInfo] {
+        manga = manga.unique()
+        return manga
+    }
+
     func setCurrentPage(_ currentPage: Int?) {
+        invalidatePagination()
         self.currentPage = currentPage
     }
 
     func setCurrentListing(_ currentListing: Int?) {
+        invalidatePagination()
         if let currentListing = currentListing {
             self.currentListing = listings[safe: currentListing]
         } else {
@@ -185,6 +216,7 @@ extension SourceViewModel {
     }
 
     func setTitleQuery(_ titleQuery: String?) {
+        invalidatePagination()
         self.titleQuery = titleQuery
     }
 

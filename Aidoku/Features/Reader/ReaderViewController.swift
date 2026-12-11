@@ -10,6 +10,21 @@ import SafariServices
 import SwiftUI
 import UIKit
 
+@MainActor
+final class ReaderSessionGeneration {
+    private(set) var didClaimSave = false
+
+    func claimSave() -> Bool {
+        guard !didClaimSave else { return false }
+        didClaimSave = true
+        return true
+    }
+
+    func matches(_ generation: ReaderSessionGeneration) -> Bool {
+        self === generation
+    }
+}
+
 class ReaderViewController: BaseObservingViewController {
     enum Reader {
         case paged
@@ -47,6 +62,14 @@ class ReaderViewController: BaseObservingViewController {
     private var sessionReadPages: Set<Int> = []
     private var sessionStartDate: Date?
     private var sessionLastInteraction: Date?
+    private var sessionGeneration = ReaderSessionGeneration()
+
+    private struct ReadingSessionSnapshot {
+        let generation: ReaderSessionGeneration
+        let startDate: Date?
+        let pagesRead: Int
+        let hasInteraction: Bool
+    }
 
     weak var reader: ReaderReaderDelegate?
 
@@ -503,9 +526,7 @@ class ReaderViewController: BaseObservingViewController {
         addObserver(forName: UIScene.didActivateNotification) { [weak self] _ in
             guard let self else { return }
             if self.sessionStartDate == nil {
-                self.sessionReadPages = [self.currentPage]
-                self.sessionStartDate = Date.now
-                self.sessionLastInteraction = nil
+                self.beginReadingSession(startingAt: self.currentPage)
             }
         }
         if #available(iOS 26.0, *) {
@@ -528,9 +549,7 @@ class ReaderViewController: BaseObservingViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
 
-        sessionReadPages = [self.currentPage]
-        sessionStartDate = Date.now
-        sessionLastInteraction = nil
+        beginReadingSession(startingAt: currentPage)
 
         if navigationController?.toolbar.alpha == 0 {
             hideBars()
@@ -556,10 +575,12 @@ class ReaderViewController: BaseObservingViewController {
 
         if !chaptersToRemoveDownload.isEmpty {
             Task {
-                await DownloadManager.shared.delete(chapters: chaptersToRemoveDownload.map {
+                let removed = await DownloadManager.shared.delete(chapters: chaptersToRemoveDownload.map {
                     .init(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: $0.key)
                 })
-                chaptersToRemoveDownload = []
+                if removed {
+                    chaptersToRemoveDownload = []
+                }
             }
         }
 
@@ -607,10 +628,45 @@ extension ReaderViewController {
         }
     }
 
+    private func beginReadingSession(startingAt page: Int?) {
+        sessionGeneration = ReaderSessionGeneration()
+        sessionReadPages.removeAll()
+        if let page {
+            sessionReadPages.insert(page)
+        }
+        sessionStartDate = Date.now
+        sessionLastInteraction = nil
+    }
+
+    private func captureReadingSession() -> ReadingSessionSnapshot {
+        ReadingSessionSnapshot(
+            generation: sessionGeneration,
+            startDate: sessionStartDate,
+            pagesRead: sessionReadPages.count,
+            hasInteraction: sessionLastInteraction != nil
+        )
+    }
+
     func updateReadPosition(
         currentPage: Int? = nil,
         totalPages: Int? = nil,
         chapter: AidokuRunner.Chapter? = nil
+    ) async {
+        await updateReadPosition(
+            currentPage: currentPage,
+            totalPages: totalPages,
+            chapter: chapter,
+            scrollPosition: currentPosition,
+            sessionSnapshot: captureReadingSession()
+        )
+    }
+
+    private func updateReadPosition(
+        currentPage: Int?,
+        totalPages: Int?,
+        chapter: AidokuRunner.Chapter?,
+        scrollPosition: Double?,
+        sessionSnapshot: ReadingSessionSnapshot
     ) async {
         let effectiveTotalPages = totalPages ?? toolbarView.totalPages ?? 0
         let effectiveCurrentPage = currentPage ?? self.currentPage
@@ -644,23 +700,30 @@ extension ReaderViewController {
             chapter: chapter,
             progress: currentPage,
             totalPages: totalPages,
-            scrollPosition: currentPosition,
+            scrollPosition: scrollPosition,
             completed: completed
         )
-        await saveReadingSession(chapter: chapter)
+        await saveReadingSession(chapter: chapter, snapshot: sessionSnapshot)
     }
 
-    private func saveReadingSession(chapter: AidokuRunner.Chapter? = nil) async {
-        guard let sessionStartDate else { return }
-        let pagesRead = sessionReadPages.count
-        if pagesRead > 0 && sessionLastInteraction != nil {
-            let chapter = chapter ?? self.chapter
+    private func saveReadingSession(
+        chapter: AidokuRunner.Chapter,
+        snapshot: ReadingSessionSnapshot
+    ) async {
+        guard let startDate = snapshot.startDate else { return }
+        if snapshot.pagesRead > 0,
+           snapshot.hasInteraction,
+           snapshot.generation.claimSave() {
+            // Claim this session before awaiting so concurrent saves cannot duplicate it.
             await HistoryManager.shared.addSession(
                 chapterId: .init(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key),
-                data: .init(startDate: sessionStartDate, endDate: .now, pagesRead: pagesRead)
+                data: .init(startDate: startDate, endDate: .now, pagesRead: snapshot.pagesRead)
             )
         }
-        self.sessionStartDate = nil
+        // A delayed save from the previous chapter must not clear the new session.
+        if sessionGeneration.matches(snapshot.generation) {
+            sessionStartDate = nil
+        }
     }
 
     func loadChapterList() async {
@@ -1147,9 +1210,9 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
         return current.isEmpty ? nextScanlators.isEmpty : !current.isDisjoint(with: nextScanlators)
     }
 
-    private func findBestChapterMatch(from index: Int, step: Int) -> AidokuRunner.Chapter {
+    private func findBestChapterMatch(from index: Int, step: Int, current: AidokuRunner.Chapter? = nil) -> AidokuRunner.Chapter {
         let firstCandidate = chapterList[index]
-        let currentScanlators = Set(chapter.scanlators ?? [])
+        let currentScanlators = Set((current ?? chapter).scanlators ?? [])
 
         var i = index
         while i >= 0 && i < chapterList.count {
@@ -1169,11 +1232,18 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     }
 
     func getNextChapter() -> AidokuRunner.Chapter? {
-        guard
-            var index = chapterList.firstIndex(of: chapter)
-        else {
-            return nil
-        }
+        getNextChapter(after: chapter, recordDuplicates: true)
+    }
+
+    func getNextChapter(after chapter: AidokuRunner.Chapter) -> AidokuRunner.Chapter? {
+        getNextChapter(after: chapter, recordDuplicates: false)
+    }
+
+    private func getNextChapter(
+        after anchor: AidokuRunner.Chapter,
+        recordDuplicates: Bool
+    ) -> AidokuRunner.Chapter? {
+        guard var index = chapterList.firstIndex(of: anchor) else { return nil }
 
         let skipDuplicates = UserDefaults.standard.bool(forKey: "Reader.skipDuplicateChapters")
         let markDuplicates = UserDefaults.standard.bool(forKey: "Reader.markDuplicateChapters")
@@ -1189,16 +1259,16 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
                 || DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
 
             if readable {
-                let isDuplicate = areDuplicates(new, chapter)
+                let isDuplicate = areDuplicates(new, anchor)
 
                 if nextChapterInList == nil {
                     nextChapterInList = new
                 }
-                if markDuplicates && isDuplicate {
+                if recordDuplicates && markDuplicates && isDuplicate {
                     chaptersToMark.append(new)
                 }
                 if !isDuplicate {
-                    return skipDuplicates ? findBestChapterMatch(from: index, step: -1) : nextChapterInList
+                    return skipDuplicates ? findBestChapterMatch(from: index, step: -1, current: anchor) : nextChapterInList
                 } else if !skipDuplicates && !markDuplicates {
                     return new
                 }
@@ -1209,12 +1279,18 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     }
 
     func getPreviousChapter() -> AidokuRunner.Chapter? {
-        guard
-            var index = chapterList.firstIndex(of: chapter)
-        else {
-            return nil
-        }
-        // find previous non-duplicate chapter
+        getPreviousChapter(before: chapter, recordDuplicates: true)
+    }
+
+    func getPreviousChapter(before chapter: AidokuRunner.Chapter) -> AidokuRunner.Chapter? {
+        getPreviousChapter(before: chapter, recordDuplicates: false)
+    }
+
+    private func getPreviousChapter(
+        before anchor: AidokuRunner.Chapter,
+        recordDuplicates: Bool
+    ) -> AidokuRunner.Chapter? {
+        guard var index = chapterList.firstIndex(of: anchor) else { return nil }
         let markDuplicates = UserDefaults.standard.bool(forKey: "Reader.markDuplicateChapters")
 
         index += 1
@@ -1226,11 +1302,11 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
                 || DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
 
             if readable {
-                let isDuplicate = areDuplicates(new, chapter)
+                let isDuplicate = areDuplicates(new, anchor)
                 if !isDuplicate {
-                    return findBestChapterMatch(from: index, step: 1)
+                    return findBestChapterMatch(from: index, step: 1, current: anchor)
                 }
-                if markDuplicates {
+                if recordDuplicates && markDuplicates {
                     chaptersToMark.append(new)
                 }
             }
@@ -1246,12 +1322,19 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
         let currentPage = currentPage
         let totalPages = toolbarView.totalPages
         let oldChapter = self.chapter
+        let sessionSnapshot = captureReadingSession()
+        let scrollPosition = currentPosition
         Task {
-            await updateReadPosition(currentPage: currentPage, totalPages: totalPages, chapter: oldChapter)
-            sessionReadPages = [self.currentPage]
-            sessionStartDate = Date.now
-            sessionLastInteraction = nil
+            await updateReadPosition(
+                currentPage: currentPage,
+                totalPages: totalPages,
+                chapter: oldChapter,
+                scrollPosition: scrollPosition,
+                sessionSnapshot: sessionSnapshot
+            )
         }
+        // Start the new session synchronously; the old chapter's save may suspend.
+        beginReadingSession(startingAt: nil)
 
         self.chapter = chapter
         self.chaptersToMark = [chapter]

@@ -17,6 +17,8 @@ class SourceSearchViewModel: ObservableObject {
     @Published var loadingInitial = true
     @Published var shouldScrollToTop = false
     @Published var bookmarkedItems: Set<String> = .init()
+    @Published private(set) var canContinueLoading = false
+    private var bookmarkOverrides: [String: Bool] = [:]
 
     private(set) var hasAppeared = false
     private(set) var hasMore = true
@@ -49,7 +51,11 @@ class SourceSearchViewModel: ObservableObject {
         force: Bool = false
     ) {
         guard force || currentSearch != searchText || currentFilters != filters else { return }
+        loadingInitial = true
         error = nil
+        canContinueLoading = false
+        entries = []
+        bookmarkedItems = []
         nextPage = 1
         hasMore = true
         currentSearch = searchText
@@ -66,18 +72,25 @@ class SourceSearchViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             do {
-                let result = try await source.getSearchMangaList(
-                    query: searchText,
-                    page: 1,
-                    filters: filters
-                )
-                guard !Task.isCancelled, searchGeneration == generation else { return }
-                let bookmarks = await loadBookmarks(entries: result.entries)
-                guard !Task.isCancelled, searchGeneration == generation else { return }
-                bookmarkedItems.formUnion(bookmarks)
-                hasMore = result.hasNextPage
-                entries = result.entries
-                nextPage = 2
+                // Skip a bounded number of empty opening pages so pagination
+                // does not depend on displaying a cell that does not exist yet.
+                for page in 1...3 {
+                    let result = try await source.getSearchMangaList(
+                        query: searchText,
+                        page: page,
+                        filters: filters
+                    )
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
+                    let bookmarks = await loadBookmarks(entries: result.entries)
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
+                    bookmarkedItems = mergingBookmarks(bookmarkedItems.union(bookmarks))
+                    hasMore = result.hasNextPage
+                    var keys = Set<String>()
+                    entries = result.entries.filter { keys.insert($0.key).inserted }
+                    nextPage = page + 1
+                    if !entries.isEmpty || !hasMore { break }
+                }
+                canContinueLoading = entries.isEmpty && hasMore
                 shouldScrollToTop = true
             } catch {
                 guard !Task.isCancelled, searchGeneration == generation else { return }
@@ -94,15 +107,20 @@ class SourceSearchViewModel: ObservableObject {
             await loadMoreTask?.value
             return
         }
+        guard currentSearch == searchText, currentFilters == filters else { return }
+        canContinueLoading = false
         let generation = searchGeneration
         let initialSearch = searchTask
         let task = Task {
+            var initialCount = entries.count
             defer {
                 if searchGeneration == generation {
                     loadMoreTask = nil
+                    canContinueLoading = hasMore && error == nil && entries.count == initialCount
                 }
             }
             await initialSearch?.value
+            initialCount = entries.count
             guard !Task.isCancelled, searchGeneration == generation, hasMore, error == nil else { return }
             do {
                 // Some sources return an empty intermediate page. Iterate
@@ -117,7 +135,7 @@ class SourceSearchViewModel: ObservableObject {
                     guard !Task.isCancelled, searchGeneration == generation else { return }
                     let bookmarks = await loadBookmarks(entries: result.entries)
                     guard !Task.isCancelled, searchGeneration == generation else { return }
-                    bookmarkedItems.formUnion(bookmarks)
+                    bookmarkedItems = mergingBookmarks(bookmarkedItems.union(bookmarks))
                     hasMore = result.hasNextPage
 
                     var entryKeys = Set(entries.map(\.key))
@@ -133,6 +151,28 @@ class SourceSearchViewModel: ObservableObject {
         }
         loadMoreTask = task
         await task.value
+    }
+
+    func bookmarkDidChange(_ id: MangaIdentifier, inLibrary: Bool) {
+        guard id.sourceKey == source.key else { return }
+        bookmarkOverrides[id.mangaKey] = inLibrary
+        if inLibrary {
+            bookmarkedItems.insert(id.mangaKey)
+        } else {
+            bookmarkedItems.remove(id.mangaKey)
+        }
+    }
+
+    private func mergingBookmarks(_ keys: Set<String>) -> Set<String> {
+        var result = keys
+        for (key, inLibrary) in bookmarkOverrides {
+            if inLibrary {
+                result.insert(key)
+            } else {
+                result.remove(key)
+            }
+        }
+        return result
     }
 
     private func loadBookmarks(entries: [AidokuRunner.Manga]) async -> Set<String> {

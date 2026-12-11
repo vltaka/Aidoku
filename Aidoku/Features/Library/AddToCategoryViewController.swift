@@ -118,17 +118,10 @@ extension AddToCategoryViewController {
             guard let self = self else { return UITableViewCell() }
             let cell = tableView.dequeueReusableCell(withIdentifier: "UITableViewCell", for: indexPath)
             cell.textLabel?.text = category
-            if self.multiselect {
-                if self.selectedCategories.contains(self.categories[indexPath.row]) {
-                    cell.accessoryType = .checkmark
-                } else {
-                    cell.accessoryType = .none
-                }
-            }
-            if self.disabledCategories.contains(category) {
-                cell.selectionStyle = .none
-                cell.textLabel?.textColor = .secondaryLabel
-            }
+            cell.accessoryType = self.multiselect && self.selectedCategories.contains(category) ? .checkmark : .none
+            let disabled = self.disabledCategories.contains(category)
+            cell.selectionStyle = disabled ? .none : .default
+            cell.textLabel?.textColor = disabled ? .secondaryLabel : .label
             return cell
         }
     }

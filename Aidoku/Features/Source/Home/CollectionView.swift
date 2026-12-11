@@ -167,8 +167,9 @@ extension CollectionView {
             heightDimension: .fractionalHeight(1)
         ))
 
-        let itemsPerPage = min(itemsPerPage, totalItems)
-        let viewHeight = CGFloat(itemsPerPage) * itemHeight + CGFloat(itemsPerPage - 1) * spacing
+        let itemHeight = max(1, itemHeight)
+        let itemsPerPage = max(1, min(itemsPerPage, max(1, totalItems)))
+        let viewHeight = max(1, CGFloat(itemsPerPage) * itemHeight + CGFloat(itemsPerPage - 1) * spacing)
 
         let getSection: (NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection = { environment in
             // with a fixed item width the groups pack at that width,

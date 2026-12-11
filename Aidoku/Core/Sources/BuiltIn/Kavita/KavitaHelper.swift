@@ -46,7 +46,8 @@ struct KavitaHelper: Sendable {
     }
 
     func getMirrors() -> [URL] {
-        UserDefaults.standard.stringArray(forKey: "\(sourceKey).mirrors")?.compactMap(URL.init) ?? []
+        UserDefaults.standard.stringArray(forKey: "\(sourceKey).mirrors")?
+            .compactMap { $0.urlWithTrailingSlash() } ?? []
     }
 
     func request<T: Decodable>(

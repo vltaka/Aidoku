@@ -48,51 +48,84 @@ actor ModelManager {
 
     private var imageModelCache: [String: ImageProcessingModel] = [:]
     private var cachedModelList: ModelList?
+    private var downloadRevisions: [String: UUID] = [:]
 
     // download a model from the server and save to local disk
     func downloadModel(_ model: ModelInfo) async throws {
-        let url = URL(string: model.file, relativeTo: Self.modelListUrl)!
+        guard let url = URL(string: model.file, relativeTo: Self.modelListUrl),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
+            throw URLError(.badURL)
+        }
         let fileName = (model.file as NSString).lastPathComponent
-        let fileURL = try modelsDirectory().appendingPathComponent(fileName)
-
-        var metadata = model
-        metadata.file = fileName // ensure file field is just the local file name
-        metadata.size = nil
-        let metadataData = try JSONEncoder().encode(metadata)
-
-        if fileName.hasSuffix(".mlpackage") {
-            // download as a zip
-            let tempZipURL = fileURL.appendingPathExtension("zip")
-            let tempModelURL = fileURL.appendingPathExtension("download")
-            let fm = FileManager.default
-            defer {
-                try? fm.removeItem(at: tempZipURL)
-                try? fm.removeItem(at: tempModelURL)
-            }
-            let (data, _) = try await URLSession.shared.data(from: url.appendingPathExtension("zip"))
-            try data.write(to: tempZipURL, options: .atomic)
-
-            // unzip before removing an existing installation
-            try fm.unzipItem(at: tempZipURL, to: tempModelURL)
-            if fm.fileExists(atPath: fileURL.path) {
-                try fm.removeItem(at: fileURL)
-            }
-            try fm.moveItem(at: tempModelURL, to: fileURL)
-        } else {
-            // download as a single file (.mlmodel)
-            let (data, _) = try await URLSession.shared.data(from: url)
-            try data.write(to: fileURL, options: .atomic)
+        guard fileName.hasSuffix(".mlpackage") || fileName.hasSuffix(".mlmodel") else {
+            throw URLError(.unsupportedURL)
+        }
+        let modelsRoot = try modelsDirectory()
+        let fileURL = modelsRoot.appendingPathComponent(fileName)
+        let revision = UUID()
+        downloadRevisions[fileName] = revision
+        defer {
+            if downloadRevisions[fileName] == revision { downloadRevisions[fileName] = nil }
         }
 
-        imageModelCache[fileName] = nil
+        let fm = FileManager.default
+        let stagingDirectory = modelsRoot.appendingPathComponent(".download-\(revision.uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        let stagedModel = stagingDirectory.appendingPathComponent(fileName)
+        let previousModel = stagingDirectory.appendingPathComponent("previous")
+        var preserveRecoveryCopy = false
+        defer {
+            if !preserveRecoveryCopy { try? fm.removeItem(at: stagingDirectory) }
+        }
 
-        let metadataURL = try metadataURL(forModelFile: fileName)
-        try metadataData.write(to: metadataURL, options: .atomic)
+        var metadata = model
+        metadata.file = fileName
+        metadata.size = nil
+        let metadataData = try JSONEncoder().encode(metadata)
+        let isPackage = fileName.hasSuffix(".mlpackage")
+        let (data, response) = try await URLSession.shared.data(from: isPackage ? url.appendingPathExtension("zip") : url)
+        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        try Task.checkCancellation()
+        guard downloadRevisions[fileName] == revision else { throw CancellationError() }
+
+        if isPackage {
+            let archiveURL = stagingDirectory.appendingPathComponent("model.zip")
+            try data.write(to: archiveURL, options: .atomic)
+            try fm.unzipItem(at: archiveURL, to: stagedModel)
+        } else {
+            try data.write(to: stagedModel, options: .atomic)
+        }
+        try Task.checkCancellation()
+
+        // Install only after the download/extraction succeeds. Keep the old
+        // model until both the model and its metadata have been saved.
+        let hadPreviousModel = fm.fileExists(atPath: fileURL.path)
+        if hadPreviousModel { try fm.moveItem(at: fileURL, to: previousModel) }
+        var installedNewModel = false
+        do {
+            try fm.moveItem(at: stagedModel, to: fileURL)
+            installedNewModel = true
+            let metadataURL = try metadataURL(forModelFile: fileName)
+            try metadataData.write(to: metadataURL, options: .atomic)
+        } catch {
+            do {
+                if installedNewModel { try fm.removeItem(at: fileURL) }
+                if hadPreviousModel { try fm.moveItem(at: previousModel, to: fileURL) }
+            } catch {
+                preserveRecoveryCopy = true
+                LogManager.logger.error("Failed to restore previous model; recovery copy at \(previousModel.path): \(error)")
+            }
+            throw error
+        }
+        imageModelCache[fileName] = nil
     }
 
     // remove a downloaded model from disk
     func removeModel(withFile modelFile: String) {
         let fileName = (modelFile as NSString).lastPathComponent
+        downloadRevisions[fileName] = nil
         guard let fileURL = try? modelsDirectory().appendingPathComponent(fileName) else { return }
 
         // remove model file

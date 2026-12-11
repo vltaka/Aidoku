@@ -98,15 +98,16 @@ struct AddSourceView: View {
                         } else {
                             ForEach(filteredSources, id: \.sourceId) { source in
                                 ExternalSourceTableCell(source: source, onInstall: {
+                                    let sourceID = source.sourceId
                                     Task {
-                                        let index = externalSources.firstIndex(of: source)
-                                        if let index {
-                                            let allInstalled = await checkAllSourcesInstalled()
-                                            withAnimation {
-                                                externalSources.remove(at: index)
-                                                if externalSources.isEmpty {
-                                                    allSourcesInstalled = allInstalled
-                                                }
+                                        let allInstalled = await checkAllSourcesInstalled()
+                                        guard let index = externalSources.firstIndex(where: { $0.sourceId == sourceID }) else {
+                                            return
+                                        }
+                                        withAnimation {
+                                            externalSources.remove(at: index)
+                                            if externalSources.isEmpty {
+                                                allSourcesInstalled = allInstalled
                                             }
                                         }
                                     }
@@ -326,6 +327,7 @@ struct AddSourceView: View {
         else { return ([], true) }
         let appVersion = SemanticVersion(appVersionString)
         let selectedLanguages = AppSettings.browse.languages.get()
+        let selectedLanguageCodes = Set(selectedLanguages.map(SourceLanguage.normalized))
         let contentRatings = AppSettings.browse.contentRatings.get()
 
         var allSourcesInstalled = true
@@ -357,8 +359,10 @@ struct AddSourceView: View {
                 if !contentRatings.contains(contentRating) {
                     return nil
                 }
-                // hide unselected languages
-                if !selectedLanguages.contains(where: { info.languages?.contains($0) ?? (info.lang == $0) }) {
+                // hide unselected languages; language lists may contain
+                // region-specific codes while the filter stores base codes
+                let sourceLanguages = info.languages ?? info.lang.map { [$0] } ?? []
+                if !SourceLanguage.matchesSelectedLanguage(sourceLanguages, selectedCodes: selectedLanguageCodes) {
                     return nil
                 }
                 return info.toInfo()

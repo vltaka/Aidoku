@@ -7,7 +7,7 @@
 
 import Foundation
 
-struct OAuthResponse {
+struct OAuthResponse: Sendable {
     var tokenType: String?
     var refreshToken: String?
     var accessToken: String?
@@ -29,6 +29,7 @@ extension OAuthResponse: Codable {
         refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
         accessToken = try container.decodeIfPresent(String.self, forKey: .accessToken)
         expiresIn = try container.decodeIfPresent(Int.self, forKey: .expiresIn)
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         askedForRefresh = try container.decodeIfPresent(Bool.self, forKey: .askedForRefresh) ?? false
     }
 
@@ -38,6 +39,8 @@ extension OAuthResponse: Codable {
         case accessToken = "access_token"
         case expiresIn = "expires_in"
 
+        // Keep our persisted timestamp distinct from providers' created_at formats.
+        case createdAt = "aidoku_created_at"
         case askedForRefresh = "asked_for_refresh"
     }
 }

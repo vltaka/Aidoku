@@ -11,6 +11,18 @@ import Foundation
 import Testing
 
 struct ComicInfoTests {
+    @Test func volumeNumbersAreConvertedWithoutTrapping() {
+        let manga = AidokuRunner.Manga(sourceKey: "s", key: "m", title: "Manga")
+        let cases: [(Float, Int?)] = [
+            (.nan, nil), (.infinity, nil), (-.infinity, nil), (1e30, nil),
+            (0, 0), (10, 10), (3.75, 3), (-3.75, -3)
+        ]
+        for (value, expected) in cases {
+            let chapter = AidokuRunner.Chapter(key: "c", volumeNumber: value)
+            #expect(ComicInfo.load(manga: manga, chapter: chapter).volume == expected)
+        }
+    }
+
     @Test func testParsing() throws {
         let comicInfoXML = """
         <?xml version="1.0" encoding="UTF-8"?>

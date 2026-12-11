@@ -31,7 +31,7 @@ struct BackupTrackItem: Codable, Hashable {
         obj.mangaId = mangaId
         obj.sourceId = sourceId
         obj.title = title
-        obj.chapterOffset = Int16(chapterOffset ?? 0)
+        obj.chapterOffset = Int16(clamping: chapterOffset ?? 0)
         return obj
     }
 }

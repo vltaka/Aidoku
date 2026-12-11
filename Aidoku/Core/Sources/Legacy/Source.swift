@@ -317,15 +317,15 @@ extension Source {
     func fetchSearchManga(query: String, filters: [FilterBase] = [], page: Int = 1) async throws -> MangaPageResult {
         var newFilters = filters
         newFilters.append(TitleFilter(value: query))
-        return await actor.getMangaList(filters: newFilters, page: page)
+        return try await actor.getMangaList(filters: newFilters, page: page)
     }
 
     func getMangaList(filters: [FilterBase], page: Int = 1) async throws -> MangaPageResult {
-        await actor.getMangaList(filters: filters, page: page)
+        try await actor.getMangaList(filters: filters, page: page)
     }
 
     func getMangaListing(listing: Listing, page: Int = 1) async throws -> MangaPageResult {
-        await actor.getMangaListing(listing: listing, page: page)
+        try await actor.getMangaListing(listing: listing, page: page)
     }
 
     func getMangaDetails(manga: Manga) async throws -> Manga {

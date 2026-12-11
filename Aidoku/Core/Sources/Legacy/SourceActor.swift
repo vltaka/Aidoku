@@ -23,29 +23,27 @@ actor SourceActor {
         try source.globalStore.vm.findFunction(name: "initialize").call()
     }
 
-    func getMangaList(filters: [FilterBase], page: Int = 1) -> MangaPageResult {
+    func getMangaList(filters: [FilterBase], page: Int = 1) throws -> MangaPageResult {
         let filterDescriptor = source.globalStore.storeStdValue(filters)
-
-        let pageResultDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_manga_list")
-            .call(filterDescriptor, Int32(page))) ?? -1
-
-        let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult ?? MangaPageResult(manga: [], hasNextPage: false)
-        source.globalStore.removeStdValue(pageResultDescriptor)
-        source.globalStore.removeStdValue(filterDescriptor)
-
+        defer { source.globalStore.removeStdValue(filterDescriptor) }
+        let pageResultDescriptor: Int32 = try source.globalStore.vm.findFunction(name: "get_manga_list")
+            .call(filterDescriptor, Int32(page))
+        defer { source.globalStore.removeStdValue(pageResultDescriptor) }
+        guard let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult else {
+            throw SourceError.missingValue
+        }
         return result
     }
 
-    func getMangaListing(listing: Listing, page: Int = 1) -> MangaPageResult {
+    func getMangaListing(listing: Listing, page: Int = 1) throws -> MangaPageResult {
         let listingDescriptor = source.globalStore.storeStdValue(listing)
-
-        let pageResultDescriptor: Int32 = (try? source.globalStore.vm.findFunction(name: "get_manga_listing")
-            .call(listingDescriptor, Int32(page))) ?? -1
-
-        let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult ?? MangaPageResult(manga: [], hasNextPage: false)
-        source.globalStore.removeStdValue(pageResultDescriptor)
-        source.globalStore.removeStdValue(listingDescriptor)
-
+        defer { source.globalStore.removeStdValue(listingDescriptor) }
+        let pageResultDescriptor: Int32 = try source.globalStore.vm.findFunction(name: "get_manga_listing")
+            .call(listingDescriptor, Int32(page))
+        defer { source.globalStore.removeStdValue(pageResultDescriptor) }
+        guard let result = source.globalStore.readStdValue(pageResultDescriptor) as? MangaPageResult else {
+            throw SourceError.missingValue
+        }
         return result
     }
 

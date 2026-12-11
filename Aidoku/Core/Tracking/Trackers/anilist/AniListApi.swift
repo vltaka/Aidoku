@@ -10,14 +10,17 @@ import UIKit
 actor AniListApi {
     private let encoder = JSONEncoder()
 
-    // Registered under Skitty's AniList account
-    nonisolated let oauth = OAuthClient(
-        id: "anilist",
-        clientId: "8912",
-        baseUrl: "https://anilist.co/api/v2/oauth"
-    )
+    nonisolated let oauth: OAuthClient
+    private let session: URLSession
 
-    var scoreType: String?
+    init(session: URLSession = .shared, oauth: OAuthClient? = nil) {
+        self.session = session
+        self.oauth = oauth ?? OAuthClient(
+            id: "anilist",
+            clientId: "8912",
+            baseUrl: "https://anilist.co/api/v2/oauth"
+        )
+    }
 }
 
 // MARK: - Data
@@ -32,46 +35,47 @@ extension AniListApi {
         return response.data?.Page
     }
 
-    func getMedia(id: Int) async -> Media? {
-        let response: GraphQLResponse<AniListMediaStatusResponse>? = try? await request(
+    func getMedia(id: Int) async throws -> Media? {
+        let response: GraphQLResponse<AniListMediaStatusResponse> = try await request(
             GraphQLVariableQuery(query: AniListQueries.mediaQuery, variables: AniListMediaStatusVars(id: id))
         )
-        return response?.data?.Media
+        return response.data?.Media
     }
 
-    func getMediaState(id: Int) async -> Media? {
-        let response: GraphQLResponse<AniListMediaStatusResponse>? = try? await request(
+    func getMediaState(id: Int) async throws -> Media? {
+        let response: GraphQLResponse<AniListMediaStatusResponse> = try await request(
             GraphQLVariableQuery(query: AniListQueries.mediaStatusQuery, variables: AniListMediaStatusVars(id: id))
         )
-        return response?.data?.Media
+        return response.data?.Media
     }
 
     @discardableResult
-    func update(media: Int, update: TrackUpdate) async throws -> GraphQLResponse<AniListUpdateResponse> {
+    func update(media: Int, update: TrackUpdate, generation: UUID? = nil) async throws -> GraphQLResponse<AniListUpdateResponse> {
         try await request(
             GraphQLVariableQuery(
                 query: AniListQueries.updateMediaQuery,
                 variables: AniListUpdateMediaVars(
                     id: media,
                     status: update.status != nil ? getStatusString(status: update.status!) : nil,
-                    progress: update.lastReadChapter != nil ? Int(update.lastReadChapter!) : nil,
+                    progress: update.lastReadChapter.flatMap(TrackUpdate.chapterInteger),
                     volumes: update.lastReadVolume,
                     score: update.score,
                     startedAt: encodeDate(update.startReadDate),
                     completedAt: encodeDate(update.finishReadDate)
                 )
-            )
+            ),
+            expectedGeneration: generation
         )
     }
 
-    func getUser() async -> User? {
-        let response: GraphQLResponse<AniListViewerResponse>? = try? await request(
+    func getUser() async throws -> User? {
+        let response: GraphQLResponse<AniListViewerResponse> = try await request(
             GraphQLQuery(query: AniListQueries.viewerQuery)
         )
-        return response?.data?.Viewer
+        return response.data?.Viewer
     }
 
-    private func request<T: Codable & Sendable, D: Encodable>(_ data: D) async throws -> GraphQLResponse<T> {
+    private func request<T: Codable & Sendable, D: Encodable>(_ data: D, expectedGeneration: UUID? = nil) async throws -> GraphQLResponse<T> {
         let url = URL(string: "https://graphql.anilist.co")!
         var request = await oauth.authorizedRequest(for: url)
 
@@ -79,7 +83,12 @@ extension AniListApi {
         request.httpMethod = "POST"
         request.httpBody = try encoder.encode(data)
 
-        let response: GraphQLResponse<T> = try await URLSession.shared.object(from: request)
+        let generation = try await oauth.generation(for: request)
+        if let expectedGeneration, expectedGeneration != generation { throw CancellationError() }
+        let (body, httpResponse) = try await session.data(for: request)
+        try await oauth.validateSession(generation)
+        try TrackingRequestError.validate(httpResponse)
+        let response = try JSONDecoder().decode(GraphQLResponse<T>.self, from: body)
         // check if token is invalid
         if response.errors?.contains(where: { $0.status == 400 }) ?? false {
             // don't show the relogin alert if we're not logged in in the first place
@@ -88,17 +97,18 @@ extension AniListApi {
             }
         }
 
+        if response.errors?.isEmpty == false {
+            throw TrackingRequestError.invalidResponse
+        }
         return response
     }
 
-    func getStoreType() async -> String {
-        if let scoreType {
-            return scoreType
-        }
-        let user = await getUser()
-        scoreType = user?.mediaListOptions?.scoreFormat
-        return scoreType ?? "POINT_10"
+    func getStoreType() async throws -> String {
+        // Do not retain account-specific preferences across an OAuth identity change.
+        guard let user = try await getUser() else { throw TrackingRequestError.invalidResponse }
+        return user.mediaListOptions?.scoreFormat ?? "POINT_10"
     }
+
 }
 
 private extension AniListApi {

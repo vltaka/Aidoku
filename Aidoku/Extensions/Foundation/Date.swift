@@ -8,6 +8,11 @@
 import Foundation
 
 extension Date {
+    /// Unix seconds truncated toward zero, or nil when the date cannot fit in Int.
+    var unixTimeSeconds: Int? {
+        Int(exactly: timeIntervalSince1970.rounded(.towardZero))
+    }
+
     func dateString(format: String) -> String? {
         let formatter = DateFormatter()
         formatter.dateFormat = format
@@ -36,8 +41,9 @@ extension Date {
 extension Date {
     static func makeRelativeDate(days: Int) -> String {
         let now = Date()
-        let date = now.addingTimeInterval(-86400 * Double(days))
-        let difference = Calendar.autoupdatingCurrent.dateComponents(Set([Calendar.Component.day]), from: date, to: now)
+        let calendar = Calendar.autoupdatingCurrent
+        let date = calendar.date(byAdding: .day, value: -days, to: now) ?? now
+        let difference = calendar.dateComponents([.day], from: date, to: now)
 
         // today or yesterday
         if days <= 1 {

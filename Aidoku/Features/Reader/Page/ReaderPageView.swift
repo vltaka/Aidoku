@@ -39,6 +39,7 @@ class ReaderPageView: UIView {
     private var imageWidthConstraint: NSLayoutConstraint?
     private var imageHeightConstraint: NSLayoutConstraint?
     private var imageTask: ImageTask?
+    private var imageProcessingTask: Task<UIImage?, Never>?
     private var sourceId: String?
     private var shouldShowLiveTextButton = false
     @available(iOS 16.0, *)
@@ -55,7 +56,7 @@ class ReaderPageView: UIView {
         set { dictionaryOverlayController.onLookup = newValue }
     }
 
-    private var completion: ((Bool) -> Void)?
+    private var pageLoadGeneration = UUID()
 
     // MARK: - Reload functionality properties
     private var currentPage: Page?
@@ -78,6 +79,9 @@ class ReaderPageView: UIView {
     }
 
     deinit {
+        imageTask?.cancel()
+        imageProcessingTask?.cancel()
+        liveTextTask?.cancel()
         cancelDictionaryTextAnalysis()
     }
 
@@ -137,7 +141,18 @@ class ReaderPageView: UIView {
 }
 
 extension ReaderPageView {
+    func cancelPageLoad() {
+        pageLoadGeneration = UUID()
+        imageTask?.cancel()
+        imageTask = nil
+        imageProcessingTask?.cancel()
+        imageProcessingTask = nil
+        cancelLiveTextAnalysis()
+        cancelDictionaryTextAnalysis()
+    }
+
     func setPage(_ page: Page, sourceId: String? = nil, skipProcessing: Bool = false) async -> Bool {
+        cancelPageLoad()
         // Store current page data for reload functionality
         self.currentPage = page
 
@@ -146,18 +161,46 @@ extension ReaderPageView {
         }
         cancelLiveTextAnalysis()
 
-        if var image = page.image {
+        if let image = page.image {
+            removeTextView()
+            currentImageRequest = nil
+            let generation = pageLoadGeneration
+            var processors: [ImageProcessing] = []
             if !skipProcessing {
                 if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
-                    image = CropBordersProcessor().process(image) ?? image
+                    processors.append(CropBordersProcessor())
                 }
                 if UserDefaults.standard.bool(forKey: "Reader.downsampleImages") {
-                    image = DownsampleProcessor(width: UIScreen.main.bounds.width).process(image) ?? image
+                    processors.append(DownsampleProcessor(width: UIScreen.main.bounds.width))
                 } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
-                    image = UpscaleProcessor().process(image) ?? image
+                    processors.append(UpscaleProcessor())
                 }
             }
-            setPageImage(image)
+            if processors.isEmpty {
+                guard !Task.isCancelled else { return false }
+                setPageImage(image)
+                return true
+            }
+            let imageProcessors = processors
+            let processingTask = Task.detached(priority: .userInitiated) { () -> UIImage? in
+                var image = image
+                for processor in imageProcessors {
+                    guard !Task.isCancelled else { return nil }
+                    image = processor.process(image) ?? image
+                }
+                return Task.isCancelled ? nil : image
+            }
+            imageProcessingTask = processingTask
+            defer {
+                if pageLoadGeneration == generation { imageProcessingTask = nil }
+            }
+            let processedImage = await withTaskCancellationHandler {
+                await processingTask.value
+            } onCancel: {
+                processingTask.cancel()
+            }
+            guard !Task.isCancelled, pageLoadGeneration == generation, let processedImage else { return false }
+            setPageImage(processedImage)
             return true
         } else if let zipURL = page.zipURL, let url = URL(string: zipURL), let filePath = page.imageURL {
             return await setPageImage(zipURL: url, filePath: filePath)
@@ -219,38 +262,11 @@ extension ReaderPageView {
 
     func setPageImage(url: URL, context: PageContext? = nil, sourceId: String? = nil) async -> Bool {
         // remove text view if it exists
-        if let textView {
-            textView.view.removeFromSuperview()
-            textView.didMove(toParent: nil)
-            self.textView = nil
-        }
+        removeTextView()
 
-        let request: ImageRequest
-
-        if let imageTask {
-            switch imageTask.state {
-                case .running:
-                    if completion != nil {
-                        completion!(imageView.image != nil)
-                    }
-                    return await withCheckedContinuation({ continuation in
-                        self.completion = { success in
-                            self.completion = nil
-                            continuation.resume(returning: success)
-                        }
-                    })
-                case .completed:
-                    if imageView.image == nil {
-                        request = imageTask.request
-                    } else {
-                        return true
-                    }
-                case .cancelled:
-                    request = imageTask.request
-            }
-        } else {
-            request = await Self.imageRequest(url: url, context: context, sourceKey: sourceId)
-        }
+        let generation = pageLoadGeneration
+        let request = await Self.imageRequest(url: url, context: context, sourceKey: sourceId)
+        guard !Task.isCancelled, pageLoadGeneration == generation else { return false }
 
         // Store current image request for reload functionality
         self.currentImageRequest = request
@@ -264,60 +280,66 @@ extension ReaderPageView {
     }
 
     private func startImageTask(_ request: ImageRequest) async -> Bool {
-        imageTask = ImagePipeline.shared.loadImage(
+        let generation = pageLoadGeneration
+        let imageTask = ImagePipeline.shared.loadImage(
             with: request,
             progress: { [weak self] _, completed, total in
-                guard let self else { return }
+                guard let self, self.pageLoadGeneration == generation, total > 0 else { return }
                 self.progressView.setProgress(value: Float(completed) / Float(total), withAnimation: false)
             },
             completion: { _ in }
         )
-        // hide progress view when task completes
+        self.imageTask = imageTask
         defer {
-            progressView.isHidden = true
-            imageTask = nil
+            if pageLoadGeneration == generation {
+                progressView.isHidden = true
+                self.imageTask = nil
+            }
         }
         do {
-            let response = try await imageTask?.response
-            guard let response else {
-                return false
+            let response = try await withTaskCancellationHandler {
+                try await imageTask.response
+            } onCancel: {
+                imageTask.cancel()
             }
+            guard !Task.isCancelled, pageLoadGeneration == generation else { return false }
             setPageImage(response.image, gifData: response.container.type == .gif ? response.container.data : nil)
-            completion?(true)
             return true
         } catch {
+            guard !Task.isCancelled, pageLoadGeneration == generation else { return false }
             // we can still send to image processor even if the request failed
             if request.userInfo[.processesKey] as? Bool == true {
                 let processor = request.processors.first(where: { $0 is PageInterceptorProcessor }) as? PageInterceptorProcessor
                 if let processor {
                     let result: Nuke.ImageContainer?
-                    switch error {
-                        case .dataLoadingFailed, .dataIsEmpty, .decodingFailed:
-                            result = await Task.detached {
+                    switch error as? ImagePipeline.Error {
+                        case .dataLoadingFailed?, .dataIsEmpty?, .decodingFailed?:
+                            let processingTask = Task.detached {
                                 try? processor.processWithoutImage(request: request)
-                            }.value
+                            }
+                            result = await withTaskCancellationHandler {
+                                await processingTask.value
+                            } onCancel: {
+                                processingTask.cancel()
+                            }
                         default:
                             result = nil
                     }
+                    guard !Task.isCancelled, pageLoadGeneration == generation else { return false }
                     if let result {
                         setPageImage(result.image, gifData: result.type == .gif ? result.data : nil)
-                        completion?(true)
                         return true
                     }
                 }
             }
-            completion?(false)
             return false
         }
     }
 
     func setPageImage(base64: String, key: Int) async -> Bool {
+        let generation = pageLoadGeneration
         // remove text view if it exists
-        if let textView {
-            textView.view.removeFromSuperview()
-            textView.didMove(toParent: nil)
-            self.textView = nil
-        }
+        removeTextView()
 
         let fullKey = "\(key)-\(ImageProcessingSettingsKey.getProcessorSettingsKey())"
         let request = ImageRequest(id: fullKey, data: { Data() })
@@ -327,7 +349,9 @@ extension ReaderPageView {
 
         progressView.setProgress(value: 0, withAnimation: false)
         progressView.isHidden = false
-        defer { progressView.isHidden = true }
+        defer {
+            if pageLoadGeneration == generation { progressView.isHidden = true }
+        }
 
         if ImagePipeline.shared.cache.containsCachedImage(for: request) {
             let imageContainer = ImagePipeline.shared.cache.cachedImage(for: request)
@@ -335,8 +359,9 @@ extension ReaderPageView {
             return true
         }
 
-        let image: UIImage? = await Task.detached {
+        let processingTask = Task.detached { () -> UIImage? in
             guard
+                !Task.isCancelled,
                 let imageData = Data(base64Encoded: base64),
                 var image = UIImage(data: imageData)
             else {
@@ -362,8 +387,17 @@ extension ReaderPageView {
             }
 
             return image
-        }.value
-        guard let image else { return false }
+        }
+        imageProcessingTask = processingTask
+        defer {
+            if pageLoadGeneration == generation { imageProcessingTask = nil }
+        }
+        let image: UIImage? = await withTaskCancellationHandler {
+            await processingTask.value
+        } onCancel: {
+            processingTask.cancel()
+        }
+        guard !Task.isCancelled, pageLoadGeneration == generation, let image else { return false }
 
         ImagePipeline.shared.cache.storeCachedImage(ImageContainer(image: image), for: request)
         setPageImage(image)
@@ -372,30 +406,26 @@ extension ReaderPageView {
     }
 
     func setPageImage(zipURL: URL, filePath: String) async -> Bool {
+        let generation = pageLoadGeneration
         guard let extractedURL = await temporaryPageStore.storeArchiveEntry(
             from: zipURL,
             path: filePath
-        ) else {
+        ), !Task.isCancelled, pageLoadGeneration == generation else {
             return false
         }
 
         if filePath.lowercased().hasSuffix(".txt") {
-            guard
-                let data = try? Data(contentsOf: extractedURL),
-                let text = String(data: data, encoding: .utf8)
-            else {
-                return false
-            }
+            let text = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: extractedURL) else { return nil as String? }
+                return String(data: data, encoding: .utf8)
+            }.value
+            guard !Task.isCancelled, pageLoadGeneration == generation, let text else { return false }
             setPageText(text: text)
             return true
         }
 
         // remove text view if it exists
-        if let textView {
-            textView.view.removeFromSuperview()
-            textView.didMove(toParent: nil)
-            self.textView = nil
-        }
+        removeTextView()
 
         return await setPageImage(url: extractedURL)
     }
@@ -432,8 +462,11 @@ extension ReaderPageView {
     }
 
     func setPageText(text: String) {
+        cancelLiveTextAnalysis()
         cancelDictionaryTextAnalysis()
         clearDictionaryOverlays()
+        currentImageRequest = nil
+        imageView.stopAnimatingGIF()
         imageView.image = nil
         progressView.isHidden = true
 
@@ -469,7 +502,17 @@ extension ReaderPageView {
         }
     }
 
+    private func removeTextView() {
+        guard let textView else { return }
+        textView.willMove(toParent: nil)
+        textView.view.removeFromSuperview()
+        textView.removeFromParent()
+        self.textView = nil
+    }
+
     func setPageImage(_ image: UIImage?, gifData: Data? = nil) {
+        removeTextView()
+        imageView.stopAnimatingGIF()
         imageView.image = image
         if let gifData {
             imageView.animate(withGIFData: gifData)

@@ -346,6 +346,14 @@ extension AppDelegate {
             UserDefaults.standard.removeObject(forKey: "currentVersion")
         }
 
+        let shouldMigrateSources = SourceManager.oldDirectory.exists
+        if shouldMigrateSources {
+            // Retry an interrupted source migration even if the app version was already advanced.
+            Task.detached {
+                await self.migrateSources()
+            }
+        }
+
         guard currentVersion != settingsVersion else {
             return
         }
@@ -356,13 +364,6 @@ extension AppDelegate {
         if settingsVersion == "0.5" {
             Task.detached {
                 await self.migrateHistory()
-            }
-        }
-
-        // migration for 0.8.2
-        if SourceManager.oldDirectory.exists {
-            Task.detached {
-                await self.migrateSources()
             }
         }
 
@@ -462,17 +463,43 @@ extension AppDelegate {
         }
 
         // handle lastUpdatedChapters addition
-        await CoreDataManager.shared.container.performBackgroundTask { context in
-            let items = CoreDataManager.shared.getLibraryManga(context: context)
+        let libraryDatesSaved = await CoreDataManager.shared.container.performBackgroundTask { context in
+            let items: [LibraryMangaObject]
+            do {
+                items = try context.fetch(LibraryMangaObject.fetchRequest())
+            } catch {
+                LogManager.logger.error("Failed to fetch library manga during source migration: \(error)")
+                return false
+            }
             // if lastUpdatedChapters is set to the default value, update default to lastUpdated
             for item in items where item.lastUpdatedChapters.timeIntervalSince1970 == 21600 {
                 item.lastUpdatedChapters = item.lastUpdated
             }
+            guard context.hasChanges else { return true }
+            do {
+                try context.save()
+                return true
+            } catch {
+                context.rollback()
+                LogManager.logger.error("Failed to save source migration library dates: \(error)")
+                return false
+            }
+        }
+        guard libraryDatesSaved else {
+            LogManager.logger.error("Source migration stopped because library dates were not saved")
+            await hideLoadingIndicator()
+            return
         }
 
         // move all sources in old sources directory to the new one
-        FileManager.default.moveFiles(in: SourceManager.oldDirectory, to: SourceManager.directory)
-        SourceManager.oldDirectory.removeItem()
+        do {
+            try FileManager.default.moveFiles(in: SourceManager.oldDirectory, to: SourceManager.directory)
+            try FileManager.default.removeItem(at: SourceManager.oldDirectory)
+        } catch {
+            LogManager.logger.error("Failed to migrate source files: \(error)")
+            await hideLoadingIndicator()
+            return
+        }
         await SourceManager.shared.reloadSources()
 
         await hideLoadingIndicator()
@@ -487,10 +514,12 @@ extension AppDelegate {
             return
         }
         Task {
-            await DownloadManager.shared.delete(chapters: chapterKeys.map {
+            let removed = await DownloadManager.shared.delete(chapters: chapterKeys.map {
                 .init(sourceKey: $0.sourceKey, mangaKey: $0.mangaKey, chapterKey: $0.chapterKey)
             })
-            UserDefaults.standard.removeObject(forKey: "Data.chaptersToBeDeleted")
+            if removed {
+                UserDefaults.standard.removeObject(forKey: "Data.chaptersToBeDeleted")
+            }
         }
     }
 

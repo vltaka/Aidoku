@@ -110,10 +110,6 @@ struct TrackerSearchView: View {
             .animation(.default, value: results)
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: query) { _ in
-                guard !query.isEmpty else {
-                    results = []
-                    return
-                }
                 search(query: query, delay: true)
             }
             .onChange(of: includeNsfw) { _ in
@@ -128,11 +124,7 @@ struct TrackerSearchView: View {
                 bookmarkIcon: UIImage(systemName: "slider.horizontal.3")?
                     .withTintColor(.tintColor, renderingMode: .alwaysOriginal), // doesn't work ios 26
                 onSubmit: {
-                    if query.isEmpty {
-                        results = []
-                    } else {
-                        search(query: query, delay: false)
-                    }
+                    search(query: query, delay: false)
                 },
                 onBookmarkPress: {
                     showSearchOptions = true
@@ -140,39 +132,49 @@ struct TrackerSearchView: View {
             )
             .environment(\.autocorrectionDisabled, true)
             .task {
-                do {
-                    results = try await tracker.search(for: manga, includeNsfw: includeNsfw)
-                } catch {
-                    LogManager.logger.error("Failed to search tracker \(tracker.id): \(error)")
-                }
-                withAnimation {
-                    loading = false
-                }
+                search(query: query, delay: false, forManga: true)
+            }
+            .onDisappear {
+                searchTask?.cancel()
             }
         }
     }
 
-    func search(query: String, delay: Bool) {
+    func search(query: String, delay: Bool, forManga: Bool = false) {
         searchTask?.cancel()
+        selectedItem = nil
+        searchError = nil
+        guard forManga || !query.isEmpty else {
+            results = []
+            loading = false
+            return
+        }
+        loading = true
+        let includeNsfw = includeNsfw
         searchTask = Task {
             if delay {
                 try? await Task.sleep(nanoseconds: 300_000_000) // 0.3 second delay
             }
             guard !Task.isCancelled else { return }
 
-            withAnimation {
-                searchError = nil
-            }
-
             do {
-                results = try await tracker.search(title: query, includeNsfw: includeNsfw)
+                let items: [TrackSearchItem]
+                if forManga {
+                    items = try await tracker.search(for: manga, includeNsfw: includeNsfw)
+                } else {
+                    items = try await tracker.search(title: query, includeNsfw: includeNsfw)
+                }
+                guard !Task.isCancelled else { return }
+                results = items
             } catch {
+                guard !Task.isCancelled else { return }
                 LogManager.logger.error("Failed to search tracker \(tracker.id): \(error)")
                 withAnimation {
                     searchError = error
                     results = []
                 }
             }
+            loading = false
         }
     }
 
@@ -182,6 +184,7 @@ struct TrackerSearchView: View {
             let result = results.first(where: { $0.id == selectedItem })
         else { return }
 
+        searchTask?.cancel()
         loading = true
 
         Task {

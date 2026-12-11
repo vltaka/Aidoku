@@ -21,8 +21,9 @@ struct GetButton: View {
 
     var body: some View {
         Button {
+            guard buttonState != .loading else { return }
+            buttonState = .loading
             Task {
-                buttonState = .loading
                 let success = await action()
                 buttonState = success ? .default : .error
             }

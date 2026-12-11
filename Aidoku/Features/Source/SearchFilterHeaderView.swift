@@ -19,6 +19,7 @@ struct SearchFilterHeaderView: View {
     var onFilterButtonClick: (() -> Void)?
 
     @State private var error: Error?
+    @State private var loadGeneration = UUID()
 
     var body: some View {
         Group {
@@ -45,21 +46,24 @@ struct SearchFilterHeaderView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("refresh-filters"))) { _ in
             error = nil
-            Task {
-                await loadFilters()
-            }
+            filters = nil
+            loadGeneration = UUID()
         }
-        .task {
+        .task(id: loadGeneration) {
             guard filters == nil else { return }
-            await self.loadFilters()
+            await loadFilters(generation: loadGeneration)
         }
     }
 
-    func loadFilters() async {
+    func loadFilters(generation: UUID? = nil) async {
+        let generation = generation ?? loadGeneration
         do {
-            filters = try await source.getSearchFilters()
-            filtersEmpty = filters?.isEmpty ?? true
+            let newFilters = try await source.getSearchFilters()
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            filters = newFilters
+            filtersEmpty = newFilters.isEmpty
         } catch {
+            guard !Task.isCancelled, loadGeneration == generation else { return }
             withAnimation {
                 self.error = error
             }

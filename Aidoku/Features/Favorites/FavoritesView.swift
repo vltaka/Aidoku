@@ -22,6 +22,7 @@ struct FavoritesView: View {
     @EnvironmentObject private var path: NavigationCoordinator
 
     @State private var sources: [AidokuRunner.Source] = []
+    @State private var sourceFingerprint: [String]?
     @State private var filterDefinitions: [AidokuRunner.Filter] = []
     @State private var filters: [FilterValue] = []
 
@@ -39,6 +40,7 @@ struct FavoritesView: View {
     // keys instead re-fetched on every filter change whenever a
     // source had no results, because its group never appears.
     @State private var loadedEligibleKeys: [String]?
+    @State private var loadingPages: [String: UUID] = [:]
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
@@ -413,6 +415,7 @@ struct FavoritesView: View {
         resultsGeneration += 1
         loadedEligibleKeys = nil
         selection = nil
+        resultLoading = false
         resultGroups = []
     }
 
@@ -421,6 +424,7 @@ struct FavoritesView: View {
         loadedEligibleKeys = nil
         selection = item
         resultGroups = []
+        resultLoading = false
         guard !eligibleSources(for: item).isEmpty else { return }
         Task {
             await loadResults()
@@ -437,9 +441,11 @@ struct FavoritesView: View {
             resultsGeneration += 1
             loadedEligibleKeys = eligibleKeys
             resultGroups = []
+            resultLoading = false
             return
         }
         if loadedEligibleKeys != eligibleKeys {
+            resultsGeneration += 1
             Task {
                 await loadResults()
             }
@@ -448,6 +454,7 @@ struct FavoritesView: View {
 
     private func loadResults() async {
         guard let selection else { return }
+        resultsGeneration += 1
         let generation = resultsGeneration
         let eligible = eligibleSources(for: selection)
         guard !eligible.isEmpty else {
@@ -467,6 +474,7 @@ struct FavoritesView: View {
         var groups: [ResultGroup] = []
         var index = 0
         while index < eligible.count {
+            guard !Task.isCancelled, generation == resultsGeneration else { return }
             let chunk = Array(eligible[index ..< min(index + 3, eligible.count)])
             let fetched: [(String, AidokuRunner.MangaPageResult?)] = await withTaskGroup(
                 of: (String, AidokuRunner.MangaPageResult?).self
@@ -483,10 +491,11 @@ struct FavoritesView: View {
                 return collected
             }
             for source in chunk {
-                if let result = fetched.first(where: { $0.0 == source.key })?.1, !result.entries.isEmpty {
+                if let result = fetched.first(where: { $0.0 == source.key })?.1 {
+                    var seen: Set<MangaIdentifier> = []
                     groups.append(ResultGroup(
                         source: source,
-                        entries: result.entries,
+                        entries: result.entries.filter { seen.insert($0.identifier).inserted },
                         page: 1,
                         hasNextPage: result.hasNextPage
                     ))
@@ -500,7 +509,7 @@ struct FavoritesView: View {
         // top of the newer state (the selection check alone let a
         // slow load for the same favorite overwrite the results of
         // the filters picked in the meantime)
-        guard generation == resultsGeneration, self.selection == selection else { return }
+        guard !Task.isCancelled, generation == resultsGeneration, self.selection == selection else { return }
         resultGroups = groups
         loadedEligibleKeys = eligible.map { $0.key }
     }
@@ -509,12 +518,18 @@ struct FavoritesView: View {
         guard
             let selection,
             let index = resultGroups.firstIndex(where: { $0.id == groupId }),
-            resultGroups[index].hasNextPage
+            resultGroups[index].hasNextPage,
+            loadingPages[groupId] == nil
         else { return }
+        let token = UUID()
+        loadingPages[groupId] = token
+        defer {
+            if loadingPages[groupId] == token { loadingPages[groupId] = nil }
+        }
         let group = resultGroups[index]
         let generation = resultsGeneration
         let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1)
-        guard let result, generation == resultsGeneration, self.selection == selection else { return }
+        guard let result, !Task.isCancelled, generation == resultsGeneration, self.selection == selection else { return }
         guard let newIndex = resultGroups.firstIndex(where: { $0.id == groupId }) else { return }
         // the results may have been reloaded while this page was in
         // flight; writing the captured page number into the fresh
@@ -522,8 +537,8 @@ struct FavoritesView: View {
         // never backfilled). Only append when the group is still on
         // the page this load started from.
         guard resultGroups[newIndex].page == group.page else { return }
-        let known = Set(resultGroups[newIndex].entries.map { $0.identifier })
-        resultGroups[newIndex].entries += result.entries.filter { !known.contains($0.identifier) }
+        var known = Set(resultGroups[newIndex].entries.map { $0.identifier })
+        resultGroups[newIndex].entries += result.entries.filter { known.insert($0.identifier).inserted }
         resultGroups[newIndex].page = group.page + 1
         resultGroups[newIndex].hasNextPage = result.hasNextPage
     }
@@ -542,10 +557,16 @@ struct FavoritesView: View {
         let fingerprint = { (list: [AidokuRunner.Source]) in
             list.map { "\($0.key)|\($0.name)|\($0.getSelectedLanguages().sorted().joined(separator: ","))" }
         }
-        if fingerprint(newSources) == fingerprint(sources), !filterDefinitions.isEmpty {
+        let newFingerprint = fingerprint(newSources)
+        sources = newSources
+        // A source may have a new runner while retaining the same metadata.
+        // Invalidate result requests even when the filter definitions can be reused.
+        loadedEligibleKeys = nil
+        if newFingerprint == sourceFingerprint, !filterDefinitions.isEmpty {
+            refreshResultsForFilters()
             return
         }
-        sources = newSources
+        sourceFingerprint = newFingerprint
 
         var definitions: [AidokuRunner.Filter] = [
             .init(

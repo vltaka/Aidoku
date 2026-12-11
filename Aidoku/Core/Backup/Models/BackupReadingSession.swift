@@ -38,7 +38,7 @@ struct BackupReadingSession: Codable, Hashable {
 
     func toObject(context: NSManagedObjectContext) -> ReadingSessionObject {
         let object = ReadingSessionObject(context: context)
-        object.pagesRead = Int16(pagesRead)
+        object.pagesRead = Int16(clamping: pagesRead)
         object.startDate = startDate
         object.endDate = endDate
         return object

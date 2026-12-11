@@ -16,6 +16,7 @@ class SearchViewController: UIViewController {
     private var isSearchBarActive = false
     private var waitingForSearchPresentation = false
     private var hasLoadedSources = false
+    private var sourceLoadGeneration = UUID()
     private var cancellables = Set<AnyCancellable>()
 
     private var sources: [AidokuRunner.Source] = [] {
@@ -75,9 +76,11 @@ class SearchViewController: UIViewController {
             searchText: searchTextBinding,
             searchCommitToggle: searchCommitToggleBinding,
             filters: filtersBinding,
-            openResult: open(result:),
-            dismissKeyboard: {
-                self.searchController.searchBar.resignFirstResponder()
+            openResult: { [weak self] result in
+                self?.open(result: result)
+            },
+            dismissKeyboard: { [weak self] in
+                self?.searchController.searchBar.resignFirstResponder()
             },
             path: NavigationCoordinator(rootViewController: self)
         )
@@ -124,11 +127,12 @@ class SearchViewController: UIViewController {
         return FilterHeaderView(
             filters: filters,
             enabledFilters: filtersBinding,
-            onFilterSheetDismiss: {
-                Task { @MainActor in
+            onFilterSheetDismiss: { [weak self] in
+                Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 100_000_000)
-                    if self.isSearchBarActive {
-                        self.searchController.searchBar.becomeFirstResponder()
+                    guard !Task.isCancelled else { return }
+                    if self?.isSearchBarActive == true {
+                        self?.searchController.searchBar.becomeFirstResponder()
                     }
                 }
             }
@@ -334,7 +338,11 @@ class SearchViewController: UIViewController {
     }
 
     private func loadSources() async {
-        sources = await SourceManager.shared.getLoadedSources(sorted: true)
+        let generation = UUID()
+        sourceLoadGeneration = generation
+        let loadedSources = await SourceManager.shared.getLoadedSources(sorted: true)
+        guard !Task.isCancelled, sourceLoadGeneration == generation else { return }
+        sources = loadedSources
         hasLoadedSources = true
 
         // ensure filters don't reference removed sources
@@ -359,6 +367,7 @@ class SearchViewController: UIViewController {
             }
             return $0
         }
+        viewModel.updateSources(sources)
     }
 
     private func loadSourceLanguages() {
@@ -410,19 +419,21 @@ class SearchViewController: UIViewController {
     }
 
     private func open(result: SearchContentView.ViewModel.SearchResult) {
+        guard result.query == searchText else { return }
+        let query = result.query
         if let legacySource = result.source.legacySource {
             let sourceController = SourceViewController(source: legacySource)
             sourceController.hidesListings = true
-            sourceController.navigationItem.searchController?.searchBar.text = searchText
+            sourceController.navigationItem.searchController?.searchBar.text = query
             Task {
-                await sourceController.viewModel.setTitleQuery(searchText)
+                await sourceController.viewModel.setTitleQuery(query)
                 await sourceController.viewModel.setCurrentPage(1)
                 await sourceController.viewModel.setManga(result.result.entries.map { $0.toOld().toInfo() })
                 await sourceController.viewModel.setHasMore(result.result.hasNextPage)
                 navigationController?.pushViewController(sourceController, animated: true)
             }
         } else {
-            let sourceController = NewSourceViewController(source: result.source, onlySearch: true, searchQuery: searchText)
+            let sourceController = NewSourceViewController(source: result.source, onlySearch: true, searchQuery: query)
             navigationController?.pushViewController(sourceController, animated: true)
         }
     }

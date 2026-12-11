@@ -10,7 +10,7 @@ import CoreData
 extension CoreDataManager {
     /// Remove all history objects.
     func clearHistory(context: NSManagedObjectContext) {
-        clear(request: HistoryObject.fetchRequest(), context: context)
+        _ = clear(request: HistoryObject.fetchRequest(), context: context)
     }
 
     /// Remove all history objects from manga not in library
@@ -41,7 +41,7 @@ extension CoreDataManager {
         }
 
         request.predicate = excludePredicate
-        clear(request: request, context: context)
+        _ = clear(request: request, context: context)
     }
 
     /// Gets all history objects.
@@ -121,7 +121,8 @@ extension CoreDataManager {
         }
     }
 
-    func removeHistory(chapterIds: [ChapterIdentifier]) async {
+    @discardableResult
+    func removeHistory(chapterIds: [ChapterIdentifier]) async -> Bool {
         await container.performBackgroundTask { context in
             do {
                 for chapterId in chapterIds {
@@ -133,8 +134,11 @@ extension CoreDataManager {
                     }
                 }
                 try context.save()
+                return true
             } catch {
+                context.rollback()
                 LogManager.logger.error("CoreDataManager.removeHistory(sourceId:mangaId:chapterIds:): \(error.localizedDescription)")
+                return false
             }
         }
     }
@@ -176,6 +180,8 @@ extension CoreDataManager {
     func getReadingHistory(mangaId: MangaIdentifier) async -> [String: (page: Int, date: Int)] {
         await container.performBackgroundTask { context in
             let objects = self.getHistoryForManga(mangaId: mangaId, context: context)
+                .sorted { ($0.dateRead ?? .distantPast) > ($1.dateRead ?? .distantPast) }
+            var survivors: [String: HistoryObject] = [:]
 
             var needsSave = false
             var historyDict: [String: (page: Int, date: Int)] = [:]
@@ -184,11 +190,12 @@ extension CoreDataManager {
 
             for history in objects {
                 // remove duplicate read history objects for the same chapter
-                if historyDict[history.chapterId] != nil {
+                if let survivor = survivors[history.chapterId] {
                     needsSave = true
-                    context.delete(history)
+                    self.mergeDuplicate(history, into: survivor, context: context)
                     continue
                 }
+                survivors[history.chapterId] = history
                 // link history to chapter if link is missing
                 if inLibrary && history.chapter == nil {
                     if let chapter = self.getChapter(
@@ -205,7 +212,7 @@ extension CoreDataManager {
                 }
                 historyDict[history.chapterId] = (
                     history.completed ? -1 : Int(history.progress),
-                    Int(history.dateRead?.timeIntervalSince1970 ?? -1)
+                    history.dateRead?.unixTimeSeconds ?? -1
                 )
             }
 
@@ -245,10 +252,10 @@ extension CoreDataManager {
             chapterId: chapterId,
             context: context
         )
-        historyObject.progress = Int16(progress)
+        historyObject.progress = Int16(clamping: progress)
         historyObject.dateRead = dateRead ?? Date()
         if let totalPages {
-            historyObject.total = Int16(totalPages)
+            historyObject.total = Int16(clamping: totalPages)
         }
         if let scrollPosition {
             historyObject.scrollPosition = NSNumber(value: scrollPosition)

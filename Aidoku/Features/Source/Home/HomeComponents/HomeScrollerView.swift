@@ -22,7 +22,7 @@ struct HomeScrollerView: View {
     @State private var coverHeight: CGFloat = 180
     @State private var titleSize: CGFloat = 17
     @State private var bookmarkedItems: Set<String> = .init()
-    @State private var loadedBookmarks = false
+    @State private var bookmarkGeneration = UUID()
     @State private var scrolledEntryIndex: Int?
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
@@ -219,10 +219,8 @@ struct HomeScrollerView: View {
                 }
                 .scrollViewAlignedPlease()
                 .scrollPositionPlease(id: $scrolledEntryIndex)
-                .task {
-                    if !loadedBookmarks {
-                        await loadBookmarked()
-                    }
+                .task(id: bookmarkGeneration) {
+                    await loadBookmarked()
                 }
                 .task {
                     enqueueAutoTranslations()
@@ -234,18 +232,18 @@ struct HomeScrollerView: View {
                     enqueueAutoTranslations()
                 }
                 .onChange(of: entries) { _ in
-                    Task {
-                        await loadBookmarked()
-                    }
+                    bookmarkGeneration = UUID()
                 }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
             guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+            bookmarkGeneration = UUID()
             bookmarkedItems.insert(id.mangaKey)
         }
         .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
             guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+            bookmarkGeneration = UUID()
             bookmarkedItems.remove(id.mangaKey)
         }
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.scrollerCoverHeight.key))) { _ in
@@ -262,8 +260,12 @@ struct HomeScrollerView: View {
     }
 
     func loadBookmarked() async {
-        guard !entries.isEmpty else { return }
-        bookmarkedItems = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let generation = bookmarkGeneration
+        guard !entries.isEmpty else {
+            bookmarkedItems = []
+            return
+        }
+        let bookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries {
                 let mangaId: MangaIdentifier? = switch entry.value {
@@ -281,7 +283,8 @@ struct HomeScrollerView: View {
             }
             return keys
         }
-        loadedBookmarks = true
+        guard !Task.isCancelled, bookmarkGeneration == generation else { return }
+        bookmarkedItems = bookmarks
     }
 
     /// How many lines the title wraps to at the current title size,

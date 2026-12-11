@@ -10,7 +10,7 @@ import CoreData
 extension CoreDataManager {
     /// Removes all vocab objects.
     func clearVocab(context: NSManagedObjectContext) {
-        clear(request: VocabObject.fetchRequest(), context: context)
+        _ = clear(request: VocabObject.fetchRequest(), context: context)
     }
 
     /// Gets all vocab objects.

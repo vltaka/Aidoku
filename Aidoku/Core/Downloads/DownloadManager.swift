@@ -27,13 +27,13 @@ actor DownloadManager {
 
     static let directory = FileManager.default.documentDirectory.appendingPathComponent("Downloads", isDirectory: true)
 
-    @MainActor
     private let cache: DownloadCache = .init()
     private let queue: DownloadQueue
 
     // for UI
     private var downloadedMangaCache: [DownloadedMangaInfo] = []
     private var lastCacheUpdate: Date = .distantPast
+    private var downloadedMangaCacheRevision = UUID()
     private let cacheValidityDuration: TimeInterval = 60 // 1 minute
 
     init() {
@@ -60,10 +60,19 @@ actor DownloadManager {
         }
     }
 
+    nonisolated static func archiveURL(for chapterDirectory: URL) -> URL {
+        let canonicalURL = chapterDirectory.appendingPathExtension("cbz")
+        if canonicalURL.exists { return canonicalURL }
+        return chapterDirectory.deletingLastPathComponent().contents.first {
+            !$0.isDirectory && $0.pathExtension.lowercased() == "cbz"
+                && $0.deletingPathExtension().lastPathComponent == chapterDirectory.lastPathComponent
+        } ?? canonicalURL
+    }
+
     func getDownloadedPages(for chapter: ChapterIdentifier) async -> [AidokuRunner.Page] {
         let directory = cache.directory(for: chapter)
 
-        let archiveURL = directory.appendingPathExtension("cbz")
+        let archiveURL = Self.archiveURL(for: directory)
         if archiveURL.exists {
             return LocalFileManager.shared.readPages(from: archiveURL)
         } else {
@@ -106,7 +115,7 @@ actor DownloadManager {
                         .flatMap({ Int($0) }),
                     index > 0,
                     index <= pages.count
-                else { break }
+                else { continue }
                 pages[index - 1].hasDescription = true
                 pages[index - 1].description = try? String(contentsOf: descriptionFile)
             }
@@ -115,20 +124,18 @@ actor DownloadManager {
         }
     }
 
-    @MainActor
-    func isChapterDownloaded(chapter: ChapterIdentifier) -> Bool {
-        cache.isChapterDownloaded(identifier: chapter)
+    func isChapterDownloaded(chapter: ChapterIdentifier) async -> Bool {
+        await cache.isChapterDownloaded(identifier: chapter)
     }
 
-    @MainActor
-    func hasDownloadedChapter(from identifier: MangaIdentifier) -> Bool {
-        cache.hasDownloadedChapter(from: identifier)
+    func hasDownloadedChapter(from identifier: MangaIdentifier) async -> Bool {
+        await cache.hasDownloadedChapter(from: identifier)
     }
 
     func downloadsCount(for identifier: MangaIdentifier) -> Int {
         cache.directory(for: identifier)
             .contents
-            .filter { ($0.isDirectory || $0.pathExtension == "cbz") && !$0.lastPathComponent.hasPrefix(".tmp") }
+            .filter { ($0.isDirectory || $0.pathExtension.lowercased() == "cbz") && !$0.lastPathComponent.hasPrefix(".tmp") }
             .count
     }
 
@@ -138,7 +145,7 @@ actor DownloadManager {
 
     nonisolated func getDownloadStatus(for chapter: ChapterIdentifier) -> DownloadStatus {
         let chapterDirectory = cache.directory(for: chapter)
-        if chapterDirectory.exists || chapterDirectory.appendingPathExtension("cbz").exists {
+        if chapterDirectory.exists || Self.archiveURL(for: chapterDirectory).exists {
             return .finished
         } else {
             let tmpDirectory = cache.tmpDirectory(for: chapter)
@@ -150,6 +157,42 @@ actor DownloadManager {
         }
     }
 
+    /// Scan the manga directory once on this actor instead of querying every
+    /// chapter (and repeatedly enumerating archive names) on the main actor.
+    func getDownloadStatuses(for manga: MangaIdentifier, chapterKeys: [String]) -> [String: DownloadStatus] {
+        Self.downloadStatuses(in: cache.directory(for: manga), chapterKeys: chapterKeys)
+    }
+
+    nonisolated static func downloadStatuses(in directory: URL, chapterKeys: [String]) -> [String: DownloadStatus] {
+        guard !chapterKeys.isEmpty else { return [:] }
+        var finished = Set<String>()
+        var staged: [String: URL] = [:]
+        for entry in directory.contentsIncludingHidden {
+            if entry.isDirectory {
+                let name = entry.lastPathComponent
+                finished.insert(name)
+                if name.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
+                    staged[String(name.dropFirst(DownloadCache.tmpDirectoryPrefix.count))] = entry
+                }
+            } else if entry.pathExtension.lowercased() == "cbz" {
+                finished.insert(entry.deletingPathExtension().lastPathComponent)
+            }
+        }
+        var statuses: [String: DownloadStatus] = [:]
+        for key in chapterKeys {
+            let filename = key.directoryName
+            if finished.contains(filename) {
+                statuses[key] = .finished
+            } else if let temporaryDirectory = staged[filename] {
+                let failed = temporaryDirectory.appendingPathComponent(DownloadCache.failureMarkerName).exists
+                statuses[key] = failed ? .failed : .queued
+            } else {
+                statuses[key] = DownloadStatus.none
+            }
+        }
+        return statuses
+    }
+
     nonisolated func getMangaDirectoryUrl(identifier: MangaIdentifier) -> URL? {
         let path = cache.directory(for: identifier).path
         return URL(string: "shareddocuments://\(path)")
@@ -157,13 +200,15 @@ actor DownloadManager {
 
     func getCompressedFile(for chapter: ChapterIdentifier) -> URL? {
         let chapterDirectory = cache.directory(for: chapter)
-        let chapterFile = chapterDirectory.appendingPathExtension("cbz")
+        let chapterFile = Self.archiveURL(for: chapterDirectory)
         if chapterFile.exists {
             return chapterFile
         }
         // otherwise we can compress it ourselves
-        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent(chapterFile.lastPathComponent)
+        let exportDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let tmpFile = exportDirectory.appendingPathComponent(chapterFile.lastPathComponent)
         do {
+            try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
             try FileManager.default.zipItem(at: chapterDirectory, to: tmpFile, shouldKeepParent: false)
             return tmpFile
         } catch {
@@ -239,16 +284,26 @@ extension DownloadManager {
     }
 
     /// Remove downloads for specified chapters.
-    func delete(chapters: [ChapterIdentifier]) async {
+    @discardableResult
+    func delete(chapters: [ChapterIdentifier]) async -> Bool {
+        await queue.cancelDownloads(for: chapters)
+        var allRemoved = true
         for chapter in chapters {
             let directory = cache.directory(for: chapter)
-            let archiveURL = directory.appendingPathExtension("cbz")
+            let archiveURL = Self.archiveURL(for: directory)
             let tmpDirectory = cache.tmpDirectory(for: chapter)
 
             if directory.exists || archiveURL.exists || tmpDirectory.exists {
-                directory.removeItem()
-                archiveURL.removeItem()
-                tmpDirectory.removeItem()
+                let removedDirectory = removeDownloadItem(at: directory)
+                let removedArchive = removeDownloadItem(at: archiveURL)
+                let removedTmpDirectory = removeDownloadItem(at: tmpDirectory)
+                let removed = removedDirectory && removedArchive && removedTmpDirectory
+                guard removed else {
+                    allRemoved = false
+                    await cache.invalidate(manga: chapter.mangaIdentifier)
+                    LogManager.logger.error("Failed to remove downloaded chapter: \(chapter)")
+                    continue
+                }
                 await cache.remove(chapter: chapter)
 
                 // check if all chapters have been removed (then remove manga directory)
@@ -256,13 +311,15 @@ extension DownloadManager {
                 let hasRemainingChapters = cache.directory(for: manga)
                     .contentsIncludingHidden
                     .contains {
-                        guard $0.isDirectory || $0.pathExtension == "cbz" else { return false }
-                        guard $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) else { return true }
-                        // a failed download counts as remaining
-                        return cache.hasFailureMarker(inTmpDirectory: $0)
+                        guard $0.isDirectory || $0.pathExtension.lowercased() == "cbz" else { return false }
+                        guard !$0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) else {
+                            // a failed download counts as remaining
+                            return cache.hasFailureMarker(inTmpDirectory: $0)
+                        }
+                        return true
                     }
                 if !hasRemainingChapters {
-                    await deleteChapters(for: manga)
+                    if !(await deleteChapters(for: manga)) { allRemoved = false }
                 } else {
                     NotificationCenter.default.post(name: .downloadRemoved, object: chapter)
                 }
@@ -270,34 +327,60 @@ extension DownloadManager {
         }
         // Invalidate cache for UI
         invalidateDownloadedMangaCache()
+        return allRemoved
     }
 
-    /// Remove all downloads from a manga.
-    func deleteChapters(for manga: MangaIdentifier) async {
+    @discardableResult
+    func deleteChapters(for manga: MangaIdentifier) async -> Bool {
         await queue.cancelDownloads(for: manga)
-        cache.directory(for: manga).removeItem()
+        let mangaDirectory = cache.directory(for: manga)
+        guard removeDownloadItem(at: mangaDirectory) else {
+            await cache.invalidate(manga: manga)
+            LogManager.logger.error("Failed to remove downloaded manga: \(manga)")
+            invalidateDownloadedMangaCache()
+            return false
+        }
         await cache.remove(manga: manga)
 
         // remove source directory if there are no more manga folders
         let sourceDirectory = cache.directory(sourceKey: manga.sourceKey)
-        let hasRemainingManga = !sourceDirectory.contents.isEmpty
-        if !hasRemainingManga {
-            sourceDirectory.removeItem()
+        if sourceDirectory.exists, sourceDirectory.contents.isEmpty {
+            if !removeDownloadItem(at: sourceDirectory) {
+                LogManager.logger.error("Failed to remove empty download source directory: \(sourceDirectory)")
+            }
         }
 
         NotificationCenter.default.post(name: .downloadsRemoved, object: manga)
         // Invalidate cache for UI
         invalidateDownloadedMangaCache()
+        return true
     }
 
-    /// Remove all downloads.
-    func deleteAll() async {
+    private func removeDownloadItem(at url: URL) -> Bool {
+        guard url.exists else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return !url.exists
+        } catch {
+            LogManager.logger.error("Failed to remove download item \(url): \(error)")
+            return false
+        }
+    }
+
+    @discardableResult
+    func deleteAll() async -> Bool {
         await queue.cancelAll()
-        await cache.removeAll()
+        let removed = await cache.removeAll()
+        guard removed else {
+            invalidateDownloadedMangaCache()
+            LogManager.logger.error("Failed to remove all downloads")
+            return false
+        }
         downloadedMangaCache = []
         lastCacheUpdate = .distantPast
-        NotificationCenter.default.post(name: .downloadsRemoved, object: nil)
         invalidateDownloadedMangaCache()
+        NotificationCenter.default.post(name: .downloadsRemoved, object: nil)
+        return true
     }
 }
 
@@ -361,6 +444,7 @@ extension DownloadManager {
             return downloadedMangaCache
         }
 
+        let cacheRevision = downloadedMangaCacheRevision
         var downloadedManga: [DownloadedMangaInfo] = []
 
         // Ensure downloads directory exists
@@ -382,7 +466,7 @@ extension DownloadManager {
 
                 // Count chapters and calculate total size, including from failed downloads
                 let chapterDirectories = mangaDirectory.contentsIncludingHidden.filter {
-                    guard $0.isDirectory || $0.pathExtension == "cbz" else { return false }
+                    guard $0.isDirectory || $0.pathExtension.lowercased() == "cbz" else { return false }
                     guard $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) else { return true }
                     return cache.hasFailureMarker(inTmpDirectory: $0)
                 }
@@ -477,23 +561,30 @@ extension DownloadManager {
             return lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
         }
 
-        // Cache the result
-        downloadedMangaCache = downloadedManga
-        lastCacheUpdate = now
+        // Mutations can invalidate the snapshot while metadata/size requests await.
+        if downloadedMangaCacheRevision == cacheRevision {
+            downloadedMangaCache = downloadedManga
+            lastCacheUpdate = now
+        }
 
         return downloadedManga
     }
 
     /// Get downloaded chapters for a specific manga
     func getDownloadedChapters(for identifier: MangaIdentifier) async -> [DownloadedChapterInfo] {
-        let mangaDirectory = cache.directory(for: identifier)
+        await getDownloadedChapters(in: cache.directory(for: identifier))
+    }
+
+    func getDownloadedChapters(in mangaDirectory: URL) async -> [DownloadedChapterInfo] {
         guard mangaDirectory.exists else { return [] }
 
         let chapterDirectories = mangaDirectory.contents.filter {
-            ($0.isDirectory || $0.pathExtension == "cbz") && !$0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+            ($0.isDirectory || $0.pathExtension.lowercased() == "cbz")
+                && !$0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
         }
         let failedDirectories = mangaDirectory.contentsIncludingHidden.filter {
-            $0.isDirectory && cache.hasFailureMarker(inTmpDirectory: $0)
+            $0.isDirectory && $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+                && cache.hasFailureMarker(inTmpDirectory: $0)
         }
 
         var chapters: [DownloadedChapterInfo] = []
@@ -502,6 +593,8 @@ extension DownloadManager {
         for (chapterDirectory, failed) in entries {
             let chapterId = if failed {
                 String(chapterDirectory.lastPathComponent.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
+            } else if chapterDirectory.isDirectory {
+                chapterDirectory.lastPathComponent
             } else {
                 chapterDirectory.deletingPathExtension().lastPathComponent
             }
@@ -538,22 +631,24 @@ extension DownloadManager {
         }
     }
 
-    /// Save chapter metadata to ComicInfo.xml.
-    func saveChapterMetadata(manga: AidokuRunner.Manga, chapter: AidokuRunner.Chapter, to directory: URL) {
+    @discardableResult
+    func saveChapterMetadata(manga: AidokuRunner.Manga, chapter: AidokuRunner.Chapter, to directory: URL) -> Bool {
         let xml = ComicInfo.load(manga: manga, chapter: chapter).export()
-        guard let data = xml.data(using: .utf8) else { return }
+        guard let data = xml.data(using: .utf8) else { return false }
         do {
             let metadataURL = directory.appendingPathComponent("ComicInfo.xml")
             try data.write(to: metadataURL)
+            return true
         } catch {
             LogManager.logger.error("Failed to save chapter metadata: \(error)")
+            return false
         }
     }
 
     /// Load chapter metadata from chapter directory.
     private func getComicInfo(in directory: URL) -> ComicInfo? {
         do {
-            if directory.pathExtension == "cbz" {
+            if !directory.isDirectory, directory.pathExtension.lowercased() == "cbz" {
                 return ComicInfo.load(from: directory)
             }
 
@@ -580,26 +675,9 @@ extension DownloadManager {
     /// Load metadata from manga directory.
     private func findComicInfo(in directory: URL) -> ComicInfo? {
         // check for ComicInfo.xml in any subdirectory
-        for subdirectory in directory.contents where subdirectory.isDirectory || subdirectory.pathExtension == "cbz" {
-            do {
-                if directory.pathExtension == "cbz" {
-                    if let comicInfo = ComicInfo.load(from: directory) {
-                        return comicInfo
-                    }
-                } else {
-                    let xmlURL = subdirectory.appendingPathComponent("ComicInfo.xml")
-                    if xmlURL.exists {
-                        let data = try Data(contentsOf: xmlURL)
-                        if
-                            let string = String(data: data, encoding: .utf8),
-                            let comicInfo = ComicInfo.load(xmlString: string)
-                        {
-                            return comicInfo
-                        }
-                    }
-                }
-            } catch {
-                LogManager.logger.error("Failed to load manga metadata from ComicInfo.xml: \(error)")
+        for entry in directory.contents where entry.isDirectory || entry.pathExtension.lowercased() == "cbz" {
+            if let comicInfo = getComicInfo(in: entry) {
+                return comicInfo
             }
         }
 
@@ -656,6 +734,7 @@ extension DownloadManager {
 
     /// Invalidate the downloaded manga cache (call when downloads are added/removed)
     private func invalidateDownloadedMangaCache() {
+        downloadedMangaCacheRevision = UUID()
         lastCacheUpdate = .distantPast
     }
 }
@@ -679,46 +758,51 @@ extension DownloadManager {
     }
 
     /// Migrate old metadata files to new format.
-    func migrateOldMetadata() {
-        for sourceDirectory in Self.directory.contents where sourceDirectory.isDirectory {
+    func migrateOldMetadata(in directory: URL = Self.directory) {
+        for sourceDirectory in directory.contents where sourceDirectory.isDirectory {
             for mangaDirectory in sourceDirectory.contents where mangaDirectory.isDirectory {
                 let mangaMetadataUrl = mangaDirectory.appendingPathComponent(".manga_metadata.json")
-                var seriesTitle: String?
-                if mangaMetadataUrl.exists {
-                    if
-                        let data = try? Data(contentsOf: mangaMetadataUrl),
-                        let metadata = try? JSONDecoder().decode(MangaMetadata.self, from: data)
-                    {
-                        // save series title for chapter ComicInfo
+                do {
+                    var seriesTitle: String?
+                    if mangaMetadataUrl.exists {
+                        let data = try Data(contentsOf: mangaMetadataUrl)
+                        let metadata = try JSONDecoder().decode(MangaMetadata.self, from: data)
                         seriesTitle = metadata.title
-                        // save cover image data as cover.png
-                        if
-                            let thumbnailBase64 = metadata.thumbnailBase64,
-                            let imageData = Data(base64Encoded: thumbnailBase64)
-                        {
-                            try? imageData.write(to: mangaDirectory.appendingPathComponent("cover.png"))
+                        if let thumbnailBase64 = metadata.thumbnailBase64 {
+                            guard let imageData = Data(base64Encoded: thumbnailBase64) else {
+                                throw CocoaError(.fileReadCorruptFile)
+                            }
+                            try imageData.write(to: mangaDirectory.appendingPathComponent("cover.png"), options: .atomic)
                         }
                     }
-                    mangaMetadataUrl.removeItem()
-                }
-                for chapterDirectory in mangaDirectory.contents where chapterDirectory.isDirectory {
-                    let chapterMetadataUrl = chapterDirectory.appendingPathComponent(".metadata.json")
-                    if chapterMetadataUrl.exists {
-                        if
-                            let data = try? Data(contentsOf: chapterMetadataUrl),
-                            let metadata = try? JSONDecoder().decode(ChapterMetadata.self, from: data)
-                        {
-                            let xml = ComicInfo(
-                                title: metadata.title,
-                                series: seriesTitle,
-                                number: metadata.chapterNumber.flatMap { String($0) },
-                                volume: metadata.volumeNumber.flatMap { Int(floor($0)) }
-                            ).export()
-                            guard let data = xml.data(using: .utf8) else { continue }
-                            try? data.write(to: chapterDirectory.appendingPathComponent("ComicInfo.xml"))
+                    for chapterDirectory in mangaDirectory.contents where chapterDirectory.isDirectory {
+                        let chapterMetadataUrl = chapterDirectory.appendingPathComponent(".metadata.json")
+                        guard chapterMetadataUrl.exists else { continue }
+                        let data = try Data(contentsOf: chapterMetadataUrl)
+                        let metadata = try JSONDecoder().decode(ChapterMetadata.self, from: data)
+                        let volume: Int?
+                        if let volumeNumber = metadata.volumeNumber {
+                            guard let value = Int(exactly: floor(Double(volumeNumber))) else {
+                                throw CocoaError(.fileReadCorruptFile)
+                            }
+                            volume = value
+                        } else {
+                            volume = nil
                         }
-                        chapterMetadataUrl.removeItem()
+                        let xml = ComicInfo(
+                            title: metadata.title,
+                            series: seriesTitle,
+                            number: metadata.chapterNumber.map { String($0) },
+                            volume: volume
+                        ).export()
+                        try Data(xml.utf8).write(to: chapterDirectory.appendingPathComponent("ComicInfo.xml"), options: .atomic)
+                        try FileManager.default.removeItem(at: chapterMetadataUrl)
                     }
+                    if mangaMetadataUrl.exists {
+                        try FileManager.default.removeItem(at: mangaMetadataUrl)
+                    }
+                } catch {
+                    LogManager.logger.error("Unable to migrate download metadata at \(mangaDirectory.lastPathComponent): \(error)")
                 }
             }
         }

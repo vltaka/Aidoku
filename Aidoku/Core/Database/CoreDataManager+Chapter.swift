@@ -11,7 +11,7 @@ import AidokuRunner
 extension CoreDataManager {
     /// Remove all chapter objects.
     func clearChapters(context: NSManagedObjectContext) {
-        clear(request: ChapterObject.fetchRequest(), context: context)
+        _ = clear(request: ChapterObject.fetchRequest(), context: context)
     }
 
     /// Gets all chapter objects.
@@ -117,44 +117,42 @@ extension CoreDataManager {
     ) -> [ChapterObject] {
         guard let manga = getManga(mangaId: mangaId, context: context) else { return [] }
 
-        var newChapters = Array(chapters.enumerated())
-
-        // update existing chapter objects
-        let chapterObjects = getChapters(mangaId: mangaId, context: context)
-        var chapterIds: Set<String> = Set()
-        for object in chapterObjects {
-            if let newChapter = newChapters.first(where: { $0.element.id == object.id }) {
-                let (inserted, _) = chapterIds.insert(object.id)
-                if !inserted {
-                    context.delete(object) // remove duplicates
-                }
-                let becameUnlocked = object.locked && !newChapter.element.locked
-                if becameUnlocked {
-                    context.delete(object) // treat unlocked chapters as new ones
-                } else {
-                    object.load(
-                        from: newChapter.element,
-                        mangaId: mangaId,
-                        sourceOrder: newChapter.offset
-                    )
-                    object.manga = manga
-                    newChapters.removeAll { $0.element.id == object.id }
-                }
-            } else {
-                context.delete(object)
-            }
+        var incomingById: [String: (offset: Int, chapter: AidokuRunner.Chapter)] = [:]
+        incomingById.reserveCapacity(chapters.count)
+        for (offset, chapter) in chapters.enumerated() where incomingById[chapter.id] == nil {
+            incomingById[chapter.id] = (offset, chapter)
         }
 
-        // create new chapter objects
+        // Update existing chapter objects and remove stale/duplicate records.
+        let chapterObjects = getChapters(mangaId: mangaId, context: context)
+        var existingById: [String: ChapterObject] = [:]
+        existingById.reserveCapacity(chapterObjects.count)
+        for object in chapterObjects {
+            guard let incoming = incomingById[object.id] else {
+                context.delete(object)
+                continue
+            }
+            guard existingById[object.id] == nil else {
+                context.delete(object) // remove duplicates
+                continue
+            }
+            if object.locked && !incoming.chapter.locked {
+                context.delete(object) // treat unlocked chapters as new ones
+                continue
+            }
+            object.load(
+                from: incoming.chapter,
+                mangaId: mangaId,
+                sourceOrder: incoming.offset
+            )
+            object.manga = manga
+            existingById[object.id] = object
+        }
+
+        // Create new chapter objects without a database lookup per item.
         var newChaptersCreated = [ChapterObject]()
-        for (offset, chapter) in newChapters where !hasChapter(
-            chapterId: .init(
-                sourceKey: mangaId.sourceKey,
-                mangaKey: mangaId.mangaKey,
-                chapterKey: chapter.id
-            ),
-            context: context
-        ) {
+        newChaptersCreated.reserveCapacity(max(0, incomingById.count - existingById.count))
+        for (offset, chapter) in chapters.enumerated() where existingById[chapter.id] == nil {
             if let chapterObject = createChapter(
                 chapter,
                 mangaId: mangaId,
@@ -163,6 +161,7 @@ extension CoreDataManager {
                 context: context
             ) {
                 newChaptersCreated.append(chapterObject)
+                existingById[chapter.id] = chapterObject
             }
         }
         return newChaptersCreated

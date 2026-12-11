@@ -25,7 +25,9 @@ struct SourceHomeContentView: View {
     @State private var listingSelection = 0
     @State private var page = 1
     @State private var hasMore = false
+    @State private var canContinueListing = false
     @State private var bookmarkedItems: Set<String> = .init()
+    @State private var bookmarkOverrides: [String: Bool] = [:]
 
     @State private var error: Error?
 
@@ -33,6 +35,8 @@ struct SourceHomeContentView: View {
     @State private var loadListingTask: Task<(), Never>?
     @State private var listingGeneration = UUID()
     @State private var homeGeneration = UUID()
+    @State private var reloadGeneration = UUID()
+    @State private var activePartialHomeGeneration: UUID?
 
     enum ListingLoadState {
         case loading
@@ -168,9 +172,19 @@ struct SourceHomeContentView: View {
                 } else if !source.features.providesHome || (source.features.providesHome && listingSelection > 0) {
                     // otherwise, reload current listing
                     Task {
-                        await reload()
+                        await reload(initial: true)
                     }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+                guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                bookmarkOverrides[id.mangaKey] = true
+                bookmarkedItems.insert(id.mangaKey)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+                guard let id = notification.object as? MangaIdentifier, id.sourceKey == source.key else { return }
+                bookmarkOverrides[id.mangaKey] = false
+                bookmarkedItems.remove(id.mangaKey)
             }
             .onReceive(NotificationCenter.default.publisher(for: .init("refresh-content"))) { _ in
                 loadTask?.cancel()
@@ -178,6 +192,7 @@ struct SourceHomeContentView: View {
                     guard !Task.isCancelled else { return }
                     await reload()
                     // reload home page even if we're not on it
+                    guard !Task.isCancelled else { return }
                     if source.features.providesHome && listingSelection != 0 {
                         await loadHome()
                     }
@@ -185,8 +200,10 @@ struct SourceHomeContentView: View {
             }
             .task {
                 guard !hasLoaded else { return }
-                hasLoaded = true
                 await reload(initial: true)
+                if !Task.isCancelled {
+                    hasLoaded = true
+                }
             }
             .environmentObject(path)
             .onAppear {
@@ -231,7 +248,8 @@ struct SourceHomeContentView: View {
                         case .list:
                             HomeListView(
                                 source: source,
-                                component: .init(title: nil, value: .mangaList(entries: entries.map { $0.intoLink() }))
+                                component: .init(title: nil, value: .mangaList(entries: entries.map { $0.intoLink() })),
+                                bookmarkedItems: $bookmarkedItems
                             ) {
                                 if hasMore && listingLoadState != .loading {
                                     await loadEntries()
@@ -242,6 +260,14 @@ struct SourceHomeContentView: View {
                     }
                 }
                 .transition(.opacity)
+                if canContinueListing && hasMore && listingLoadState == .notLoading {
+                    Button(NSLocalizedString("CONTINUE")) {
+                        Task {
+                            await loadEntries()
+                        }
+                    }
+                    .padding()
+                }
             }
         } else {
             loadingView(width: containerWidth).frame(height: 200).hidden()
@@ -295,6 +321,9 @@ struct SourceHomeContentView: View {
 
 extension SourceHomeContentView {
     func reload(initial: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        let generation = UUID()
+        reloadGeneration = generation
         if listingSwitchInFlight {
             // a listing switch is mid-flight; cancelling it here would
             // strand the page on the old listing while the chip bar
@@ -303,6 +332,7 @@ extension SourceHomeContentView {
         } else {
             loadListingTask?.cancel()
         }
+        guard !Task.isCancelled, reloadGeneration == generation else { return }
         if error != nil {
             withAnimation {
                 loading = true
@@ -312,13 +342,14 @@ extension SourceHomeContentView {
         // only load listings when actually reloading
         // they're loaded in ListingsHeaderView initially
         if !initial {
-            // don't fail the entire home screen if listings fail to load
-            if let newListings = try? await source.getListings() {
+            // Don't commit a superseded request, even if the runner ignores cancellation.
+            let newListings = try? await source.getListings()
+            guard !Task.isCancelled, reloadGeneration == generation else { return }
+            if let newListings {
                 listings = newListings
             }
-            guard !Task.isCancelled else { return }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, reloadGeneration == generation else { return }
         listingGeneration = UUID()
         homeFullyLoaded = false
         if source.features.providesHome && listingSelection == 0 {
@@ -332,9 +363,15 @@ extension SourceHomeContentView {
         guard !Task.isCancelled else { return }
         let generation = UUID()
         homeGeneration = generation
+        activePartialHomeGeneration = generation
+        defer {
+            if activePartialHomeGeneration == generation {
+                activePartialHomeGeneration = nil
+            }
+        }
         await source.partialHomePublisher?.sink { @Sendable partialHome in
             Task { @MainActor in
-                guard homeGeneration == generation else { return }
+                guard homeGeneration == generation, activePartialHomeGeneration == generation else { return }
                 withAnimation {
                     self.home = partialHome
                     if headerListingSelection == 0 {
@@ -343,8 +380,18 @@ extension SourceHomeContentView {
                 }
             }
         }
+        guard !Task.isCancelled, homeGeneration == generation else {
+            if homeGeneration == generation {
+                activePartialHomeGeneration = nil
+                await source.partialHomePublisher?.removeSink()
+            }
+            return
+        }
         do {
             let home = try await source.getHome()
+            if activePartialHomeGeneration == generation {
+                activePartialHomeGeneration = nil
+            }
             guard !Task.isCancelled, homeGeneration == generation else {
                 if homeGeneration == generation {
                     await source.partialHomePublisher?.removeSink()
@@ -374,6 +421,7 @@ extension SourceHomeContentView {
             }
         } catch {
             guard homeGeneration == generation else { return }
+            activePartialHomeGeneration = nil
             if !Task.isCancelled {
                 self.home = nil
                 if headerListingSelection == 0 {
@@ -404,7 +452,13 @@ extension SourceHomeContentView {
         guard !Task.isCancelled, initial || listingLoadState != .loading else { return }
         let generation = listingGeneration
         let selection = listingSelection
-        let requestedPage = page
+        let initialCount = initial ? 0 : entries.count
+        canContinueListing = false
+        defer {
+            if listingGeneration == generation, listingSelection == selection, listingLoadState == .loading {
+                listingLoadState = .notLoading
+            }
+        }
         do {
             guard let listing = currentListing
             else { return }
@@ -438,51 +492,52 @@ extension SourceHomeContentView {
                 return
             }
 
-            // start loading listing items. While this is in flight the
-            // screen holds either the incoming listing's skeleton (on
-            // a switch) or the current content (on a reload); the
-            // results land in one step below.
-            let result = try await source.getMangaList(listing: listing, page: requestedPage)
-            guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
+            // Bound empty/duplicate-page skipping so a source with an
+            // incorrect hasNextPage flag cannot keep the view busy forever.
+            for attempt in 0..<3 {
+                let requestedPage = page
+                let result = try await source.getMangaList(listing: listing, page: requestedPage)
+                guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
 
-            // load bookmark icons for stuff that's in our library
-            let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
-                var keys: [String] = []
-                for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
-                    mangaId: manga.identifier,
-                    context: context
-                ) {
-                    keys.append(manga.key)
+                let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
+                    var keys: [String] = []
+                    for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
+                        mangaId: manga.identifier,
+                        context: context
+                    ) {
+                        keys.append(manga.key)
+                    }
+                    return keys
                 }
-                return keys
-            }
-            guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
-            bookmarkedItems.formUnion(bookmarkedKeys)
-            hasMore = result.hasNextPage
-            listingLoadState = hasMore ? .notLoading : .allLoaded
-            page = requestedPage + 1
+                guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
+                bookmarkedItems.formUnion(bookmarkedKeys)
+                // Notifications received while the database query was in
+                // flight take precedence over its older snapshot.
+                for (key, inLibrary) in bookmarkOverrides {
+                    if inLibrary {
+                        bookmarkedItems.insert(key)
+                    } else {
+                        bookmarkedItems.remove(key)
+                    }
+                }
+                hasMore = result.hasNextPage
+                page = requestedPage + 1
 
-            // hide loading view (only ever shown when there was no
-            // previous content to keep on screen)
-            loading = false
-
-            guard !Task.isCancelled else { return }
-
-            if initial {
-                // the one-step swap: the new entries land in a single
-                // short fade. The selection already flipped when the
-                // switch started, so what appears is only ever the new
-                // listing's own content.
+                var keys = initial && attempt == 0 ? Set<String>() : Set(entries.map(\.key))
+                let newEntries = result.entries.filter { keys.insert($0.key).inserted }
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    listingHome = nil
-                    entries = result.entries
+                    if initial && attempt == 0 {
+                        listingHome = nil
+                        entries = newEntries
+                    } else {
+                        entries += newEntries
+                    }
                 }
-            } else {
-                // append to existing entries
-                withAnimation(.easeIn(duration: 0.2)) {
-                    entries += result.entries
-                }
+                if !newEntries.isEmpty || !hasMore { break }
             }
+            canContinueListing = hasMore && entries.count == initialCount
+            listingLoadState = hasMore ? .notLoading : .allLoaded
+            loading = false
         } catch {
             guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
             listingLoadState = .notLoading

@@ -328,6 +328,7 @@ extension MangaGridCell {
                     }
                     CoverAspectCache.shared.record(url: coverUrlString, size: response.image.size)
                     Task { @MainActor in
+                        guard self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
                         if cached {
                             self.imageView.image = response.image
                         } else {

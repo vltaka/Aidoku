@@ -16,30 +16,23 @@ enum PageBackground {
     static func choose(for image: UIImage, isLandscape: Bool) -> PageBackground {
         guard
             let cgImage = image.cgImage,
-            let data = cgImage.dataProvider?.data,
-            let ptr = CFDataGetBytePtr(data)
+            cgImage.width >= 50,
+            cgImage.height >= 50,
+            let sampledImage = RGBAImageSampler(cgImage: cgImage)
         else {
             return .color(.white)
         }
 
         @inline(__always)
         func colorAt(x: Int, y: Int) -> UIColor {
-            let bytesPerPixel = cgImage.bitsPerPixel / 8
-            let bytesPerRow = cgImage.bytesPerRow
-            let offset = y * bytesPerRow + x * bytesPerPixel
-            let r = ptr[offset]
-            let g = ptr[offset + 1]
-            let b = ptr[offset + 2]
-            let a = ptr[offset + 3]
-            return UIColor(red: CGFloat(r)/255, green: CGFloat(g)/255, blue: CGFloat(b)/255, alpha: CGFloat(a)/255)
+            sampledImage.colorAt(x: x, y: y)
         }
 
-        let width = Int(image.size.width)
-        let height = Int(image.size.height)
+        let width = sampledImage.width
+        let height = sampledImage.height
         guard width >= 50, height >= 50 else {
             return .color(.white)
         }
-
         let top = 5
         let bot = height - 5
         let left = Int(Double(width) * 0.0275)
@@ -222,6 +215,84 @@ enum PageBackground {
         return .gradient(gradient)
     }
 
+}
+
+/// Converts source images of any supported bitmap layout to a small, explicit
+/// premultiplied RGBA buffer before sampling. The buffer is capped at 512 pixels
+/// per axis, so very large pages never require a full-resolution copy.
+struct RGBAImageSampler {
+    static let maximumDimension = 512
+
+    let width: Int
+    let height: Int
+    private let bytesPerRow: Int
+    private let pixels: Data
+
+    init?(cgImage: CGImage) {
+        let sourceWidth = cgImage.width
+        let sourceHeight = cgImage.height
+        let scale = min(1, CGFloat(Self.maximumDimension) / CGFloat(max(sourceWidth, sourceHeight)))
+        width = max(1, Int((CGFloat(sourceWidth) * scale).rounded()))
+        height = max(1, Int((CGFloat(sourceHeight) * scale).rounded()))
+        let requestedBytesPerRow = width * 4
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        guard
+            width > 0,
+            height > 0,
+            let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: requestedBytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.union(
+                    CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+                ).rawValue
+            )
+        else {
+            return nil
+        }
+
+        context.interpolationQuality = .high
+        // CGImage is drawn in Quartz's y-up coordinate system; flip the bitmap
+        // so sampled row zero is the top of the page, as in the old scan logic.
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let actualBytesPerRow = context.bytesPerRow
+        guard
+            let data = context.data,
+            actualBytesPerRow >= width * 4
+        else {
+            return nil
+        }
+        self.bytesPerRow = actualBytesPerRow
+        pixels = Data(bytes: data, count: actualBytesPerRow * height)
+    }
+
+    func colorAt(x: Int, y: Int) -> UIColor {
+        guard x >= 0, x < width, y >= 0, y < height else { return .white }
+        let offset = y * bytesPerRow + x * 4
+        return pixels.withUnsafeBytes { buffer in
+            guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return .white }
+            let alpha = Int(bytes[offset + 3])
+            // CGContext stores premultiplied RGBA. Restore the source RGB
+            // values for the existing color thresholds while keeping alpha.
+            func unpremultiply(_ component: UInt8) -> Int {
+                guard alpha > 0 else { return 0 }
+                return min(255, (Int(component) * 255 + alpha / 2) / alpha)
+            }
+            return UIColor(
+                red: CGFloat(unpremultiply(bytes[offset])) / 255,
+                green: CGFloat(unpremultiply(bytes[offset + 1])) / 255,
+                blue: CGFloat(unpremultiply(bytes[offset + 2])) / 255,
+                alpha: CGFloat(alpha) / 255
+            )
+        }
+    }
 }
 
 private extension UIColor {

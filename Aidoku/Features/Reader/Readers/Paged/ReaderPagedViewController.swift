@@ -362,8 +362,11 @@ extension ReaderPagedViewController {
     }
 
     func move(toPage page: Int, animated: Bool, resetGesture: Bool = true) {
+        guard !pageViewControllers.isEmpty else { return }
+
         let page = min(max(page, 0), displayPageCount + 1)
         let vcIndex = page + (previousChapter != nil ? 1 : 0)
+        guard pageViewControllers.indices.contains(vcIndex) else { return }
         var targetViewController: UIViewController = pageViewControllers[vcIndex]
 
         let lastContentIndex = pageViewControllers.count - (nextChapter != nil ? 1 : 0) - 1
@@ -617,12 +620,17 @@ extension ReaderPagedViewController {
         move(toPage: currentPage, animated: false)
     }
 
-    private func makeSplitPages(leftImage: UIImage, rightImage: UIImage, pageIndex: Int) -> [Page] {
+    private func makeSplitPages(
+        leftImage: UIImage,
+        rightImage: UIImage,
+        pageIndex: Int,
+        originalPage previewPage: Page? = nil
+    ) -> [Page] {
         let sourceId = viewModel.source?.key ?? viewModel.manga.sourceKey
         let chapterId = chapter?.id ?? ""
         let reverseOrderSetting = UserDefaults.standard.bool(forKey: "Reader.reverseSplitOrder")
         let reverseOrder = readingMode == .rtl ? reverseOrderSetting : !reverseOrderSetting
-        let originalPage = viewModel.pages[safe: pageIndex] ?? viewModel.pages.first
+        let originalPage = previewPage ?? (pageIndex > 0 ? viewModel.pages[safe: pageIndex - 1] : nil)
 
         let leftPage = Page(
             sourceId: sourceId,
@@ -658,7 +666,12 @@ extension ReaderPagedViewController {
         else { return }
 
         if pageIndex <= 0 || pageIndex > viewModel.pages.count {
-            let pages = makeSplitPages(leftImage: leftImage, rightImage: rightImage, pageIndex: pageIndex)
+            let pages = makeSplitPages(
+                leftImage: leftImage,
+                rightImage: rightImage,
+                pageIndex: pageIndex,
+                originalPage: controller.page
+            )
             if pageIndex <= 0 {
                 previousPreviewSplitPages = pages
             } else {
@@ -1020,14 +1033,28 @@ extension ReaderPagedViewController: UIPageViewControllerDelegate {
                 delegate?.setCurrentPage(0, position: nil)
                 // preload previous
                 if let previousChapter = previousChapter {
-                    Task {
-                        await viewModel.preload(chapter: previousChapter)
-                        if currentIndex > 0, let lastPage = viewModel.preloadedPages.last {
-                            pageViewControllers[currentIndex - 1].setPage(
-                                lastPage,
-                                sourceId: viewModel.source?.key ?? viewModel.manga.sourceKey
-                            )
-                        }
+                    let expectedChapter = chapter
+                    let expectedPreviousChapter = previousChapter
+                    let previewIndex = currentIndex - 1
+                    let previewController = pageViewControllers.indices.contains(previewIndex)
+                        ? pageViewControllers[previewIndex]
+                        : nil
+                    Task { [weak self] in
+                        guard let self else { return }
+                        let preloadedPages = await self.viewModel.preload(chapter: previousChapter)
+                        guard
+                            !Task.isCancelled,
+                            self.chapter == expectedChapter,
+                            self.previousChapter == expectedPreviousChapter,
+                            let previewController,
+                            self.pageViewControllers.indices.contains(previewIndex),
+                            self.pageViewControllers[previewIndex] === previewController,
+                            let lastPage = preloadedPages.last
+                        else { return }
+                        previewController.setPage(
+                            lastPage,
+                            sourceId: self.viewModel.source?.key ?? self.viewModel.manga.sourceKey
+                        )
                     }
                 }
 
@@ -1307,8 +1334,9 @@ extension ReaderPagedViewController: UIContextMenuInteractionDelegate {
                 title: NSLocalizedString("SAVE_TO_PHOTOS"),
                 image: UIImage(systemName: "square.and.arrow.down")
             ) { _ in
-                if let image = pageView.image {
-                    image.saveToAlbum(viewController: self)
+                guard let image = pageView.image else { return }
+                Task { @MainActor in
+                    await image.saveToAlbum(viewController: self)
                 }
             }
 

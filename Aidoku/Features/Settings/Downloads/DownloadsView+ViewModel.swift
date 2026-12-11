@@ -8,6 +8,19 @@
 import SwiftUI
 import Combine
 
+struct SettingsSnapshotRevision {
+    private(set) var value: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        value &+= 1
+        return value
+    }
+
+    func isCurrent(_ revision: UInt64) -> Bool {
+        value == revision
+    }
+}
+
 extension DownloadsView {
     @MainActor
     class ViewModel: ObservableObject {
@@ -20,7 +33,8 @@ extension DownloadsView {
 
         // Non-reactive state for background updates
         private var backgroundUpdateInProgress = false
-        private var lastUpdateId = UUID()
+        private var backgroundUpdatePending = false
+        private var updateRevision = SettingsSnapshotRevision()
         private var updateDebouncer: Timer?
         private var cancellables = Set<AnyCancellable>()
 
@@ -32,14 +46,15 @@ extension DownloadsView {
 
 extension DownloadsView.ViewModel {
     // Group manga by source for sectioned display
-    var groupedManga: [(source: String, manga: [DownloadedMangaInfo])] {
+    var groupedManga: [(sourceId: String, source: String, manga: [DownloadedMangaInfo])] {
         let grouped = Dictionary(grouping: downloadedManga) { $0.sourceId }
         return grouped
             .sorted { $0.key < $1.key }
-            .map { (source: getSourceDisplayName($0.key), manga: $0.value) }
+            .map { (sourceId: $0.key, source: getSourceDisplayName($0.key), manga: $0.value) }
     }
 
     func loadDownloadedManga() async {
+        let revision = beginUpdate()
         withAnimation(.easeInOut(duration: 0.2)) {
             isLoading = true
         }
@@ -48,6 +63,7 @@ extension DownloadsView.ViewModel {
         let formattedSize = await DownloadManager.shared.getFormattedTotalDownloadedSize()
         let shouldMigrate = await DownloadManager.shared.checkForOldMetadata()
 
+        guard !Task.isCancelled, updateRevision.isCurrent(revision) else { return }
         withAnimation(.easeInOut(duration: 0.3)) {
             downloadedManga = manga
             totalSize = formattedSize
@@ -57,67 +73,53 @@ extension DownloadsView.ViewModel {
         }
     }
 
+    private func beginUpdate() -> UInt64 {
+        updateRevision.begin()
+    }
+
     /// Background update that preserves user navigation and minimizes UI disruption
     private func performBackgroundUpdate() async {
-        // Prevent concurrent background updates
-        guard !backgroundUpdateInProgress else { return }
+        _ = beginUpdate()
+        if backgroundUpdateInProgress {
+            backgroundUpdatePending = true
+            return
+        }
         backgroundUpdateInProgress = true
         defer { backgroundUpdateInProgress = false }
 
-        let updateId = UUID()
-        lastUpdateId = updateId
+        repeat {
+            backgroundUpdatePending = false
+            let revision = updateRevision.value
+            let newManga = await DownloadManager.shared.getAllDownloadedManga()
+            let newFormattedSize = await DownloadManager.shared.getFormattedTotalDownloadedSize()
+            guard !Task.isCancelled else { return }
+            guard updateRevision.isCurrent(revision) else {
+                if backgroundUpdatePending { continue }
+                return
+            }
 
-        // Fetch new data in background
-        let newManga = await DownloadManager.shared.getAllDownloadedManga()
-        let newFormattedSize = await DownloadManager.shared.getFormattedTotalDownloadedSize()
-
-        await MainActor.run {
-            // Check if this update is still relevant (not superseded by another)
-            guard updateId == lastUpdateId else { return }
-
-            // Perform selective updates using intelligent diffing
             updateDataSelectively(
                 newManga: newManga,
                 newTotalSize: newFormattedSize
             )
-        }
+            isLoading = false
+        } while backgroundUpdatePending
     }
 
-    /// Intelligently update only changed data to preserve navigation state
-    private func updateDataSelectively(newManga: [DownloadedMangaInfo], newTotalSize: String) {
-        let oldManga = downloadedManga
-
-        // Update totals immediately as they don't affect navigation
+    /// Update totals and the complete display/navigation snapshot together.
+    func updateDataSelectively(newManga: [DownloadedMangaInfo], newTotalSize: String) {
         totalSize = newTotalSize
         totalCount = newManga.count
 
-        // Only update manga list if there are actual changes
-        if !areMangaListsEqual(oldManga, newManga) {
-            // Use smooth animation for data changes
-            withAnimation(.easeInOut(duration: 0.3)) {
-                downloadedManga = newManga
-            }
+        guard downloadedManga != newManga else { return }
+        withAnimation(.easeInOut(duration: 0.3)) {
+            downloadedManga = newManga
         }
-    }
-
-    /// Compare manga lists efficiently to avoid unnecessary updates
-    private func areMangaListsEqual(_ lhs: [DownloadedMangaInfo], _ rhs: [DownloadedMangaInfo]) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-
-        // Quick comparison by ID and key properties
-        for (old, new) in zip(lhs, rhs) {
-            if old.id != new.id ||
-               old.totalSize != new.totalSize ||
-               old.chapterCount != new.chapterCount ||
-               old.isInLibrary != new.isInLibrary {
-                return false
-            }
-        }
-        return true
     }
 
     /// Debounced update to prevent excessive refreshes
     private func scheduleBackgroundUpdate() {
+        _ = beginUpdate()
         updateDebouncer?.invalidate()
         updateDebouncer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
             Task {
@@ -177,23 +179,31 @@ extension DownloadsView.ViewModel {
     }
 
     func deleteAllChapters() {
+        _ = beginUpdate()
         // clear manga in ui
         withAnimation(.easeOut(duration: 0.3)) {
             downloadedManga = []
         }
 
         Task {
-            await DownloadManager.shared.deleteAll()
+            let removed = await DownloadManager.shared.deleteAll()
+            if !removed {
+                await loadDownloadedManga()
+            }
         }
     }
 
     func delete(manga: DownloadedMangaInfo) {
+        _ = beginUpdate()
         if let index = downloadedManga.firstIndex(of: manga) {
             downloadedManga.remove(at: index)
         }
 
         Task {
-            await DownloadManager.shared.deleteChapters(for: manga.mangaIdentifier)
+            let removed = await DownloadManager.shared.deleteChapters(for: manga.mangaIdentifier)
+            if !removed {
+                await loadDownloadedManga()
+            }
         }
     }
 

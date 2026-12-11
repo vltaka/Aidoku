@@ -9,10 +9,15 @@ import Foundation
 
 extension Dictionary {
     func percentEncoded() -> Data? {
-        map { key, value in
-            let escapedKey = "\(key)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let escapedValue = "\(value)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            return escapedKey + "=" + escapedValue
+        let allowedCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        func encode(_ value: Any) -> String {
+            "\(value)"
+                .addingPercentEncoding(withAllowedCharacters: allowedCharacters)?
+                .replacingOccurrences(of: "%20", with: "+") ?? ""
+        }
+
+        return map { key, value in
+            "\(encode(key))=\(encode(value))"
         }
         .joined(separator: "&")
         .data(using: .utf8)

@@ -68,6 +68,12 @@ final class TitleTranslationStore: ObservableObject {
     /// clears the set, so switching it off really hides everything.
     @Published private(set) var manualKeys: Set<String> = []
 
+    /// Incremented whenever all remembered translations are cleared. Every
+    /// async translation captures this value before it starts and may only
+    /// write back while it still matches.
+    private(set) var generation: UInt64 = 0
+
+    private let defaults: UserDefaults?
     private let defaultsKey = "TitleTranslation.translations"
     private let manualKeysKey = "TitleTranslation.manualKeys"
 
@@ -166,14 +172,15 @@ final class TitleTranslationStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             self.persistScheduled = false
-            UserDefaults.standard.set(self.translations, forKey: self.defaultsKey)
-            UserDefaults.standard.set(Array(self.manualKeys), forKey: self.manualKeysKey)
+            self.defaults?.set(self.translations, forKey: self.defaultsKey)
+            self.defaults?.set(Array(self.manualKeys), forKey: self.manualKeysKey)
         }
     }
 
-    init() {
-        translations = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
-        manualKeys = Set(UserDefaults.standard.stringArray(forKey: manualKeysKey) ?? [])
+    init(defaults: UserDefaults? = .standard) {
+        self.defaults = defaults
+        translations = defaults?.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
+        manualKeys = Set(defaults?.stringArray(forKey: manualKeysKey) ?? [])
     }
 
     static func key(sourceKey: String, mangaKey: String) -> String {
@@ -282,22 +289,49 @@ final class TitleTranslationStore: ObservableObject {
     }
 
     func clearAll() {
+        generation &+= 1
         translations = [:]
         manualKeys = []
+        inFlight = []
         bumpRevision()
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-        UserDefaults.standard.removeObject(forKey: manualKeysKey)
+        defaults?.removeObject(forKey: defaultsKey)
+        defaults?.removeObject(forKey: manualKeysKey)
         postContentChange()
     }
 
-    func beginTranslating(_ key: String) {
+    @discardableResult
+    func beginTranslating(_ key: String) -> UInt64 {
         inFlight.insert(key)
         postChange()
+        return generation
     }
 
     func endTranslating(_ key: String) {
         inFlight.remove(key)
         postChange()
+    }
+
+    /// Finish one async translation only if no clear-all happened since
+    /// it began. Keeping this check and all writes synchronous prevents an
+    /// old completion from removing a newer request's in-flight marker or
+    /// restoring either its title or manual visibility mark.
+    func completeTranslation(
+        _ result: String?,
+        originalTitle: String,
+        sourceKey: String,
+        mangaKey: String,
+        generation expectedGeneration: UInt64,
+        manual: Bool
+    ) {
+        guard generation == expectedGeneration else { return }
+
+        let key = Self.key(sourceKey: sourceKey, mangaKey: mangaKey)
+        endTranslating(key)
+        guard let result, result != originalTitle else { return }
+        setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
+        if manual {
+            markManual(sourceKey: sourceKey, mangaKey: mangaKey)
+        }
     }
 }
 
@@ -348,9 +382,18 @@ enum TitleTranslator {
             // the same behavior the name translations already had.
         }
         guard !title.isEmpty else { return }
-        store.beginTranslating(key)
+        let generation = store.beginTranslating(key)
         Task {
-            await finishTranslation(key: key, sourceKey: sourceKey, mangaKey: mangaKey, title: title, manual: true)
+            await finishTranslation(
+                sourceKey: sourceKey,
+                mangaKey: mangaKey,
+                title: title,
+                store: store,
+                generation: generation,
+                manual: true
+            ) { text in
+                await translateText(text)
+            }
         }
     }
 
@@ -359,45 +402,78 @@ enum TitleTranslator {
     /// starting the next one. The caller is responsible for the
     /// concurrency cap.
     static func translateTitleAwaiting(sourceKey: String, mangaKey: String, title: String) async {
-        let store = TitleTranslationStore.shared
+        await translateTitleAwaiting(
+            sourceKey: sourceKey,
+            mangaKey: mangaKey,
+            title: title,
+            expectedGeneration: nil,
+            store: .shared
+        ) { text in
+            await translateText(text)
+        }
+    }
+
+    /// An automatic queue item carries the generation from the wave that
+    /// selected it. If clear-all ran while the item waited in a task group,
+    /// it must not start as fresh work in the new generation.
+    static func translateTitleAwaiting(
+        sourceKey: String,
+        mangaKey: String,
+        title: String,
+        expectedGeneration: UInt64?,
+        store: TitleTranslationStore,
+        translate: @escaping @Sendable (String) async -> String?
+    ) async {
         let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey)
-        let shouldStart = await MainActor.run { () -> Bool in
+        let generation = await MainActor.run { () -> UInt64? in
             guard
                 !title.isEmpty,
+                expectedGeneration == nil || expectedGeneration == store.generation,
                 store.translations[key] == nil,
                 !store.inFlight.contains(key)
             else {
-                return false
+                return nil
             }
-            store.beginTranslating(key)
-            return true
+            return store.beginTranslating(key)
         }
-        guard shouldStart else { return }
-        await finishTranslation(key: key, sourceKey: sourceKey, mangaKey: mangaKey, title: title, manual: false)
+        guard let generation else { return }
+        await finishTranslation(
+            sourceKey: sourceKey,
+            mangaKey: mangaKey,
+            title: title,
+            store: store,
+            generation: generation,
+            manual: false,
+            translate: translate
+        )
     }
 
-    private static func finishTranslation(key: String, sourceKey: String, mangaKey: String, title: String, manual: Bool) async {
-        let result = await translateText(title)
+    /// Shared post-await commit for manual, API, and system translations.
+    /// The store validates the captured generation before touching either
+    /// the translation, its manual visibility mark, or its in-flight state.
+    static func finishTranslation(
+        sourceKey: String,
+        mangaKey: String,
+        title: String,
+        store: TitleTranslationStore,
+        generation: UInt64,
+        manual: Bool,
+        translate: @escaping @Sendable (String) async -> String?
+    ) async {
+        let result = await translate(title)
         await MainActor.run {
-            let store = TitleTranslationStore.shared
-            store.endTranslating(key)
-            // a result identical to the original means the engine
-            // handed the text straight back without translating it;
-            // storing it would light the badge red and pretend the
-            // title was translated when nothing changed
-            if let result, result != title {
-                store.setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
-                // a hand-started translation (badge tap, menu pick)
-                // shows even while the auto-translate switch is off;
-                // the auto pump's results follow the switch instead
-                if manual {
-                    store.markManual(sourceKey: sourceKey, mangaKey: mangaKey)
-                }
-            }
+            store.completeTranslation(
+                result,
+                originalTitle: title,
+                sourceKey: sourceKey,
+                mangaKey: mangaKey,
+                generation: generation,
+                manual: manual
+            )
         }
     }
 
-    private static func translateText(_ text: String) async -> String? {
+    fileprivate static func translateText(_ text: String) async -> String? {
         let defaults = UserDefaults.standard
         let engine = defaults.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
         switch engine {
@@ -501,13 +577,29 @@ enum TitleTranslator {
 /// `SystemTranslationHost` view mounted on the page drains the queue
 /// with the session the framework hands it.
 @available(iOS 18.0, *)
+@MainActor
 final class SystemTranslationBridge: ObservableObject {
     static let shared = SystemTranslationBridge()
 
+    typealias SourceLanguageProvider = @MainActor () -> Locale.Language?
+    private let sourceLanguageProvider: SourceLanguageProvider
+
+    init(sourceLanguageProvider: @escaping SourceLanguageProvider = { Self.configuredSourceLanguage() }) {
+        self.sourceLanguageProvider = sourceLanguageProvider
+    }
+
     @Published var configuration: TranslationSession.Configuration?
 
-    private var pending: [(text: String, continuation: CheckedContinuation<String?, Never>)] = []
+    private struct QueuedRequest {
+        let id: UUID
+        let text: String
+    }
+
+    private var pending: [QueuedRequest] = []
+    private var continuations: [UUID: CheckedContinuation<String?, Never>] = [:]
+    private var pendingRequestWaiters: [(minimumCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var running = false
+    private var configurationGeneration: UInt64 = 0
 
     /// The source language picked on the translation settings page.
     /// `nil` means the framework auto-detects — which asks the user to
@@ -535,39 +627,125 @@ final class SystemTranslationBridge: ObservableObject {
     private var configurationSource: Locale.Language?
     private var configurationCreated = false
 
-    func translate(_ text: String) async -> String? {
+    /// Number of requests currently waiting to be consumed by the host
+    /// session. Internal visibility keeps queue invariants testable without
+    /// exposing the continuations themselves.
+    var pendingRequestCount: Int { pending.count }
+    var currentConfigurationGeneration: UInt64 { configurationGeneration }
+
+    func waitUntilPendingRequestCount(_ count: Int) async {
+        guard pending.count < count else { return }
         await withCheckedContinuation { continuation in
-            pending.append((text: text, continuation: continuation))
-            let wantedSource = Self.configuredSourceLanguage()
-            if !configurationCreated || wantedSource != configurationSource {
-                configurationCreated = true
-                configurationSource = wantedSource
-                configuration = TranslationSession.Configuration(
-                    source: wantedSource,
-                    target: Locale.Language(identifier: "zh-Hans")
-                )
-            } else if !running {
-                // wake the idle session so it picks the item up. While
-                // a session is actively translating, invalidating would
-                // cancel the in-flight request and silently drop it —
-                // the running loop picks new items up on its own.
-                configuration?.invalidate()
+            pendingRequestWaiters.append((minimumCount: count, continuation: continuation))
+        }
+    }
+
+    func translate(_ text: String) async -> String? {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                pending.append(QueuedRequest(id: id, text: text))
+                continuations[id] = continuation
+                resumePendingRequestWaiters()
+                let wantedSource = sourceLanguageProvider()
+                if !configurationCreated || wantedSource != configurationSource {
+                    configurationCreated = true
+                    configurationSource = wantedSource
+                    configurationGeneration &+= 1
+                    configuration = TranslationSession.Configuration(
+                        source: wantedSource,
+                        target: Locale.Language(identifier: "zh-Hans")
+                    )
+                } else if !running {
+                    // Wake the idle session so it picks the item up. While
+                    // a session is active, its loop consumes new requests.
+                    configuration?.invalidate()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelRequest(id: id)
             }
         }
     }
 
-    func run(session: TranslationSession) async {
-        guard !running else { return }
+    func run(session: TranslationSession, configurationGeneration generation: UInt64) async {
+        await run(configurationGeneration: generation) { text in
+            try await session.translate(text).targetText
+        }
+    }
+
+    /// Injectable runner for deterministic queue and cancellation tests.
+    func run(translate: @escaping (String) async throws -> String) async {
+        let generation = configurationGeneration
+        await run(configurationGeneration: generation, translate: translate)
+    }
+
+    func run(
+        configurationGeneration generation: UInt64,
+        translate: @escaping (String) async throws -> String
+    ) async {
+        // A host's closure may reach the actor after its configuration was replaced.
+        guard generation == configurationGeneration, !running else { return }
         running = true
-        defer { running = false }
-        while !pending.isEmpty {
-            let item = pending.removeFirst()
-            do {
-                let response = try await session.translate(item.text)
-                item.continuation.resume(returning: response.targetText)
-            } catch {
-                item.continuation.resume(returning: nil)
+        defer {
+            running = false
+            if generation != configurationGeneration {
+                // A replacement-language host may have arrived while the
+                // old runner was unwinding. Re-wake it after releasing the
+                // single-runner gate.
+                configuration?.invalidate()
+            } else if Task.isCancelled {
+                // The host disappeared without a language change; do not
+                // leave callers suspended forever waiting for a session.
+                failPendingRequests()
             }
+        }
+        while
+            !pending.isEmpty,
+            !Task.isCancelled,
+            generation == configurationGeneration
+        {
+            let request = pending.removeFirst()
+            let result: String?
+            do {
+                result = try await translate(request.text)
+            } catch {
+                result = nil
+            }
+            continuations.removeValue(forKey: request.id)?.resume(
+                returning: Task.isCancelled || generation != configurationGeneration ? nil : result
+            )
+        }
+    }
+
+    private func resumePendingRequestWaiters() {
+        var remaining: [(minimumCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in pendingRequestWaiters {
+            if pending.count >= waiter.minimumCount {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        pendingRequestWaiters = remaining
+    }
+
+    private func cancelRequest(id: UUID) {
+        pending.removeAll { $0.id == id }
+        continuations.removeValue(forKey: id)?.resume(returning: nil)
+    }
+
+    private func failPendingRequests() {
+        pending.removeAll()
+        let waiting = Array(continuations.values)
+        continuations.removeAll()
+        for continuation in waiting {
+            continuation.resume(returning: nil)
         }
     }
 }
@@ -576,14 +754,17 @@ final class SystemTranslationBridge: ObservableObject {
 /// home component views so a session is alive wherever the translate
 /// menu can be used.
 @available(iOS 18.0, *)
+@MainActor
 struct SystemTranslationHost: View {
     @ObservedObject private var bridge = SystemTranslationBridge.shared
 
     var body: some View {
+        let configuration = bridge.configuration
+        let generation = bridge.currentConfigurationGeneration
         Color.clear
             .frame(width: 0, height: 0)
-            .translationTask(bridge.configuration) { session in
-                await bridge.run(session: session)
+            .translationTask(configuration) { session in
+                await bridge.run(session: session, configurationGeneration: generation)
             }
     }
 }
@@ -604,6 +785,7 @@ final class SystemBatchTranslationBridge: ObservableObject {
     private var pending: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)] = []
     private var running = false
     private var summoned = false
+    private var configurationCreated = false
 
     init(sourceLanguage: Locale.Language) {
         self.sourceLanguage = sourceLanguage
@@ -621,10 +803,11 @@ final class SystemBatchTranslationBridge: ObservableObject {
             // dozens of times per page here, so no batch ever
             // survived long enough to run.
             let action: String
-            if configuration == nil && !summoned {
+            if !configurationCreated && !summoned {
+                configurationCreated = true
                 summoned = true
                 action = "set"
-            } else if configuration != nil && !running && !summoned {
+            } else if configurationCreated && !running && !summoned {
                 summoned = true
                 action = "summon"
             } else {
@@ -655,11 +838,7 @@ final class SystemBatchTranslationBridge: ObservableObject {
         }
         running = true
         lock.unlock()
-        defer {
-            lock.lock()
-            running = false
-            lock.unlock()
-        }
+        defer { finishRun() }
         while true {
             lock.lock()
             let batch = Array(pending.prefix(24))
@@ -676,10 +855,23 @@ final class SystemBatchTranslationBridge: ObservableObject {
         }
     }
 
-    /// One batch with a hard time limit: if the framework stalls (a
-    /// stuck session must never jam the auto-translate queue), the
-    /// batch is abandoned, its titles keep their original text, and
-    /// the session is reset for the next batch.
+    private func finishRun() {
+        lock.lock()
+        running = false
+        let needsSession = !pending.isEmpty && !summoned
+        if needsSession {
+            summoned = true
+        }
+        lock.unlock()
+        if needsSession {
+            DispatchQueue.main.async {
+                self.configuration?.invalidate()
+            }
+        }
+    }
+
+    /// One batch with a cooperative time limit. Task groups still wait
+    /// for the framework call to finish after requesting cancellation.
     private func runBatch(
         session: TranslationSession,
         batch: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)]
@@ -717,10 +909,12 @@ final class SystemBatchTranslationBridge: ObservableObject {
             }
             let first = await group.next() ?? false
             group.cancelAll()
+            if first {
+                await MainActor.run {
+                    self.configuration?.invalidate()
+                }
+            }
             return first
-        }
-        if timedOut {
-            configuration?.invalidate()
         }
         let results = await collector.snapshot()
         for item in batch {
@@ -933,32 +1127,30 @@ struct LanguageDownloadHosts: View {
 /// three requests at a time, and a title that fails is not retried
 /// until the next launch.
 enum AutoTitleTranslator {
-    /// Titles waiting for their turn, in the order they were handed
-    /// over — the home page's sections enqueue from the top of the
-    /// page down, so the queue is worked top-first. `queued` holds
-    /// every key in the queue or already attempted this session, so
-    /// a title is never queued twice and a failure is not retried
-    /// until the next launch.
-    private static var queued: Set<String> = []
-    private static var pending: [(sourceKey: String, mangaKey: String, title: String)] = []
+    /// The queued generation lets a fresh request replace a stale queued
+    /// entry after clear-all without letting the old entry become eligible
+    /// again when the pump resumes.
+    private static var queued: [String: UInt64] = [:]
+    private static var pending: [(sourceKey: String, mangaKey: String, title: String, generation: UInt64)] = []
     private static var pumpRunning = false
     private static let waveSize = 6
 
     static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)]) {
         guard TitleTranslationStore.shared.isAutoTranslateEnabled(sourceKey: sourceKey) else { return }
         let store = TitleTranslationStore.shared
+        let generation = store.generation
         for entry in entries {
             let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
             guard
                 !entry.title.isEmpty,
                 store.translations[key] == nil,
                 !store.inFlight.contains(key),
-                !queued.contains(key)
+                queued[key] != generation
             else {
                 continue
             }
-            queued.insert(key)
-            pending.append((sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title))
+            queued[key] = generation
+            pending.append((sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title, generation: generation))
         }
         // start the pump whenever anything is waiting, not only when
         // this call added a new title: after the switch was turned off
@@ -990,23 +1182,27 @@ enum AutoTitleTranslator {
     private static func runPump() async {
         let store = TitleTranslationStore.shared
         while !pending.isEmpty {
+            let generation = store.generation
             var wave: [(sourceKey: String, mangaKey: String, title: String)] = []
-            var remaining: [(sourceKey: String, mangaKey: String, title: String)] = []
+            var remaining: [(sourceKey: String, mangaKey: String, title: String, generation: UInt64)] = []
             for item in pending {
+                // Entries from before clear-all are discarded, not promoted
+                // into fresh work merely because the pump resumed afterwards.
+                guard item.generation == generation else { continue }
                 if wave.count < waveSize, store.isAutoTranslateEnabled(sourceKey: item.sourceKey) {
-                    wave.append(item)
+                    wave.append((sourceKey: item.sourceKey, mangaKey: item.mangaKey, title: item.title))
                 } else {
                     remaining.append(item)
                 }
             }
-            guard !wave.isEmpty else { break }
             pending = remaining
+            guard !wave.isEmpty else { break }
             let engine = UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
             if engine == "system" {
                 guard #available(iOS 18.0, *) else { break }
-                await translateSystemWave(wave, store: store)
+                await translateSystemWave(wave, store: store, generation: generation)
             } else {
-                await translateApiWave(wave)
+                await translateApiWave(wave, generation: generation)
             }
         }
         pumpRunning = false
@@ -1014,31 +1210,41 @@ enum AutoTitleTranslator {
 
     @available(iOS 18.0, *)
     @MainActor
-    private static func translateSystemWave(
+    static func translateSystemWave(
         _ wave: [(sourceKey: String, mangaKey: String, title: String)],
-        store: TitleTranslationStore
+        store: TitleTranslationStore,
+        generation: UInt64
     ) async {
+        await translateSystemWave(wave, store: store, generation: generation) { item in
+            let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
+            return await SystemTitleTranslator.translate(item.title, id: key, allowSharedFallback: false)
+        }
+    }
+
+    @available(iOS 18.0, *)
+    @MainActor
+    static func translateSystemWave(
+        _ wave: [(sourceKey: String, mangaKey: String, title: String)],
+        store: TitleTranslationStore,
+        generation: UInt64,
+        translate: @escaping @Sendable ((sourceKey: String, mangaKey: String, title: String)) async -> String?
+    ) async {
+        guard store.generation == generation else { return }
         for item in wave {
             store.beginTranslating(TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey))
         }
         await withTaskGroup(of: Void.self) { group in
             for item in wave {
                 group.addTask {
-                    let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
-                    let result = await SystemTitleTranslator.translate(
-                        item.title,
-                        id: key,
-                        allowSharedFallback: false
-                    )
-                    await MainActor.run {
-                        store.endTranslating(key)
-                        // a result identical to the original is the
-                        // session handing the title straight back, not
-                        // a translation — store nothing, so the badge
-                        // never pretends an untranslated title is done
-                        if let result, result != item.title {
-                            store.setTranslation(result, sourceKey: item.sourceKey, mangaKey: item.mangaKey)
-                        }
+                    await TitleTranslator.finishTranslation(
+                        sourceKey: item.sourceKey,
+                        mangaKey: item.mangaKey,
+                        title: item.title,
+                        store: store,
+                        generation: generation,
+                        manual: false
+                    ) { _ in
+                        await translate(item)
                     }
                 }
             }
@@ -1048,7 +1254,8 @@ enum AutoTitleTranslator {
     /// The API engines keep their three-at-a-time limit, applied
     /// as a sliding window inside the wave.
     private static func translateApiWave(
-        _ wave: [(sourceKey: String, mangaKey: String, title: String)]
+        _ wave: [(sourceKey: String, mangaKey: String, title: String)],
+        generation: UInt64
     ) async {
         await withTaskGroup(of: Void.self) { group in
             var index = 0
@@ -1059,8 +1266,12 @@ enum AutoTitleTranslator {
                     await TitleTranslator.translateTitleAwaiting(
                         sourceKey: item.sourceKey,
                         mangaKey: item.mangaKey,
-                        title: item.title
-                    )
+                        title: item.title,
+                        expectedGeneration: generation,
+                        store: .shared
+                    ) { text in
+                        await TitleTranslator.translateText(text)
+                    }
                 }
             }
             while index < wave.count {
@@ -1071,8 +1282,12 @@ enum AutoTitleTranslator {
                     await TitleTranslator.translateTitleAwaiting(
                         sourceKey: item.sourceKey,
                         mangaKey: item.mangaKey,
-                        title: item.title
-                    )
+                        title: item.title,
+                        expectedGeneration: generation,
+                        store: .shared
+                    ) { text in
+                        await TitleTranslator.translateText(text)
+                    }
                 }
             }
         }

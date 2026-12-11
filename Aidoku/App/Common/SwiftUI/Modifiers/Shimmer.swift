@@ -1,7 +1,7 @@
 //
 //  Shimmer.swift
 //  SwiftUI-Shimmer
-// 
+//
 //  Created by Vikram Kriplaney on 23.03.21.
 //  Source: https://github.com/markiv/SwiftUI-Shimmer/blob/main/Sources/Shimmer/Shimmer.swift
 //

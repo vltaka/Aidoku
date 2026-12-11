@@ -37,10 +37,8 @@ extension OAuthTracker {
         token != nil
     }
 
-    func logout() {
-        token = nil
-        UserDefaults.standard.removeObject(forKey: "Tracker.\(id).oauth")
-        UserDefaults.standard.removeObject(forKey: "Tracker.\(id).token")
+    func logout() async {
+        await oauthClient.clearTokens()
     }
 
     func getAuthenticationUrl() async -> URL? {

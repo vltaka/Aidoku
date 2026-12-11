@@ -54,6 +54,7 @@ class ReaderPageViewController: BaseObservingViewController {
     var page: Page?
     private var pageSet = false
     private var didLoadPageSuccessfully = false
+    private var pageLoadGeneration = UUID()
     private var sourceId: String?
     private var imageAspectRatio: CGFloat? // Aspect ratio of the image, > 1 means wide image
     private var pageBackground: PageBackground?
@@ -184,12 +185,14 @@ class ReaderPageViewController: BaseObservingViewController {
         pageSet = true
         self.page = page
         self.sourceId = sourceId
+        let generation = UUID()
+        pageLoadGeneration = generation
         updateDoubleTapZoomSetting()
         reloadButton.isHidden = true
         zoomView?.zoomEnabled = false
         Task {
             let result = await pageView.setPage(page, sourceId: sourceId, skipProcessing: skipProcessing)
-            guard self.page == page else { return }
+            guard self.page == page, pageLoadGeneration == generation else { return }
 
             didLoadPageSuccessfully = result
             zoomView?.zoomEnabled = result && !isInDoublePageController
@@ -265,6 +268,8 @@ class ReaderPageViewController: BaseObservingViewController {
     func clearPage() {
         page = nil
         pageSet = false
+        pageLoadGeneration = UUID()
+        pageView?.cancelPageLoad()
         pageView?.imageView.image = nil
         zoomView?.zoomEnabled = false
         imageAspectRatio = nil

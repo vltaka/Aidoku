@@ -31,6 +31,8 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
     }
 
     private var currentAttributes: [IndexPath: UICollectionViewLayoutAttributes] = [:]
+    private var orderedAttributes: [UICollectionViewLayoutAttributes] = []
+    private var hasOrderedFrames = true
     private var itemIdentifiers: [IndexPath: AnyHashable] = [:]
 
     private struct ViewportAnchor {
@@ -100,6 +102,8 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
 
         // calculate collection view size
         currentAttributes = [:]
+        orderedAttributes.removeAll(keepingCapacity: true)
+        hasOrderedFrames = minimumLineSpacing.isFinite && minimumLineSpacing >= 0
         itemIdentifiers = [:]
 
         var origin: CGFloat = 0
@@ -113,6 +117,8 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
                 let size = CGSize(width: width, height: getHeight(for: indexPath))
                 attributes.frame = CGRect(origin: CGPoint(x: 0, y: origin), size: size)
                 currentAttributes[indexPath] = attributes
+                orderedAttributes.append(attributes)
+                hasOrderedFrames = hasOrderedFrames && size.height.isFinite && size.height >= 0
                 itemIdentifiers[indexPath] = itemIdentifier(for: indexPath)
 
                 origin += attributes.frame.size.height + minimumLineSpacing
@@ -132,8 +138,8 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
                     if let origFrame = currentAttributes[indexPath]?.frame {
                         let frame = CGRect(
                             origin: CGPoint(
-                                x: origFrame.origin.x / size.width * contentSize.width,
-                                y: origFrame.origin.y / origin * contentSize.height
+                                x: origFrame.origin.x * scale,
+                                y: origFrame.origin.y * scale
                             ),
                             size: origFrame.size.applying(transform)
                         )
@@ -190,10 +196,13 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
         let range = range ?? 0..<(collectionView?.numberOfItems(inSection: section) ?? 0)
         for idx in range {
             let indexPath = IndexPath(item: idx, section: section)
-            let attributes = currentAttributes[indexPath]
-            height += attributes?.frame.height ?? 0
+            if let attributes = currentAttributes[indexPath] {
+                // Frames already include the zoom transform. Include the gap
+                // after each item, just as prepare() does when placing cells.
+                height += attributes.frame.height + minimumLineSpacing * scale
+            }
         }
-        return height * scale
+        return height
     }
 
     override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
@@ -201,9 +210,27 @@ class VerticalContentOffsetPreservingLayout: UICollectionViewFlowLayout {
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+        guard hasOrderedFrames else {
+            return orderedAttributes.filter { rect.intersects($0.frame) }
+        }
+        // Cells occupy a single, non-overlapping vertical column. Their
+        // transformed frames remain ordered, so skip all cells above rect.
+        var lower = 0
+        var upper = orderedAttributes.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if orderedAttributes[middle].frame.maxY < rect.minY {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
         var attributes: [UICollectionViewLayoutAttributes] = []
-        for item in currentAttributes where rect.intersects(item.value.frame) {
-            attributes.append(item.value)
+        while lower < orderedAttributes.count {
+            let item = orderedAttributes[lower]
+            if item.frame.minY > rect.maxY { break }
+            if rect.intersects(item.frame) { attributes.append(item) }
+            lower += 1
         }
         return attributes
     }
@@ -246,6 +273,7 @@ extension VerticalContentOffsetPreservingLayout: @MainActor ZoomableLayoutProtoc
     }
 
     func setScale(_ scale: CGFloat) {
+        guard scale.isFinite, scale > 0 else { return }
         self.scale = scale
     }
 }

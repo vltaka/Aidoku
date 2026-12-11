@@ -13,8 +13,8 @@ import UIKit
 struct TextPage: Identifiable, Equatable {
     let id: Int
     let attributedContent: NSAttributedString
-    let markdownContent: String
-    let range: NSRange  // Range in original text
+    let markdownContent: String // Plain-text fallback matching attributedContent
+    let range: NSRange  // UTF-16 range in the rendered text
 
     static func == (lhs: TextPage, rhs: TextPage) -> Bool {
         lhs.id == rhs.id
@@ -93,7 +93,7 @@ class TextPaginator {
         let contentArea = contentSize(for: pageSize)
 
         // Paginate the attributed string
-        return paginateAttributedString(attributedString, contentSize: contentArea, originalMarkdown: markdown)
+        return paginateAttributedString(attributedString, contentSize: contentArea)
     }
 
     /// Convert markdown to NSAttributedString using Apple's built-in CommonMark parser,
@@ -331,8 +331,7 @@ class TextPaginator {
     /// Split attributed string into pages based on available height
     private func paginateAttributedString(
         _ attributedString: NSAttributedString,
-        contentSize: CGSize,
-        originalMarkdown: String
+        contentSize: CGSize
     ) -> [TextPage] {
         var pages: [TextPage] = []
         let fullLength = attributedString.length
@@ -345,7 +344,7 @@ class TextPaginator {
             let page = TextPage(
                 id: 0,
                 attributedContent: attributedString,
-                markdownContent: originalMarkdown,
+                markdownContent: attributedString.string,
                 range: NSRange(location: 0, length: fullLength)
             )
             return [page]
@@ -383,7 +382,18 @@ class TextPaginator {
                 if NSMaxRange(windowRange) >= fullLength { break }
                 windowLength = min(fullLength - currentLocation, windowLength * 2)
             }
-            guard characterRange.length > 0 else { break }
+            guard characterRange.length > 0 else {
+                // Preserve the unlaid-out tail instead of silently dropping it.
+                let remainingRange = NSRange(location: currentLocation, length: fullLength - currentLocation)
+                let remainingContent = attributedString.attributedSubstring(from: remainingRange)
+                pages.append(TextPage(
+                    id: pageIndex,
+                    attributedContent: remainingContent,
+                    markdownContent: remainingContent.string,
+                    range: remainingRange
+                ))
+                break
+            }
 
             let absoluteRange = NSRange(location: currentLocation + characterRange.location, length: characterRange.length)
 
@@ -393,9 +403,26 @@ class TextPaginator {
                 proposedRange: absoluteRange
             )
 
+            // A malformed layout range must not cause a loop or discard the tail.
+            let nextLocation = NSMaxRange(adjustedRange)
+            guard adjustedRange.location == currentLocation,
+                  adjustedRange.length > 0,
+                  nextLocation <= fullLength else {
+                let remainingRange = NSRange(location: currentLocation, length: fullLength - currentLocation)
+                let remainingContent = attributedString.attributedSubstring(from: remainingRange)
+                pages.append(TextPage(
+                    id: pageIndex,
+                    attributedContent: remainingContent,
+                    markdownContent: remainingContent.string,
+                    range: remainingRange
+                ))
+                break
+            }
+
             // Extract the page content
             let pageContent = attributedString.attributedSubstring(from: adjustedRange)
-            let markdownSlice = extractMarkdownSlice(from: originalMarkdown, range: adjustedRange)
+            // Ranges refer to rendered text, whose offsets differ from Markdown.
+            let markdownSlice = pageContent.string
 
             let page = TextPage(
                 id: pageIndex,
@@ -406,13 +433,8 @@ class TextPaginator {
             pages.append(page)
 
             // Move to next page
-            currentLocation = adjustedRange.location + adjustedRange.length
+            currentLocation = nextLocation
             pageIndex += 1
-
-            // Safety check to prevent infinite loops
-            if pageIndex > 10000 {
-                break
-            }
         }
 
         // Ensure we have at least one page
@@ -420,7 +442,7 @@ class TextPaginator {
             let page = TextPage(
                 id: 0,
                 attributedContent: attributedString,
-                markdownContent: originalMarkdown,
+                markdownContent: attributedString.string,
                 range: NSRange(location: 0, length: fullLength)
             )
             pages.append(page)
@@ -508,17 +530,6 @@ class TextPaginator {
         return proposedRange
     }
 
-    /// Extract markdown slice corresponding to character range
-    private func extractMarkdownSlice(from markdown: String, range: NSRange) -> String {
-        // This is a simplified extraction - in a full implementation,
-        // we'd maintain a mapping between attributed string ranges and original markdown
-        guard let stringRange = Range(range, in: markdown) else {
-            // If range conversion fails, return empty string
-            // This can happen if markdown was transformed during attribution
-            return ""
-        }
-        return String(markdown[stringRange])
-    }
 }
 
 // MARK: - Pagination Result

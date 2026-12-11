@@ -6,8 +6,10 @@
 //
 
 import AidokuRunner
+import Combine
 import SwiftUI
 
+@MainActor
 struct MangaUpdatesView: View {
     struct UpdateSection: Hashable {
         let day: Int
@@ -17,19 +19,29 @@ struct MangaUpdatesView: View {
         let mangaId: MangaIdentifier
         var updates: [UpdateInfo]
     }
-    struct UpdateInfo: Identifiable, Hashable {
-        let id: String
+    struct UpdateInfo: Identifiable, Hashable, Sendable {
+        var id: ChapterIdentifier { chapterIdentifier }
         let chapterIdentifier: ChapterIdentifier
         let date: Date
         let manga: AidokuRunner.Manga
-        let chapter: Chapter?
+        let chapterTitle: String?
         var viewed: Bool
+    }
+
+    enum PageLoadResult: Sendable {
+        case success(updates: [UpdateInfo], cursor: MangaUpdatesCursor?, fetchedCount: Int)
+        case failure(String)
     }
 
     private let limit = 25
 
     @State private var entries: [UpdateSection] = []
-    @State private var offset = 0
+    @State private var viewedChapterIds: Set<ChapterIdentifier> = []
+    @State private var cursor: MangaUpdatesCursor?
+    @State private var generation = UUID()
+    @State private var deletionTask: Task<Bool, Never>?
+    @State private var deleting = false
+    @State private var errorMessage: String?
     @State private var loadingMore = false
     @State private var reachedEnd = false
     @State private var hasNoUpdates = false
@@ -45,13 +57,7 @@ struct MangaUpdatesView: View {
                 if !reachedEnd {
                     loadingView
                         .onAppear {
-                            if !loadingMore {
-                                reachedEnd = true
-                                loadingMore = true
-                                loadingTask = Task {
-                                    await loadNewEntries()
-                                }
-                            }
+                            startLoading()
                         }
                 } else if loadingMore {
                     loadingView
@@ -71,19 +77,28 @@ struct MangaUpdatesView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .navigationTitle(NSLocalizedString("MANGA_UPDATES"))
-        .onReceive(NotificationCenter.default.publisher(for: .mangaUpdatesViewed)) { notification in
+        .task {
+            await reloadAfterDeletion()
+        }
+        .onDisappear {
+            loadingTask?.cancel()
+            generation = UUID()
+            loadingMore = false
+        }
+        .refreshable {
+            await reloadAfterDeletion()
+            await loadingTask?.value
+        }
+        .alert(NSLocalizedString("ERROR"), isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button(NSLocalizedString("OK"), role: .cancel) { }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mangaUpdatesViewed).receive(on: DispatchQueue.main)) { notification in
             guard let objects = notification.object as? [MangaUpdateItem] else { return }
-
-            for section in 0..<entries.count {
-                for item in 0..<entries[section].items.count {
-                    guard let manga = entries[section].items[item].updates.first?.manga else { continue }
-                    if objects.contains(where: { $0.chapterId.mangaIdentifier == manga.identifier }) {
-                        for i in 0..<entries[section].items[item].updates.count {
-                            entries[section].items[item].updates[i].viewed = true
-                        }
-                    }
-                }
-            }
+            Self.applyViewedNotification(objects, to: &entries, viewedChapterIds: &viewedChapterIds)
         }
     }
 
@@ -134,79 +149,141 @@ struct MangaUpdatesView: View {
 }
 
 extension MangaUpdatesView {
-    private func loadNewEntries() async {
-        let newUpdates = await CoreDataManager.shared.container.performBackgroundTask { [offset] context in
-            CoreDataManager.shared.getRecentMangaUpdates(limit: limit, offset: offset, context: context).compactMap {
-                if let mangaObj = CoreDataManager.shared.getManga(
-                    mangaId: $0.identifier.mangaIdentifier,
-                    context: context
-                ) {
-                    return UpdateInfo(
-                        id: $0.id,
-                        chapterIdentifier: $0.identifier,
-                        date: $0.date ?? Date(),
-                        manga: mangaObj.toNewManga(),
-                        chapter: $0.chapter?.toChapter(),
-                        viewed: $0.viewed
-                    )
-                } else {
-                    return nil
-                }
-            }
-        }
-        guard !newUpdates.isEmpty else {
-            reachedEnd = true
-            loadingMore = false
-            withAnimation {
-                hasNoUpdates = entries.isEmpty
-            }
-            return
-        }
+    // A refresh can resume after the deletion observer already started another
+    // generation. It must not clear that generation's deletion/loading gates.
+    private func reloadAfterDeletion() async {
+        let requestGeneration = generation
+        guard await Self.waitForDeletion(
+            deletionTask, requestGeneration: requestGeneration, currentGeneration: { generation }
+        ), !Task.isCancelled, generation == requestGeneration else { return }
+        deletionTask = nil
+        deleting = false
+        reload()
+    }
 
-        let newUpdatesGrouped = Dictionary(grouping: newUpdates, by: \.manga.identifier)
-        var updatesDict: [Int: [MangaIdentifier: [UpdateInfo]]] = entries
-            .reduce(into: [:]) {
-                $0[$1.day] = $1.items.reduce(into: [:]) {
-                    $0[$1.mangaId] = $1.updates
-                }
-            }
-        for obj in newUpdatesGrouped {
-            for info in obj.value.sorted(by: { $0.date < $1.date }) {
-                let day = Calendar.autoupdatingCurrent.dateComponents(
-                    Set([Calendar.Component.day]),
-                    from: info.date,
-                    to: Date.endOfDay()
-                ).day ?? 0
+    static func waitForDeletion(
+        _ task: Task<Bool, Never>?,
+        requestGeneration: UUID,
+        currentGeneration: () -> UUID
+    ) async -> Bool {
+        if let task { _ = await task.value }
+        return !Task.isCancelled && currentGeneration() == requestGeneration
+    }
 
-                var updatesOfTheDay = updatesDict[day] ?? [:]
-                var newValue = updatesOfTheDay[obj.key] ?? []
-                newValue.append(info)
-                updatesOfTheDay[obj.key] = newValue
-                updatesDict[day] = updatesOfTheDay
-            }
-        }
-        let newEntries: [UpdateSection] = updatesDict
-            .map {
-                .init(
-                    day: $0.key,
-                    items: $0.value
-                        .map { .init(mangaId: $0.key, updates: $0.value) }
-                        .sorted { ($0.updates.first?.date ?? Date()) > ($1.updates.first?.date ?? Date()) }
+    static func applyViewedNotification(
+        _ objects: [MangaUpdateItem],
+        to entries: inout [UpdateSection],
+        viewedChapterIds: inout Set<ChapterIdentifier>
+    ) {
+        // A queued notification describes only the rows that were saved, not
+        // chapters added to the same manga after that save.
+        viewedChapterIds.formUnion(objects.filter(\.viewed).map(\.chapterId))
+        for section in entries.indices {
+            for item in entries[section].items.indices {
+                entries[section].items[item].updates = applyingViewedNotifications(
+                    to: entries[section].items[item].updates, viewedChapterIds: viewedChapterIds
                 )
             }
-            .sorted { $0.day < $1.day }
+        }
+    }
 
-        guard !Task.isCancelled else { return }
+    nonisolated static func applyingViewedNotifications(
+        to updates: [UpdateInfo], viewedChapterIds: Set<ChapterIdentifier>
+    ) -> [UpdateInfo] {
+        updates.map { update in
+            var update = update
+            update.viewed = update.viewed || viewedChapterIds.contains(update.chapterIdentifier)
+            return update
+        }
+    }
 
-        offset += limit
-        reachedEnd = newUpdates.count < limit
+    nonisolated static func fetchPage(
+        database: CoreDataManager,
+        limit: Int,
+        after cursor: MangaUpdatesCursor?
+    ) async -> PageLoadResult {
+        // Keep this closure nonthrowing so it uses the project's async wrapper
+        // on every SDK. Only immutable, Sendable snapshots cross its queue.
+        await database.container.performBackgroundTask { context -> PageLoadResult in
+            do {
+                let rows = try database.getRecentMangaUpdates(limit: limit, after: cursor, context: context)
+                let updates = rows.compactMap { row -> UpdateInfo? in
+                    guard let manga = database.getManga(
+                        mangaId: row.identifier.mangaIdentifier, context: context
+                    ) else { return nil }
+                    return UpdateInfo(
+                        chapterIdentifier: row.identifier,
+                        date: row.date ?? .distantPast, manga: manga.toNewManga(),
+                        chapterTitle: row.chapter?.toChapter().makeTitle(), viewed: row.viewed
+                    )
+                }
+                return .success(updates: updates, cursor: rows.last.map(MangaUpdatesCursor.init), fetchedCount: rows.count)
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        }
+    }
 
+    private func reload() {
+        loadingTask?.cancel()
+        generation = UUID()
+        cursor = nil
+        entries = []
+        reachedEnd = false
+        hasNoUpdates = false
+        loadingMore = false
+        startLoading()
+    }
+
+    private func startLoading() {
+        guard !loadingMore, !reachedEnd, !deleting else { return }
+        loadingMore = true
+        let requestGeneration = generation
+        loadingTask = Task {
+            await loadNewEntries(generation: requestGeneration)
+        }
+    }
+
+    private func loadNewEntries(generation requestGeneration: UUID) async {
+        // Advance by fetched rows even if an orphaned row cannot be displayed.
+        // Continue past an entire orphaned page instead of ending pagination early.
+        var newUpdates: [UpdateInfo] = []
+        repeat {
+            let page = await Self.fetchPage(database: .shared, limit: limit, after: cursor)
+            guard !Task.isCancelled, generation == requestGeneration else { return }
+            switch page {
+                case let .success(updates, nextCursor, fetchedCount):
+                    // A viewed notification may arrive while this page is in flight.
+                    newUpdates = Self.applyingViewedNotifications(to: updates, viewedChapterIds: viewedChapterIds)
+                    cursor = nextCursor
+                    reachedEnd = fetchedCount < limit
+                case let .failure(message):
+                    loadingMore = false
+                    reachedEnd = true
+                    errorMessage = message
+                    return
+            }
+        } while newUpdates.isEmpty && !reachedEnd
+
+        var seen = Set(entries.flatMap(\.items).flatMap(\.updates).map(\.chapterIdentifier))
+        var updatesDict: [Int: [MangaIdentifier: [UpdateInfo]]] = entries.reduce(into: [:]) { result, section in
+            result[section.day] = section.items.reduce(into: [:]) { $0[$1.mangaId] = $1.updates }
+        }
+        for info in newUpdates where seen.insert(info.chapterIdentifier).inserted {
+            let day = Calendar.autoupdatingCurrent.dateComponents(
+                [.day], from: info.date, to: Date.endOfDay()
+            ).day ?? 0
+            updatesDict[day, default: [:]][info.manga.identifier, default: []].append(info)
+        }
+        let newEntries: [UpdateSection] = updatesDict.map { day, mangaUpdates in
+            UpdateSection(day: day, items: mangaUpdates.map { mangaId, updates in
+                Item(mangaId: mangaId, updates: updates.sorted { $0.date > $1.date })
+            }.sorted { ($0.updates.first?.date ?? .distantPast) > ($1.updates.first?.date ?? .distantPast) })
+        }.sorted { $0.day < $1.day }
         withAnimation {
             entries = newEntries
             loadingMore = false
-            if reachedEnd && newEntries.isEmpty {
-                hasNoUpdates = true
-            }
+            hasNoUpdates = newEntries.isEmpty && reachedEnd
         }
     }
 
@@ -220,33 +297,38 @@ extension MangaUpdatesView {
     }
 
     private func removeUpdateItem(item: Item, day: Int) {
-        let updates = item.updates.map {
-            $0.chapterIdentifier
-        }
-
-        var newEntries = entries
-        if let sectionIndex = newEntries.firstIndex(where: { $0.day == day }) {
-            var section = newEntries[sectionIndex]
-            section.items.removeAll(where: { $0.mangaId == item.mangaId })
-            if section.items.isEmpty {
-                newEntries.remove(at: sectionIndex)
-            } else {
-                newEntries[sectionIndex] = section
+        guard !deleting else { return }
+        loadingTask?.cancel()
+        generation = UUID()
+        loadingMore = false
+        deleting = true
+        let requestGeneration = generation
+        let updates = item.updates.map(\.chapterIdentifier)
+        let task = Task {
+            await CoreDataManager.shared.container.performBackgroundTask { context in
+                do {
+                    try CoreDataManager.shared.removeMangaUpdates(updates: updates, context: context)
+                    try context.save()
+                    return true
+                } catch {
+                    context.rollback()
+                    LogManager.logger.error("MangaUpdatesView.removeUpdateItem: \(error)")
+                    return false
+                }
             }
         }
-
-        withAnimation {
-            entries = newEntries
-            if newEntries.isEmpty { hasNoUpdates = true }
-        }
-
+        deletionTask = task
         Task {
-            await CoreDataManager.shared.container.performBackgroundTask { context in
-                CoreDataManager.shared.removeMangaUpdates(
-                    updates: updates,
-                    context: context
-                )
-                try? context.save()
+            let saved = await task.value
+            guard generation == requestGeneration else { return }
+            deletionTask = nil
+            deleting = false
+            if saved {
+                reload()
+            } else {
+                errorMessage = NSLocalizedString("ERROR")
+                // Keep the committed list; allow paging to resume after the failed deletion.
+                startLoading()
             }
         }
     }

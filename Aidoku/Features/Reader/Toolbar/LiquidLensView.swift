@@ -15,26 +15,23 @@ class LiquidLensView: UIView {
 
     var restingBackgroundColor: UIColor = .white {
         didSet {
-            _lensView.setValue(restingBackgroundColor, forKey: "restingBackgroundColor")
-            let updateRestingBackgroundView = NSSelectorFromString("updateRestingBackgroundView")
-            _lensView.perform(updateRestingBackgroundView)
+            let setter = NSSelectorFromString("setRestingBackgroundColor:")
+            if _lensView.responds(to: setter) {
+                _lensView.perform(setter, with: restingBackgroundColor)
+                let update = NSSelectorFromString("updateRestingBackgroundView")
+                if _lensView.responds(to: update) { _lensView.perform(update) }
+            } else {
+                _lensView.backgroundColor = restingBackgroundColor
+            }
         }
     }
 
     override init(frame: CGRect) {
-        let _UILiquidLensView = NSClassFromString("_UILiquidLensView") as AnyObject as? NSObjectProtocol
-        let allocSelector = NSSelectorFromString("alloc")
-        let initSelector = NSSelectorFromString("initWithFrame:")
-
-        guard let _UILiquidLensView else {
-            self._lensView = .init()
-            super.init(frame: frame)
-            return
-        }
-
-        let alloc = _UILiquidLensView.perform(allocSelector).takeUnretainedValue()
-        let instance = alloc.perform(initSelector, with: NSValue(cgRect: .zero)).takeUnretainedValue() as? UIView
-        self._lensView = instance ?? .init()
+        // NSObject's new takes no arguments. Passing an NSValue through
+        // perform(_:with:) cannot call initWithFrame:'s CGRect ABI safely.
+        let lensClass = NSClassFromString("_UILiquidLensView") as AnyObject as? NSObjectProtocol
+        let instance = lensClass?.perform(NSSelectorFromString("new"))?.takeRetainedValue() as? UIView
+        self._lensView = instance ?? UIView()
 
         super.init(frame: frame)
 
@@ -56,7 +53,7 @@ class LiquidLensView: UIView {
     func setLifted(_ lifted: Bool, animated: Bool) {
         let selector = NSSelectorFromString("setLifted:animated:alongsideAnimations:completion:")
         typealias SetLifted = @convention(c) (AnyObject, Selector, Bool, Bool, UnsafeRawPointer?, UnsafeRawPointer?) -> Void
-        guard let method = _lensView.method(for: selector) else { return }
+        guard _lensView.responds(to: selector), let method = _lensView.method(for: selector) else { return }
         let function = unsafeBitCast(method, to: SetLifted.self)
         function(_lensView, selector, lifted, animated, nil, nil)
     }

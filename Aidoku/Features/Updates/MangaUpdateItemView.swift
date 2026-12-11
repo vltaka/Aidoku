@@ -44,7 +44,7 @@ struct MangaUpdateItemView: View {
                     .lineLimit(2)
 
                 ForEach(updates.prefix(chaptersLimit)) { item in
-                    if let chapterTitle = item.chapter?.makeTitle() {
+                    if let chapterTitle = item.chapterTitle {
                         Text(chapterTitle)
                             .font(.footnote)
                             .foregroundStyle(.secondary)

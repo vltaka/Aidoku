@@ -68,10 +68,10 @@ struct MigrateSelectDestinationView: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button(NSLocalizedString("CONTINUE")) {
                     Task {
+                        let selectedSourceIds = selectedSources.map(\.sourceId)
                         let allSources = await SourceManager.shared.getLoadedSources()
-                        var sources: [AidokuRunner.Source] = []
-                        for source in allSources where selectedSources.contains(where: { $0.sourceId == source.key }) {
-                            sources.append(source)
+                        let sources = selectedSourceIds.compactMap { id in
+                            allSources.first { $0.key == id }
                         }
                         if selectedSeries.count == 1 {
                             path.push(MigrateSingleSearchView(
@@ -118,9 +118,7 @@ extension MigrateSelectDestinationView {
     }
 
     func delete(at indexSet: IndexSet) {
-        for index in indexSet {
-            selectedSources.remove(at: index)
-        }
+        selectedSources.remove(atOffsets: indexSet)
     }
 }
 

@@ -12,9 +12,11 @@ enum LocalFileManagerError: Error {
     case cannotReadArchive
     case noImagesFound
     case fileCopyFailed
+    case databaseSaveFailed
 }
 
 struct LocalSeriesInfo: Hashable {
+    let id: String
     let coverUrl: String
     let name: String
     let chapterCount: Int

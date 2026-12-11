@@ -19,7 +19,7 @@ struct BackupSource {
     }
 
     func toObject(context: NSManagedObjectContext) -> SourceObject? {
-        guard let config, let apiVersion else { return nil }
+        guard let config, let apiVersion, !apiVersion.isEmpty else { return nil }
         let obj = SourceObject(context: context)
         obj.id = id
         obj.apiVersion = apiVersion
@@ -41,8 +41,15 @@ extension BackupSource: Codable {
         // otherwise, assume object
         let objectContainer = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try objectContainer.decode(String.self, forKey: .id)
-        self.apiVersion = try? objectContainer.decodeIfPresent(String.self, forKey: .apiVersion)
-        self.config = try? objectContainer.decodeIfPresent(Data.self, forKey: .config)
+        self.apiVersion = try objectContainer.decodeIfPresent(String.self, forKey: .apiVersion)
+        self.config = try objectContainer.decodeIfPresent(Data.self, forKey: .config)
+        if config != nil, apiVersion?.isEmpty != false {
+            throw DecodingError.dataCorruptedError(
+                forKey: .apiVersion,
+                in: objectContainer,
+                debugDescription: "Custom source configuration requires a nonempty API version"
+            )
+        }
     }
 
     func encode(to encoder: any Encoder) throws {

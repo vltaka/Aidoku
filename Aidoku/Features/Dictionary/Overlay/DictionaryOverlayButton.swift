@@ -163,19 +163,22 @@ final class DictionaryOverlayButton: UIButton {
         layoutManager.addTextContainer(container)
         layoutManager.ensureLayout(for: container)
 
-        let nsDisplay = displayText as NSString
         var sourceIndex = 0
         var hits: [LocalCharHit] = []
 
-        for displayIndex in 0..<nsDisplay.length {
+        for index in displayText.indices {
             if sourceIndex >= sourceHits.count { break }
-
-            let char = nsDisplay.substring(with: NSRange(location: displayIndex, length: 1))
-            if char == "\n" || char == "\r" {
+            let character = displayText[index]
+            if character == "\n" || character == "\r" {
                 continue
             }
 
-            let charRange = NSRange(location: displayIndex, length: 1)
+            // OCR hits are indexed by Character, while TextKit expects UTF-16 ranges.
+            // Advance the source even when a glyph is clipped out of the label.
+            let sourceHit = sourceHits[sourceIndex]
+            sourceIndex += 1
+            let nextIndex = displayText.index(after: index)
+            let charRange = NSRange(index..<nextIndex, in: displayText)
             let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
             var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
             if rect.isNull || rect.isEmpty { continue }
@@ -185,8 +188,7 @@ final class DictionaryOverlayButton: UIButton {
             rect = rect.insetBy(dx: -1, dy: -1).intersection(bounds)
             guard rect.width > 0, rect.height > 0 else { continue }
 
-            hits.append(.init(text: sourceHits[sourceIndex].text, rect: rect))
-            sourceIndex += 1
+            hits.append(.init(text: sourceHit.text, rect: rect))
         }
 
         return hits

@@ -211,8 +211,10 @@ extension ReaderSliderView {
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         let location = touch.location(in: self)
 
+        let trackWidth = bounds.width - Self.trackInset * 2
+        guard trackWidth.isFinite, trackWidth > 0 else { return false }
         let deltaLocation = location.x - previousLocation.x
-        let deltaValue = (maximumValue - minimumValue) * deltaLocation / bounds.width
+        let deltaValue = (maximumValue - minimumValue) * deltaLocation / trackWidth
 
         previousLocation = location
 
@@ -259,10 +261,12 @@ extension ReaderSliderView {
 
     private func positionForValue(_ value: CGFloat) -> CGFloat {
         let trackWidth = max(bounds.width - Self.trackInset * 2, 0)
+        let range = maximumValue - minimumValue
+        let fraction = range.isFinite && range > 0 ? (value - minimumValue) / range : 0
         if direction == .forward {
-            return Self.trackInset + trackWidth * value
+            return Self.trackInset + trackWidth * fraction
         } else {
-            return bounds.width - Self.trackInset - trackWidth * value
+            return bounds.width - Self.trackInset - trackWidth * fraction
         }
     }
 

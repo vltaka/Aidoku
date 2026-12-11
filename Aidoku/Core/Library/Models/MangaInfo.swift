@@ -26,6 +26,7 @@ struct MangaInfo: Hashable, Sendable {
             id: id.mangaKey,
             title: title,
             author: author,
+            tags: tags,
             coverUrl: coverUrl,
             url: url
         )

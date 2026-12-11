@@ -12,10 +12,16 @@ extension SearchContentView {
     @MainActor
     class ViewModel: ObservableObject {
         struct SearchResult: Identifiable, Equatable {
+            struct ID: Hashable {
+                let query: String
+                let sourceID: String
+            }
+
+            let query: String
             let source: AidokuRunner.Source
             let result: AidokuRunner.MangaPageResult
 
-            var id: String { source.id }
+            var id: ID { .init(query: query, sourceID: source.id) }
 
             static func == (lhs: SearchResult, rhs: SearchResult) -> Bool {
                 lhs.id == rhs.id
@@ -61,8 +67,16 @@ extension SearchContentView.ViewModel {
             searchGeneration = UUID()
             fetchInProgress = false
             searchQuery = ""
+            results = []
             isLoading = false
             return
+        }
+
+        // Results belong to the query that produced them. Drop them as soon as
+        // the requested query changes so they cannot be opened while the new
+        // query is waiting for its debounce interval.
+        if results.contains(where: { $0.query != query }) {
+            results = []
         }
 
         guard searchQuery != query || previousQuery != query else {
@@ -104,6 +118,29 @@ extension SearchContentView.ViewModel {
             }
             UserDefaults.standard.set(history, forKey: "Search.history")
         }
+    }
+
+    @discardableResult
+    func updateSources(_ sources: [AidokuRunner.Source]) -> Task<Void, Never>? {
+        self.sources = sources
+        searchTask?.cancel()
+        let generation = UUID()
+        searchGeneration = generation
+        fetchInProgress = false
+        results = []
+        let query = requestedQuery
+        guard !query.isEmpty else {
+            searchQuery = ""
+            isLoading = false
+            return nil
+        }
+        isLoading = true
+        searchTask = Task {
+            guard !Task.isCancelled, searchGeneration == generation else { return }
+            searchQuery = query
+            await fetchData(query: query, generation: generation)
+        }
+        return searchTask
     }
 
     func updateFilters(_ filters: [FilterValue]) {
@@ -255,7 +292,7 @@ extension SearchContentView.ViewModel {
                     index += 1
                 }
                 if let result {
-                    results.append(.init(source: source, result: result))
+                    results.append(.init(query: query, source: source, result: result))
                 }
             }
         }

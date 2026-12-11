@@ -23,8 +23,9 @@ struct SelectionData {
     var clozeOffset: Int?
 }
 
+@MainActor
 class AudioHandler: NSObject, WKURLSchemeHandler {
-    private var tasks = Set<ObjectIdentifier>()
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let requestUrl = task.request.url,
@@ -36,44 +37,40 @@ class AudioHandler: NSObject, WKURLSchemeHandler {
         }
 
         let taskId = ObjectIdentifier(task)
-        tasks.insert(taskId)
-
-        Task {
+        tasks[taskId] = Task { [weak self] in
+            defer { self?.tasks.removeValue(forKey: taskId) }
+            guard !Task.isCancelled else { return }
             do {
                 let request = URLRequest(url: targetUrl, timeoutInterval: 4)
                 let (data, _) = try await URLSession.shared.data(for: request)
 
-                await MainActor.run {
-                    guard self.tasks.contains(taskId) else { return }
-
-                    let response = HTTPURLResponse(
-                        url: requestUrl,
-                        statusCode: 200,
-                        httpVersion: "HTTP/1.1",
-                        headerFields: [
-                            "Access-Control-Allow-Origin": "*",
-                            "Content-Type": "application/json"
-                        ]
-                    )!
-                    task.didReceive(response)
-                    task.didReceive(data)
-                    task.didFinish()
-                }
+                guard !Task.isCancelled, self?.tasks[taskId] != nil else { return }
+                let response = HTTPURLResponse(
+                    url: requestUrl,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Access-Control-Allow-Origin": "*",
+                        "Content-Type": "application/json"
+                    ]
+                )!
+                task.didReceive(response)
+                task.didReceive(data)
+                task.didFinish()
             } catch {
-                await MainActor.run {
-                    guard self.tasks.contains(taskId) else { return }
-                    task.didFailWithError(error)
-                }
+                guard !Task.isCancelled, self?.tasks[taskId] != nil else { return }
+                task.didFailWithError(error)
             }
         }
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
-        tasks.remove(ObjectIdentifier(task))
+        tasks.removeValue(forKey: ObjectIdentifier(task))?.cancel()
     }
 }
 
 @available(iOS 18.0, *)
+@MainActor
 class ImageHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let requestUrl = task.request.url,
@@ -84,24 +81,28 @@ class ImageHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        // The media view borrows the dictionary's storage. Deliver it synchronously
+        // while withMediaFile keeps that storage alive, without a queued callback
+        // that could run after WebKit has stopped the scheme task.
         LookupEngine.shared.withMediaFile(dictName: dictionary, mediaPath: mediaPath) { data in
-            let mime = mimeType(for: mediaPath)
-            Task { @MainActor in
-                guard !data.isEmpty else {
-                    task.didFailWithError(URLError(.fileDoesNotExist))
-                    return
-                }
-
-                let response = URLResponse(
-                    url: requestUrl,
-                    mimeType: mime,
-                    expectedContentLength: data.count,
-                    textEncodingName: nil
-                )
-                task.didReceive(response)
-                task.didReceive(data)
-                task.didFinish()
+            guard !data.isEmpty else {
+                task.didFailWithError(URLError(.fileDoesNotExist))
+                return
             }
+
+            // WebKit may retain the received Data beyond this callback.
+            let ownedData = data.withUnsafeBytes { bytes in
+                Data(bytes: bytes.baseAddress!, count: bytes.count)
+            }
+            let response = URLResponse(
+                url: requestUrl,
+                mimeType: mimeType(for: mediaPath),
+                expectedContentLength: ownedData.count,
+                textEncodingName: nil
+            )
+            task.didReceive(response)
+            task.didReceive(ownedData)
+            task.didFinish()
         }
     }
 
@@ -200,7 +201,7 @@ struct PopupWebView: UIViewRepresentable {
 //            var dx = e.changedTouches[0].clientX - startX;
 //            var dy = e.changedTouches[0].clientY - startY;
 //            var hasSelection = window.getSelection().toString();
-//            
+//
 //            if (Math.abs(dx) > window.swipeThreshold && Math.abs(dy) < 30 && !hasSelection) {
 //                webkit.messageHandlers.swipeDismiss.postMessage(null);
 //            }
@@ -449,6 +450,13 @@ struct PopupWebView: UIViewRepresentable {
             )
         }
 
+        func entryBatch(start: Int, count: Int) -> [[String: Any]] {
+            guard start >= 0, start < entries.count, count > 0 else { return [] }
+            // Bound the count before adding, including when JavaScript supplies Int.max.
+            let end = start + min(count, entries.count - start)
+            return Array(entries[start..<end])
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) async -> (Any?, String?) {
             if message.name == "mineEntry", let content = message.body as? [String: String] {
                 guard let slotIndex = content["slotIndex"].flatMap(Int.init),
@@ -463,7 +471,7 @@ struct PopupWebView: UIViewRepresentable {
             if message.name == "getEntries", let body = message.body as? [String: Any] {
                 let start = body["start"] as? Int ?? 0
                 let count = body["count"] as? Int ?? 0
-                return (Array(entries[start..<start + count]), nil)
+                return (entryBatch(start: start, count: count), nil)
             }
             if message.name == "lookupRedirect", let query = message.body as? String {
                 entries = parent.onRedirect?(query) ?? []

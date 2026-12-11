@@ -10,6 +10,19 @@ import Testing
 
 @MainActor
 struct ReaderPageLoadingTests {
+    @Test func archivePageRoundTripPreservesTheArchiveAndEntry() throws {
+        let archive = URL(fileURLWithPath: "/tmp/reader-roundtrip.cbz")
+        let entry = "chapter/page 01.png"
+        let original = AidokuRunner.Page(content: .zipFile(url: archive, filePath: entry))
+        let restored = original.toOld(sourceId: "test", chapterId: "chapter", language: nil).toNew()
+        guard case let .zipFile(url, filePath) = restored.content else {
+            Issue.record("Archive page was converted to a different content type")
+            return
+        }
+        #expect(url == archive)
+        #expect(filePath == entry)
+    }
+
     @Test func switchingChaptersKeepsThePreviousPagesUnderTheirOwnKey() async {
         let log = ReaderPageRequestLog()
         let runner = TestableSourceRunner(pageListHandler: { chapter in

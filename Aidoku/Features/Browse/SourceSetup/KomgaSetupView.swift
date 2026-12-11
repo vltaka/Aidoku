@@ -61,6 +61,7 @@ struct KomgaSetupView: View {
             return false
         }
 
+        guard !Task.isCancelled else { return false }
         let success = await SourceManager.shared.createCustomSource(
             .komga(.init(
                 name: name,

@@ -11,7 +11,7 @@ import Foundation
 extension CoreDataManager {
     /// Remove all reading session objects.
     func clearSessions(context: NSManagedObjectContext) {
-        clear(request: ReadingSessionObject.fetchRequest(), context: context)
+        _ = clear(request: ReadingSessionObject.fetchRequest(), context: context)
     }
 
     /// Gets all reading session objects.
@@ -32,7 +32,7 @@ extension CoreDataManager {
         let session = ReadingSessionObject(context: context)
         session.startDate = data.startDate
         session.endDate = data.endDate
-        session.pagesRead = Int16(data.pagesRead)
+        session.pagesRead = Int16(clamping: data.pagesRead)
         session.history = historyObject
     }
 
@@ -73,7 +73,7 @@ extension CoreDataManager {
         let today = calendar.startOfDay(for: Date.now)
         let lastDay = days.last!
         let diff = calendar.dateComponents([.day], from: lastDay, to: today).day ?? 0
-        let isCurrent = (diff == 0 || diff == 1) && longest >= 2
+        let isCurrent = (diff == 0 || diff == 1) && current >= 2
 
         return (
             current: isCurrent ? current : 0,
@@ -220,7 +220,7 @@ extension CoreDataManager {
 
         for (key, totalPagesRead) in chapterMonthSessions {
             let isRead: Bool
-            if let totalPageCount = key.totalPageCount {
+            if let totalPageCount = key.totalPageCount, totalPageCount > 0 {
                 // if history has total page count, check that we've read enough pages to complete the chapter
                 isRead = totalPagesRead >= totalPageCount
             } else {

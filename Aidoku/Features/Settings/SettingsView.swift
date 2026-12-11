@@ -175,7 +175,12 @@ extension SettingsView {
                 }
             case "Logs.export":
                 Task {
-                    let url = await LogManager.export()
+                    guard let url = await LogManager.export() else {
+                        let alert = UIAlertController(title: NSLocalizedString("LOGS"), message: NSLocalizedString("UNKNOWN_ERROR"), preferredStyle: .alert)
+                        alert.addAction(UIAlertAction(title: NSLocalizedString("OK"), style: .default))
+                        path.present(alert)
+                        return
+                    }
                     let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
                     guard let sourceView = path.rootViewController?.view else { return }
                     vc.popoverPresentationController?.sourceView = sourceView
@@ -190,10 +195,19 @@ extension SettingsView {
                     message: NSLocalizedString("CLEAR_TRACKED_MANGA_TEXT")
                 ) {
                     Task {
-                        await CoreDataManager.shared.container.performBackgroundTask { context in
-                            CoreDataManager.shared.clearTracks(context: context)
-                            try? context.save()
+                        let succeeded = await CoreDataManager.shared.container.performBackgroundTask { context in
+                            let manager = CoreDataManager.shared
+                            return Self.commitClearTransaction(
+                                clear: { manager.clear(request: TrackObject.fetchRequest(), context: context) },
+                                save: { try context.save() },
+                                rollback: { context.rollback() }
+                            )
                         }
+                        guard succeeded else {
+                            await presentSettingsOperationFailure()
+                            return
+                        }
+                        NotificationCenter.default.post(name: .updateTrackers, object: nil)
                     }
                 }
             case "Advanced.clearNetworkCache":
@@ -222,9 +236,10 @@ extension SettingsView {
                     message: NSLocalizedString("CLEAR_READ_HISTORY_TEXT")
                 ) {
                     Task {
-                        await CoreDataManager.shared.container.performBackgroundTask { context in
-                            CoreDataManager.shared.clearHistory(context: context)
-                            try? context.save()
+                        let succeeded = await clearReadHistory(excludingLibrary: false)
+                        guard succeeded else {
+                            await presentSettingsOperationFailure()
+                            return
                         }
                         NotificationCenter.default.post(name: .updateHistory, object: nil)
                     }
@@ -235,9 +250,10 @@ extension SettingsView {
                     message: NSLocalizedString("CLEAR_EXCLUDING_LIBRARY_TEXT")
                 ) {
                     Task {
-                        await CoreDataManager.shared.container.performBackgroundTask { context in
-                            CoreDataManager.shared.clearHistoryExcludingLibrary(context: context)
-                            try? context.save()
+                        let succeeded = await clearReadHistory(excludingLibrary: true)
+                        guard succeeded else {
+                            await presentSettingsOperationFailure()
+                            return
                         }
                         NotificationCenter.default.post(name: .updateHistory, object: nil)
                     }
@@ -273,17 +289,15 @@ extension SettingsView {
                 ) {
                     UIApplication.shared.appDelegate?.showLoadingIndicator()
                     Task {
+                        let databaseCleared = await clearDatabaseForReset()
+                        guard databaseCleared else {
+                            await presentSettingsOperationFailure()
+                            await UIApplication.shared.appDelegate?.hideLoadingIndicator()
+                            return
+                        }
+
                         resetSettings()
                         await clearNetworkCache()
-                        await CoreDataManager.shared.container.performBackgroundTask { context in
-                            CoreDataManager.shared.clearLibrary(context: context)
-                            CoreDataManager.shared.clearManga(context: context)
-                            CoreDataManager.shared.clearHistory(context: context)
-                            CoreDataManager.shared.clearChapters(context: context)
-                            CoreDataManager.shared.clearCategories(context: context)
-                            CoreDataManager.shared.clearTracks(context: context)
-                            try? context.save()
-                        }
                         await SourceManager.shared.clearSources()
                         await SourceManager.shared.clearSourceLists()
                         NotificationCenter.default.post(name: .updateLibrary, object: nil)
@@ -383,6 +397,93 @@ extension SettingsView {
         if let imageCache = ImagePipeline.shared.configuration.imageCache as? Nuke.ImageCache {
             imageCache.removeAll()
         }
+    }
+
+    static func commitClearTransaction(
+        clear: () -> Bool,
+        save: () throws -> Void,
+        rollback: () -> Void
+    ) -> Bool {
+        guard clear() else {
+            rollback()
+            return false
+        }
+        do {
+            try save()
+            return true
+        } catch {
+            rollback()
+            LogManager.logger.error("SettingsView.commitClearTransaction: \(error)")
+            return false
+        }
+    }
+
+    func clearReadHistory(excludingLibrary: Bool) async -> Bool {
+        await CoreDataManager.shared.container.performBackgroundTask { context in
+            let manager = CoreDataManager.shared
+            let request = HistoryObject.fetchRequest()
+            if excludingLibrary {
+                let libraryObjects: [LibraryMangaObject]
+                do {
+                    libraryObjects = try context.fetch(LibraryMangaObject.fetchRequest())
+                } catch {
+                    context.rollback()
+                    LogManager.logger.error("SettingsView.clearReadHistory library fetch: \(error)")
+                    return false
+                }
+                let pairPredicates = libraryObjects.compactMap { mangaObject -> NSCompoundPredicate? in
+                    guard
+                        let mangaId = mangaObject.manga?.id,
+                        let sourceId = mangaObject.manga?.sourceId
+                    else { return nil }
+                    return NSCompoundPredicate(andPredicateWithSubpredicates: [
+                        NSPredicate(format: "mangaId == %@", mangaId),
+                        NSPredicate(format: "sourceId == %@", sourceId)
+                    ])
+                }
+                if pairPredicates.isEmpty {
+                    request.predicate = NSPredicate(value: true)
+                } else {
+                    let includedInLibrary = NSCompoundPredicate(orPredicateWithSubpredicates: pairPredicates)
+                    request.predicate = NSCompoundPredicate(notPredicateWithSubpredicate: includedInLibrary)
+                }
+            }
+
+            return Self.commitClearTransaction(
+                clear: { manager.clear(request: request, context: context) },
+                save: { try context.save() },
+                rollback: { context.rollback() }
+            )
+        }
+    }
+
+    func clearDatabaseForReset() async -> Bool {
+        await CoreDataManager.shared.container.performBackgroundTask { context in
+            let manager = CoreDataManager.shared
+            return Self.commitClearTransaction(
+                clear: {
+                    manager.clear(request: LibraryMangaObject.fetchRequest(), context: context)
+                        && manager.clear(request: MangaObject.fetchRequest(), context: context)
+                        && manager.clear(request: HistoryObject.fetchRequest(), context: context)
+                        && manager.clear(request: ChapterObject.fetchRequest(), context: context)
+                        && manager.clear(request: CategoryObject.fetchRequest(), context: context)
+                        && manager.clear(request: TrackObject.fetchRequest(), context: context)
+                },
+                save: { try context.save() },
+                rollback: { context.rollback() }
+            )
+        }
+    }
+
+    @MainActor
+    func presentSettingsOperationFailure() {
+        let alert = UIAlertController(
+            title: NSLocalizedString("SETTINGS"),
+            message: NSLocalizedString("UNKNOWN_ERROR"),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: NSLocalizedString("OK"), style: .default))
+        path.present(alert)
     }
 
     func resetSettings() {

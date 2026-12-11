@@ -21,6 +21,8 @@ enum DownloadStatus: Int, Codable {
 struct Download: Equatable, Sendable, Codable {
     var mangaIdentifier: MangaIdentifier { chapterIdentifier.mangaIdentifier }
     let chapterIdentifier: ChapterIdentifier
+    // Optional keeps persisted queues written before entry tokens decodable.
+    var queueEntryID: UUID? = UUID()
 
     var status: DownloadStatus = .queued
 

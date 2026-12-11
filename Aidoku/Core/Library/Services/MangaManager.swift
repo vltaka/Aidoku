@@ -11,12 +11,30 @@ import CoreData
 import Nuke
 import UIKit
 
+private final class LibraryRefreshBackgroundTaskCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+
+    var isCompleted: Bool {
+        lock.withLock { completed }
+    }
+
+    func claim() -> Bool {
+        lock.withLock {
+            guard !completed else { return false }
+            completed = true
+            return true
+        }
+    }
+}
+
 actor MangaManager {
     static let shared = MangaManager()
 
     private static let taskIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".libraryRefresh"
 
     private var libraryRefreshTask: Task<(), Never>?
+    private var libraryRefreshBackgroundCompletion: LibraryRefreshBackgroundTaskCompletion?
     private var automaticRefreshNotBefore = Date.distantPast
     private var libraryRefreshProgressTask: Task<(), Never>?
     private var onLibraryRefreshProgress: (@MainActor (Progress) -> Void)?
@@ -30,8 +48,16 @@ actor MangaManager {
         manga: AidokuRunner.Manga,
         chapters: [AidokuRunner.Chapter],
         readingHistory: [String: (page: Int, date: Int)],
-        sortAscending: Bool
+        sortAscending: Bool,
+        downloadStatuses: [String: DownloadStatus]? = nil
     ) -> AidokuRunner.Chapter? {
+        func isDownloaded(_ chapter: AidokuRunner.Chapter) -> Bool {
+            if let downloadStatuses {
+                return downloadStatuses[chapter.key] == .finished
+            }
+            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
+            return DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
+        }
         let resumeLastOpened = AppSettings.library.resumeLastOpenedChapter.get()
 
         // 1. Resume Reading: Find the most recently read chapter that isn't
@@ -47,9 +73,7 @@ actor MangaManager {
             else { continue }
 
             if chapter.locked {
-                let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
-                let isDownloaded = DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
-                guard isDownloaded else { continue }
+                guard isDownloaded(chapter) else { continue }
             }
 
             selectedDate = history.date
@@ -64,13 +88,11 @@ actor MangaManager {
         let sorted = sortAscending ? chapters : chapters.reversed()
 
         return sorted.first(where: { chapter in
-            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
-            let isDownloaded = DownloadManager.shared.getDownloadStatus(for: identifier) == .finished
-            let isUnlocked = !chapter.locked || isDownloaded
-            let history = readingHistory[chapter.id]
-            let isCompleted = history?.page ?? 0 == -1
-
-            return isUnlocked && !isCompleted
+            if readingHistory[chapter.id]?.page == -1 {
+                return false
+            }
+            guard chapter.locked else { return true }
+            return isDownloaded(chapter)
         })
     }
 
@@ -113,8 +135,8 @@ actor MangaManager {
                 sortAscending ? chapters.reversed() : chapters
             case .chapter:
                 chapters.sorted {
-                    let lhs = $0.chapterNumber ?? -1
-                    let rhs = $1.chapterNumber ?? -1
+                    let lhs = ChapterSortOption.numberForSorting($0.chapterNumber)
+                    let rhs = ChapterSortOption.numberForSorting($1.chapterNumber)
                     return sortAscending ? lhs < rhs : lhs > rhs
                 }
             case .uploadDate:
@@ -153,7 +175,7 @@ extension MangaManager {
                 chapters = manga.chapters ?? chapters
             }
         }
-        await CoreDataManager.shared.container.performBackgroundTask { [manga, chapters] context in
+        let saved = await CoreDataManager.shared.container.performBackgroundTask { [manga, chapters] context in
             CoreDataManager.shared.addToLibrary(
                 manga: manga,
                 chapters: chapters,
@@ -173,10 +195,14 @@ extension MangaManager {
             }
             do {
                 try context.save()
+                return true
             } catch {
+                context.rollback()
                 LogManager.logger.error("MangaManager.addToLibrary: \(error.localizedDescription)")
+                return false
             }
         }
+        guard saved else { return }
         // add enhanced trackers
         await TrackerManager.shared.bindEnhancedTrackers(manga: manga)
 
@@ -188,16 +214,20 @@ extension MangaManager {
     }
 
     func removeFromLibrary(mangaId: MangaIdentifier) async {
-        await CoreDataManager.shared.container.performBackgroundTask { context in
+        let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.removeManga(mangaId: mangaId, context: context)
             CoreDataManager.shared.removeChapters(mangaId: mangaId, context: context)
             CoreDataManager.shared.removeTracks(mangaId: mangaId, context: context)
             do {
                 try context.save()
+                return true
             } catch {
+                context.rollback()
                 LogManager.logger.error("Failed to remove manga: \(error)")
+                return false
             }
         }
+        guard saved else { return }
         await MainActor.run {
             NotificationCenter.default.post(name: .removeFromLibrary, object: mangaId)
             NotificationCenter.default.post(name: .updateLibrary, object: nil)
@@ -209,14 +239,19 @@ extension MangaManager {
         if mangaIds.count > 100 {
             await UIApplication.shared.appDelegate?.showLoadingIndicator()
         }
-        await CoreDataManager.shared.container.performBackgroundTask { context in
+        let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.removeFromLibrary(ids: mangaIds, context: context)
             do {
                 try context.save()
+                return true
             } catch {
+                context.rollback()
                 LogManager.logger.error("Failed to remove multiple manga: \(error)")
+                return false
             }
         }
+        await UIApplication.shared.appDelegate?.hideLoadingIndicator()
+        guard saved else { return }
         await MainActor.run {
             for id in mangaIds {
                 NotificationCenter.default.post(name: .removeFromLibrary, object: id)
@@ -224,7 +259,6 @@ extension MangaManager {
             NotificationCenter.default.post(name: .updateLibrary, object: nil)
             NotificationCenter.default.post(name: .updateTrackers, object: nil)
         }
-        await UIApplication.shared.appDelegate?.hideLoadingIndicator()
     }
 
     func restoreToLibrary(
@@ -332,20 +366,46 @@ extension MangaManager {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { @Sendable [weak self] task in
             guard let self else { return }
 
+            let completion = LibraryRefreshBackgroundTaskCompletion()
             task.expirationHandler = {
-                Task {
-                    await self.libraryRefreshTask?.cancel()
-                }
+                guard completion.claim() else { return }
                 task.setTaskCompleted(success: false)
+                Task {
+                    await self.cancelLibraryRefresh(ifOwnedBy: completion)
+                }
             }
 
             Task { @Sendable in
-                await self.refreshLibrary(category: self.targetCategory, task: task as? ProgressReporting)
+                guard !completion.isCompleted else { return }
+                await self.runBackgroundLibraryRefresh(
+                    category: self.targetCategory,
+                    task: task as? (ProgressReporting & Sendable),
+                    completion: completion
+                )
 
-                task.setTaskCompleted(success: true)
+                if completion.claim() { task.setTaskCompleted(success: true) }
             }
         }
 #endif
+    }
+
+    private func runBackgroundLibraryRefresh(
+        category: String?,
+        task: (ProgressReporting & Sendable)? = nil,
+        completion: LibraryRefreshBackgroundTaskCompletion
+    ) async {
+        guard !completion.isCompleted else { return }
+        // Set ownership before the first await in refreshLibrary so an
+        // expiration callback cannot cancel a newer refresh by mistake.
+        if libraryRefreshTask == nil {
+            libraryRefreshBackgroundCompletion = completion
+        }
+        await refreshLibrary(category: category, task: task)
+    }
+
+    private func cancelLibraryRefresh(ifOwnedBy completion: LibraryRefreshBackgroundTaskCompletion) {
+        guard libraryRefreshBackgroundCompletion === completion else { return }
+        libraryRefreshTask?.cancel()
     }
 
     func scheduleLibraryRefresh() {
@@ -392,6 +452,10 @@ extension MangaManager {
     }
 
     func backgroundRefreshLibrary(category: String? = nil, skipReachabilityCheck: Bool = false) async {
+        if let existingTask = libraryRefreshTask {
+            await existingTask.value
+            return
+        }
         targetCategory = category
         self.skipReachabilityCheck = skipReachabilityCheck
 
@@ -420,18 +484,23 @@ extension MangaManager {
         forceAll: Bool = false,
         task: (ProgressReporting & Sendable)? = nil
     ) async {
-        let tabController = await UIApplication.shared.firstKeyWindow?.rootViewController as? TabBarController
-
-        if libraryRefreshTask != nil {
+        if let existingTask = libraryRefreshTask {
             // wait for already running library refresh
-            await libraryRefreshTask?.value
+            await existingTask.value
         } else {
-            // spawn new library refresh
+            // Install the task before the first await. This closes the window
+            // where an expiration callback could cancel a later refresh.
+            let refreshSkipReachabilityCheck = skipReachabilityCheck
+            let ownedCompletion = libraryRefreshBackgroundCompletion
+            targetCategory = nil
+            skipReachabilityCheck = false
             AppSettings.flags.libraryRefreshInProgress.set(true)
-            libraryRefreshTask = Task {
-                await doLibraryRefresh(
+            let refreshTask = Task { [weak self] in
+                guard let self else { return }
+                let tabController = await UIApplication.shared.firstKeyWindow?.rootViewController as? TabBarController
+                await self.doLibraryRefresh(
                     category: category,
-                    skipReachabilityCheck: skipReachabilityCheck,
+                    skipReachabilityCheck: refreshSkipReachabilityCheck,
                     forceAll: forceAll,
                     task: task,
                     refreshStarted: {
@@ -450,22 +519,24 @@ extension MangaManager {
                         }
                     }
                 )
-                libraryRefreshTask = nil
+                // Keep ownership through UI cleanup so a joining caller cannot
+                // hide the accessory belonging to a subsequent refresh.
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self.libraryRefreshProgressTask?.cancel()
+                self.libraryRefreshProgressTask = nil
+                self.onLibraryRefreshProgress = nil
+                await tabController?.hideAccessoryView()
+                NotificationCenter.default.post(name: .updateLibrary, object: nil)
+                if self.libraryRefreshBackgroundCompletion === ownedCompletion {
+                    self.libraryRefreshBackgroundCompletion = nil
+                }
+                self.libraryRefreshTask = nil
                 AppSettings.flags.libraryRefreshInProgress.reset()
+                self.scheduleLibraryRefresh()
             }
-            await libraryRefreshTask?.value
+            libraryRefreshTask = refreshTask
+            await refreshTask.value
         }
-
-        self.targetCategory = nil
-        self.skipReachabilityCheck = false
-
-        // wait 0.5s for final progress animation to complete
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        await tabController?.hideAccessoryView()
-
-        NotificationCenter.default.post(name: .updateLibrary, object: nil)
-
-        scheduleLibraryRefresh()
     }
 
     /// Check if a manga should skip updating based on skip options.
@@ -534,15 +605,18 @@ extension MangaManager {
         category: String?,
         skipReachabilityCheck: Bool,
         forceAll: Bool,
-        task: ProgressReporting? = nil,
+        task: (ProgressReporting & Sendable)? = nil,
         refreshStarted: (() async -> Void)? = nil
     ) async {
         // make sure user agent and sources have loaded before doing library refresh
         _ = await UserAgentProvider.shared.getUserAgent()
+        guard !Task.isCancelled else { return }
         await SourceManager.shared.waitForSourcesLoad()
+        guard !Task.isCancelled else { return }
 
         // process failed tracker updates first
         await TrackerManager.shared.processPendingUpdates()
+        guard !Task.isCancelled else { return }
 
         // fetch all library items from db
         let allManga = await CoreDataManager.shared.container.performBackgroundTask { context in
@@ -592,7 +666,7 @@ extension MangaManager {
         var pendingNotifications: [NotificationManager.NewChaptersSummary] = []
 
         let newDetails = await {
-            var results: [Int: AidokuRunner.Manga] = [:]
+            var results: [MangaIdentifier: AidokuRunner.Manga] = [:]
             let progress = Progress(totalUnitCount: Int64(total))
 
             for manga in filteredManga {
@@ -608,14 +682,11 @@ extension MangaManager {
                     continue
                 }
 
-                if updateMetadata {
-                    results[manga.hashValue] = newManga
-                }
-
+                guard !Task.isCancelled else { return results }
                 let mangaId = manga.identifier
                 let mangaTitle = manga.title
 
-                let summary = await CoreDataManager.shared.container.performBackgroundTask { context -> NotificationManager.NewChaptersSummary? in
+                let refreshResult = await CoreDataManager.shared.container.performBackgroundTask { context -> (saved: Bool, summary: NotificationManager.NewChaptersSummary?) in
                     guard
                         let libraryObject = CoreDataManager.shared.getLibraryManga(
                             mangaId: mangaId,
@@ -623,7 +694,7 @@ extension MangaManager {
                         ),
                         let mangaObject = libraryObject.manga
                     else {
-                        return nil
+                        return (false, nil)
                     }
 
                     // update details
@@ -632,7 +703,19 @@ extension MangaManager {
                     }
 
                     // update chapters
-                    guard let chapters = newManga.chapters, !chapters.isEmpty else { return nil }
+                    guard let chapters = newManga.chapters, !chapters.isEmpty else {
+                        if updateMetadata {
+                            libraryObject.lastUpdated = Date.now
+                            do {
+                                try context.save()
+                            } catch {
+                                context.rollback()
+                                LogManager.logger.error("Failed to save refreshed manga metadata: \(error)")
+                                return (false, nil)
+                            }
+                        }
+                        return (true, nil)
+                    }
 
                     let newChapters = CoreDataManager.shared.setChapters(
                         chapters,
@@ -645,8 +728,8 @@ extension MangaManager {
                         let scanlatorFilter = mangaObject.scanlatorFilter ?? []
                         for chapter in newChapters
                         where
-                            mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true
-                            && !scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true
+                            (mangaObject.langFilter == nil || chapter.lang == mangaObject.langFilter)
+                            && (scanlatorFilter.isEmpty || scanlatorFilter.contains(chapter.scanlator ?? ""))
                         {
                             CoreDataManager.shared.createMangaUpdate(
                                 mangaId: mangaId,
@@ -664,19 +747,28 @@ extension MangaManager {
                     }
 
                     if context.hasChanges {
-                        try? context.save()
+                        do {
+                            try context.save()
+                        } catch {
+                            context.rollback()
+                            LogManager.logger.error("Failed to save library refresh: \(error)")
+                            return (false, nil)
+                        }
                     }
 
-                    guard notifiableCount > 0 else { return nil }
+                    guard notifiableCount > 0 else { return (true, nil) }
                     let title = mangaObject.title.isEmpty ? (mangaTitle ?? "") : mangaObject.title
-                    return NotificationManager.NewChaptersSummary(
+                    return (true, NotificationManager.NewChaptersSummary(
                         mangaIdentifier: mangaId,
                         mangaTitle: title,
                         chapterCount: notifiableCount
-                    )
+                    ))
                 }
 
-                if notificationsEnabled, let summary {
+                if updateMetadata, refreshResult.saved {
+                    results[manga.identifier] = newManga
+                }
+                if notificationsEnabled, let summary = refreshResult.summary {
                     pendingNotifications.append(summary)
                 }
 
@@ -688,13 +780,15 @@ extension MangaManager {
             return results
         }()
 
+        guard !Task.isCancelled else { return }
         if notificationsEnabled, !pendingNotifications.isEmpty {
             await NotificationManager.shared.notifyNewChapters(pendingNotifications)
         }
+        guard !Task.isCancelled else { return }
 
         if updateMetadata {
             for mangaItem in filteredManga {
-                guard let newInfo = newDetails[mangaItem.hashValue] else { continue }
+                guard let newInfo = newDetails[mangaItem.identifier] else { continue }
                 mangaItem.load(from: newInfo.toOld())
             }
         }
@@ -714,7 +808,33 @@ extension MangaManager {
 }
 
 // MARK: - Detail Editing
+enum MangaCoverResetResult: Sendable {
+    case saved(cover: String?)
+    case failed
+}
+
 extension MangaManager {
+    private func removeManagedCoverFile(_ cover: String?, preserving newCover: String? = nil) {
+        guard
+            let cover,
+            let url = URL(string: cover)?.toAidokuFileUrl()
+        else { return }
+
+        let coversDirectory = FileManager.default.documentDirectory
+            .appendingPathComponent("Covers", isDirectory: true)
+            .standardizedFileURL
+        guard
+            url.deletingLastPathComponent().standardizedFileURL == coversDirectory,
+            ["heic", "png"].contains(url.pathExtension.lowercased())
+        else { return }
+
+        if let newCoverURL = newCover.flatMap({ URL(string: $0)?.toAidokuFileUrl() }),
+           newCoverURL.standardizedFileURL == url.standardizedFileURL {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     // sets uploaded cover image and returns the new cover url
     func setCover(manga: AidokuRunner.Manga, cover: PlatformImage) async -> String? {
         if manga.isLocal() {
@@ -740,7 +860,8 @@ extension MangaManager {
             } else {
                 cover.pngData()
             }
-            try data?.write(to: targetUrl)
+            guard let data else { return nil }
+            try data.write(to: targetUrl, options: .atomic)
         } catch {
             LogManager.logger.error("MangaManager.setMangaCover: \(error.localizedDescription)")
             return nil
@@ -748,42 +869,53 @@ extension MangaManager {
 
         // set cover in coredata
         let coverUrl = "aidoku-image:///Covers/\(targetUrl.lastPathComponent)"
-        await CoreDataManager.shared.setCover(
+        switch await CoreDataManager.shared.setCover(
             mangaId: manga.identifier,
             coverUrl: coverUrl
-        )
-
-        return coverUrl
+        ) {
+            case let .saved(previousCover):
+                removeManagedCoverFile(previousCover, preserving: coverUrl)
+                return coverUrl
+            case .failed:
+                try? FileManager.default.removeItem(at: targetUrl)
+                return nil
+        }
     }
 
+    /// Persist an alternate cover before removing the previous managed image.
+    func setCover(manga: AidokuRunner.Manga, coverUrl: String) async -> Bool {
+        let result = await CoreDataManager.shared.setCover(mangaId: manga.identifier, coverUrl: coverUrl)
+        guard case let .saved(previousCover) = result else { return false }
+        removeManagedCoverFile(previousCover, preserving: coverUrl)
+        return true
+    }
+
+    // Cover recovery only consumes nonempty URLs; the editor needs the explicit result
+    // so successfully resetting to no cover is distinguishable from a failed save.
     func resetCover(manga: AidokuRunner.Manga) async -> String? {
-        var cover: String?
-        defer {
-            // set new cover and get old cover url
-            let originalCover = await CoreDataManager.shared.setCover(
-                mangaId: manga.identifier,
-                coverUrl: cover,
-                original: true
-            )
-
-            // if the original cover is an aidoku image, remove it
-            if originalCover != cover, let originalCover, let url = URL(string: originalCover)?.toAidokuFileUrl() {
-                url.removeItem()
-            }
-        }
-
-        guard let source = await SourceManager.shared.source(for: manga.sourceKey) else { return nil }
-
-        // fetch new manga details (for cover)
-        let newManga = try? await source.getMangaUpdate(
-            manga: manga,
-            needsDetails: true,
-            needsChapters: false
-        )
-
-        cover = newManga?.cover
-
+        guard case let .saved(cover) = await resetCoverResult(manga: manga) else { return nil }
         return cover
+    }
+
+    func resetCoverResult(manga: AidokuRunner.Manga) async -> MangaCoverResetResult {
+        guard let source = await SourceManager.shared.source(for: manga.sourceKey),
+              let newManga = try? await source.getMangaUpdate(
+                  manga: manga,
+                  needsDetails: true,
+                  needsChapters: false
+              ),
+              !Task.isCancelled
+        else { return .failed }
+
+        let cover = newManga.cover
+        let result = await CoreDataManager.shared.setCover(
+            mangaId: manga.identifier,
+            coverUrl: cover,
+            original: true
+        )
+        guard case let .saved(originalCover) = result else { return .failed }
+        removeManagedCoverFile(originalCover, preserving: cover)
+        return .saved(cover: cover)
     }
 }
 
@@ -807,6 +939,7 @@ extension MangaManager {
                 }
             }
         )
+        guard !Task.isCancelled else { return }
 
         await withTaskGroup(of: (from: AidokuRunner.Manga, to: AidokuRunner.Manga)?.self) { group in
             let batchSize = 10
@@ -818,7 +951,8 @@ extension MangaManager {
                 for oldManga in batch {
                     group.addTask {
                         guard
-                            let details = newDetails[oldManga.key]
+                            !Task.isCancelled,
+                            let details = newDetails[oldManga.identifier]
                         else { return nil }
 
                         let newManga = details.0
@@ -857,198 +991,40 @@ extension MangaManager {
         to newManga: AidokuRunner.Manga,
         withChapters newChapters: [AidokuRunner.Chapter],
     ) async -> (AidokuRunner.Manga, AidokuRunner.Manga)? {
-        // migrate settings
-        if let readingMode = UserDefaults.standard.string(forKey: "Reader.readingMode.\(oldManga.identifier)") {
-            UserDefaults.standard.set(readingMode, forKey: "Reader.readingMode.\(newManga.identifier)")
-            if !copy {
-                UserDefaults.standard.removeObject(forKey: "Reader.readingMode.\(oldManga.identifier)")
-            }
-        }
-
-        // add new item to library if copying
-        if copy {
-            let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
-                let storedNewManga = CoreDataManager.shared.getManga(
-                    mangaId: newManga.identifier,
-                    context: context
-                )
-                guard let storedNewManga else {
-                    return false // add to library
-                }
-                // update details
-                storedNewManga.load(from: newManga)
-                // update chapters
-                CoreDataManager.shared.setChapters(
-                    newChapters,
-                    mangaId: newManga.identifier,
-                    context: context
-                )
-                return true
-            }
-            if !inLibrary {
-                await MangaManager.shared.addToLibrary(
-                    manga: newManga,
-                    chapters: newChapters
-                )
-            }
-        }
-
-        // migrate/copy data
-        let result: (AidokuRunner.Manga, AidokuRunner.Manga)? = await CoreDataManager.shared.container.performBackgroundTask { context in
+        // Create/update the destination in the same transaction as its history,
+        // categories and trackers so failure cannot leave a partial copy.
+        let result: (from: AidokuRunner.Manga, to: AidokuRunner.Manga, addedToLibrary: Bool)? =
+            await CoreDataManager.shared.container.performBackgroundTask { context in
             do {
-                // update manga object in library with new data
-                // remove old entry if the new one already exists in library
-                if !copy {
-                    var mangaObjectToUpdate: MangaObject?
-
-                    // new is already in library
-                    if newManga.key != oldManga.key, let storedNewManga = CoreDataManager.shared.getManga(
-                        mangaId: newManga.identifier,
-                        context: context
-                    ) {
-                        // update the object in the library with the new details we fetched already
-                        mangaObjectToUpdate = storedNewManga
-                        // remove old entry
-                        CoreDataManager.shared.removeManga(
-                            mangaId: oldManga.identifier,
-                            context: context
-                        )
-                    } else {
-                        // get existing old object to replace data with new details
-                        mangaObjectToUpdate = CoreDataManager.shared.getManga(
-                            mangaId: oldManga.identifier,
-                            context: context
-                        )
-                    }
-
-                    mangaObjectToUpdate?.load(from: newManga)
-                }
-
-                // copy categories
-                if copy {
-                    let categories = CoreDataManager.shared.getCategories(
-                        mangaId: oldManga.identifier,
-                        context: context
-                    )
-                    CoreDataManager.shared.addCategoriesToManga(
-                        mangaId: newManga.identifier,
-                        categories: categories,
-                        context: context
-                    )
-                }
-
-                // migrate history
-                let storedOldHistory = CoreDataManager.shared.getHistoryForManga(
-                    mangaId: oldManga.identifier,
-                    context: context
+                let addedToLibrary = try Self.migrateData(
+                    copy: copy, from: oldManga, to: newManga, withChapters: newChapters,
+                    database: CoreDataManager.shared, context: context
                 )
-
-                var maxChapterRead = storedOldHistory
-                    .compactMap { history -> NSNumber? in
-                        if history.completed, let chapterNum = history.chapter?.chapter {
-                            return chapterNum
-                        } else {
-                            return nil
-                        }
-                    }
-                    .max { $0.decimalValue < $1.decimalValue }?
-                    .floatValue
-
-                if maxChapterRead == nil || maxChapterRead == -1 {
-                    // try finding max volume read instead, in case of no chapters
-                    maxChapterRead = storedOldHistory
-                        .compactMap { $0.chapter?.volume != nil ? $0.chapter : nil }
-                        .max { $0.volume!.decimalValue < $1.volume!.decimalValue }?
-                        .volume?.floatValue
-                }
-
-                // remove old chapters and history
-                if !copy {
-                    CoreDataManager.shared.removeChapters(
-                        mangaId: oldManga.identifier,
-                        context: context
-                    )
-
-                    CoreDataManager.shared.removeHistory(
-                        mangaId: oldManga.identifier,
-                        context: context
-                    )
-
-                    // store new chapters
-                    CoreDataManager.shared.setChapters(
-                        newChapters,
-                        mangaId: newManga.identifier,
-                        context: context
-                    )
-                }
-
-                // mark new chapters as read
-                if let maxChapterRead {
-                    var chaptersToMark = newChapters.filter({ $0.chapterNumber ?? Float.greatestFiniteMagnitude <= maxChapterRead })
-                    if chaptersToMark.isEmpty {
-                        // fall back to using volume numbers instead, in case the source we're migrating to uses volumes
-                        chaptersToMark = newChapters.filter({ $0.volumeNumber ?? Float.greatestFiniteMagnitude <= maxChapterRead })
-                    }
-                    if !chaptersToMark.isEmpty {
-                        CoreDataManager.shared.setCompleted(
-                            chapterIds: chaptersToMark.map {
-                                .init(sourceKey: newManga.sourceKey, mangaKey: newManga.key, chapterKey: $0.key)
-                            },
-                            context: context
-                        )
-                    }
-                }
-
-                // migrate trackers
-                let trackItems = CoreDataManager.shared.getTracks(
-                    mangaId: oldManga.identifier,
-                    context: context
-                )
-
-                for item in trackItems {
-                    guard
-                        let trackId = item.id,
-                        let trackerId = item.trackerId,
-                        !CoreDataManager.shared.hasTrack(
-                            trackerId: trackerId,
-                            mangaId: newManga.identifier,
-                            context: context
-                        ),
-                        let tracker = TrackerManager.getTracker(id: trackerId),
-                        tracker.canRegister(mangaId: newManga.identifier)
-                    else {
-                        if !copy && newManga.identifier != oldManga.identifier {
-                            context.delete(item)
-                        }
-                        continue
-                    }
-
-                    if copy {
-                        CoreDataManager.shared.createTrack(
-                            id: trackId,
-                            trackerId: trackerId,
-                            mangaId: newManga.identifier,
-                            title: item.title,
-                            context: context
-                        )
-                    } else {
-                        item.sourceId = newManga.sourceKey
-                        item.mangaId = newManga.key
-                    }
-                }
-
-                try context.save()
-
-                return (from: oldManga, to: newManga)
+                return (from: oldManga, to: newManga, addedToLibrary: addedToLibrary)
             } catch {
+                context.rollback()
                 LogManager.logger.error("Error migrating manga \(oldManga.key): \(error)")
                 return nil
             }
         }
 
-        if copy && result != nil {
+        guard let result else { return nil }
+        if oldManga.identifier != newManga.identifier,
+           let readingMode = UserDefaults.standard.string(forKey: "Reader.readingMode.\(oldManga.identifier)") {
+            UserDefaults.standard.set(readingMode, forKey: "Reader.readingMode.\(newManga.identifier)")
+            if !copy {
+                UserDefaults.standard.removeObject(forKey: "Reader.readingMode.\(oldManga.identifier)")
+            }
+        }
+        if copy {
+            await TrackerManager.shared.bindEnhancedTrackers(manga: newManga)
+            if result.addedToLibrary {
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .addToLibrary, object: newManga.identifier)
+                }
+            }
             // remove old item from library
-            if forceRemoveFromLibrary {
+            if forceRemoveFromLibrary, oldManga.identifier != newManga.identifier {
                 await shared.removeFromLibrary(mangaId: oldManga.identifier)
             } else {
                 await MainActor.run {
@@ -1057,7 +1033,187 @@ extension MangaManager {
             }
         }
 
-        return result
+        return (result.from, result.to)
+    }
+
+    // Runs on the supplied context queue; exposed internally for isolated persistence regressions.
+    static func migrateData(
+        copy: Bool,
+        from oldManga: AidokuRunner.Manga,
+        to newManga: AidokuRunner.Manga,
+        withChapters newChapters: [AidokuRunner.Chapter],
+        database: CoreDataManager,
+        context: NSManagedObjectContext
+    ) throws -> Bool {
+        // Snapshot read progress before replacing chapters or manga relationships.
+        let completedProgress = database.getHistoryForManga(
+            mangaId: oldManga.identifier,
+            context: context
+        ).filter(\.completed).map { history in
+            (chapter: history.chapter?.chapter, volume: history.chapter?.volume)
+        }
+
+        var maxChapterRead = completedProgress
+            .compactMap { $0.chapter }
+            .max { $0.decimalValue < $1.decimalValue }?
+            .floatValue
+
+        if maxChapterRead == nil || maxChapterRead == -1 {
+            // try finding max volume read instead, in case of no chapters
+            maxChapterRead = completedProgress
+                .compactMap { $0.volume }
+                .max { $0.decimalValue < $1.decimalValue }?
+                .floatValue
+        }
+
+        var addedToLibrary = false
+        if copy {
+            if let storedNewManga = database.getLibraryManga(
+                mangaId: newManga.identifier,
+                context: context
+            )?.manga {
+                storedNewManga.load(from: newManga)
+                database.setChapters(newChapters, mangaId: newManga.identifier, context: context)
+            } else {
+                database.getManga(mangaId: newManga.identifier, context: context)?.load(from: newManga)
+                database.addToLibrary(manga: newManga, chapters: newChapters, context: context)
+                if let defaultCategory = AppSettings.library.defaultCategory.get(),
+                   database.hasCategory(title: defaultCategory, context: context) {
+                    database.addCategoriesToManga(
+                        mangaId: newManga.identifier,
+                        categories: [defaultCategory],
+                        context: context
+                    )
+                }
+                addedToLibrary = true
+            }
+        }
+        // update manga object in library with new data
+        // remove old entry if the new one already exists in library
+        if !copy {
+            var mangaObjectToUpdate: MangaObject?
+
+            // new is already in library
+            if newManga.identifier != oldManga.identifier, let storedNewManga = database.getManga(
+                mangaId: newManga.identifier,
+                context: context
+            ) {
+                // update the object in the library with the new details we fetched already
+                mangaObjectToUpdate = storedNewManga
+                if storedNewManga.libraryObject == nil,
+                   let oldLibrary = database.getLibraryManga(
+                       mangaId: oldManga.identifier,
+                       context: context
+                   ) {
+                    oldLibrary.manga = storedNewManga
+                }
+                // remove old entry
+                database.removeManga(
+                    mangaId: oldManga.identifier,
+                    context: context
+                )
+            } else {
+                // get existing old object to replace data with new details
+                mangaObjectToUpdate = database.getManga(
+                    mangaId: oldManga.identifier,
+                    context: context
+                )
+            }
+
+            mangaObjectToUpdate?.load(from: newManga)
+        }
+
+        // copy categories
+        if copy {
+            let categories = database.getCategories(
+                mangaId: oldManga.identifier,
+                context: context
+            )
+            database.addCategoriesToManga(
+                mangaId: newManga.identifier,
+                categories: categories,
+                context: context
+            )
+        }
+
+        // remove old chapters and history
+        if !copy {
+            database.removeChapters(
+                mangaId: oldManga.identifier,
+                context: context
+            )
+
+            database.removeHistory(
+                mangaId: oldManga.identifier,
+                context: context
+            )
+
+            // store new chapters
+            database.setChapters(
+                newChapters,
+                mangaId: newManga.identifier,
+                context: context
+            )
+        }
+
+        // mark new chapters as read
+        if let maxChapterRead {
+            var chaptersToMark = newChapters.filter({ $0.chapterNumber ?? Float.greatestFiniteMagnitude <= maxChapterRead })
+            if chaptersToMark.isEmpty {
+                // fall back to using volume numbers instead, in case the source we're migrating to uses volumes
+                chaptersToMark = newChapters.filter({ $0.volumeNumber ?? Float.greatestFiniteMagnitude <= maxChapterRead })
+            }
+            if !chaptersToMark.isEmpty {
+                database.setCompleted(
+                    chapterIds: chaptersToMark.map {
+                        .init(sourceKey: newManga.sourceKey, mangaKey: newManga.key, chapterKey: $0.key)
+                    },
+                    context: context
+                )
+            }
+        }
+
+        // migrate trackers
+        let trackItems = database.getTracks(
+            mangaId: oldManga.identifier,
+            context: context
+        )
+
+        for item in trackItems {
+            guard
+                let trackId = item.id,
+                let trackerId = item.trackerId,
+                !database.hasTrack(
+                    trackerId: trackerId,
+                    mangaId: newManga.identifier,
+                    context: context
+                ),
+                let tracker = TrackerManager.getTracker(id: trackerId),
+                tracker.canRegister(mangaId: newManga.identifier)
+            else {
+                if !copy && newManga.identifier != oldManga.identifier {
+                    context.delete(item)
+                }
+                continue
+            }
+
+            if copy {
+                database.createTrack(
+                    id: trackId,
+                    trackerId: trackerId,
+                    mangaId: newManga.identifier,
+                    title: item.title,
+                    context: context
+                )
+            } else {
+                item.sourceId = newManga.sourceKey
+                item.mangaId = newManga.key
+            }
+        }
+
+        try context.save()
+
+        return addedToLibrary
     }
 
     private func fetchNewDetails(
@@ -1065,13 +1221,13 @@ extension MangaManager {
         toSeries: [MangaIdentifier: AidokuRunner.Manga?],
         withChapters: [MangaIdentifier: [AidokuRunner.Chapter]],
         progressReport: (Int) -> Void
-    ) async -> [String: (AidokuRunner.Manga, [AidokuRunner.Chapter])] {
+    ) async -> [MangaIdentifier: (AidokuRunner.Manga, [AidokuRunner.Chapter])] {
         await withTaskGroup(
-            of: (String, AidokuRunner.Manga, [AidokuRunner.Chapter])?.self,
-            returning: [String: (AidokuRunner.Manga, [AidokuRunner.Chapter])].self
+            of: (MangaIdentifier, AidokuRunner.Manga, [AidokuRunner.Chapter])?.self,
+            returning: [MangaIdentifier: (AidokuRunner.Manga, [AidokuRunner.Chapter])].self
         ) { group in
             let batchSize = 5
-            var ret: [String: (AidokuRunner.Manga, [AidokuRunner.Chapter])] = [:]
+            var ret: [MangaIdentifier: (AidokuRunner.Manga, [AidokuRunner.Chapter])] = [:]
             var counter = 0
 
             for i in stride(from: 0, to: fromSeries.count, by: batchSize) {
@@ -1092,11 +1248,17 @@ extension MangaManager {
                             needsDetails: true,
                             needsChapters: newChapters == nil
                         )
+                        guard !Task.isCancelled else { return nil }
 
+                        // A caller-supplied chapter snapshot is authoritative. Otherwise a
+                        // failed details request, or a response without a chapter payload,
+                        // must not be converted into an empty list: migration would delete
+                        // the old chapters and history. A real empty array remains valid.
+                        guard newChapters != nil || updatedManga?.chapters != nil else { return nil }
                         let mangaDetails = updatedManga ?? newManga
                         let chapters = newChapters ?? updatedManga?.chapters ?? []
 
-                        return (oldManga.key, mangaDetails, chapters)
+                        return (oldManga.identifier, mangaDetails, chapters)
                     }
                 }
 

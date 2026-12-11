@@ -75,6 +75,12 @@ final class CoreDataManager: @unchecked Sendable {
             .store(in: &cancellables)
     }
 
+    // Inject an isolated container for persistence tests without opening the app stores.
+    init(container: NSPersistentCloudKitContainer) {
+        self.container = container
+        self.usesCloudKitMirroring = false
+    }
+
     static func createContainer(usesCloudKitMirroring: Bool) -> NSPersistentCloudKitContainer {
         let container = NSPersistentCloudKitContainer(name: "Aidoku")
 
@@ -147,12 +153,17 @@ final class CoreDataManager: @unchecked Sendable {
     }
 
     /// Clear all objects from fetch request.
-    func clear<T: NSManagedObject>(request: NSFetchRequest<T>, context: NSManagedObjectContext) {
-        let deleteRequest = NSBatchDeleteRequest(fetchRequest: (request as? NSFetchRequest<NSFetchRequestResult>)!)
+    func clear<T: NSManagedObject>(request: NSFetchRequest<T>, context: NSManagedObjectContext) -> Bool {
         do {
-            _ = try context.execute(deleteRequest)
+            // Delete through the context so callers can save or roll back the entire
+            // operation, and registered objects and inverse relationships stay valid.
+            for object in try context.fetch(request) {
+                context.delete(object)
+            }
+            return true
         } catch {
             LogManager.logger.error("CoreDataManager.clear: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -355,6 +366,65 @@ extension CoreDataManager {
         }
     }
 
+    func mergeDuplicate(_ duplicate: NSManagedObject, into survivor: NSManagedObject, context: NSManagedObjectContext) {
+        guard duplicate !== survivor, !duplicate.isDeleted, !survivor.isDeleted else { return }
+        if let old = duplicate as? HistoryObject, let kept = survivor as? HistoryObject {
+            if (old.dateRead ?? .distantPast) > (kept.dateRead ?? .distantPast) {
+                kept.dateRead = old.dateRead
+                kept.progress = old.progress
+                kept.total = old.total
+                kept.completed = old.completed
+                kept.scrollPosition = old.scrollPosition
+            }
+            if kept.chapter == nil {
+                kept.chapter = old.chapter
+            }
+        }
+        if let old = duplicate as? LibraryMangaObject, let kept = survivor as? LibraryMangaObject {
+            kept.dateAdded = min(kept.dateAdded, old.dateAdded)
+            kept.lastOpened = max(kept.lastOpened, old.lastOpened)
+            kept.lastUpdated = max(kept.lastUpdated, old.lastUpdated)
+            kept.lastUpdatedChapters = max(kept.lastUpdatedChapters, old.lastUpdatedChapters)
+            kept.lastRead = [kept.lastRead, old.lastRead].compactMap { $0 }.max()
+            kept.lastChapter = [kept.lastChapter, old.lastChapter].compactMap { $0 }.max()
+        }
+        if let old = duplicate as? MangaObject, let kept = survivor as? MangaObject {
+            if let oldLibrary = old.libraryObject {
+                if let keptLibrary = kept.libraryObject {
+                    mergeDuplicate(oldLibrary, into: keptLibrary, context: context)
+                } else {
+                    kept.libraryObject = oldLibrary
+                }
+            }
+            if kept.fileInfo == nil { kept.fileInfo = old.fileInfo }
+        }
+        if let old = duplicate as? ChapterObject, let kept = survivor as? ChapterObject {
+            if let oldHistory = old.history {
+                if let keptHistory = kept.history {
+                    mergeDuplicate(oldHistory, into: keptHistory, context: context)
+                    // Keep the surviving history attached to the surviving chapter;
+                    // deleting the duplicate chapter otherwise nullifies this inverse.
+                    keptHistory.chapter = kept
+                } else {
+                    kept.history = oldHistory
+                }
+            }
+            if kept.fileInfo == nil { kept.fileInfo = old.fileInfo }
+            if let oldUpdate = old.mangaUpdate {
+                if let keptUpdate = kept.mangaUpdate {
+                    mergeDuplicate(oldUpdate, into: keptUpdate, context: context)
+                } else {
+                    kept.mangaUpdate = oldUpdate
+                }
+            }
+        }
+        for (name, relationship) in duplicate.entity.relationshipsByName where relationship.isToMany {
+            let related = (duplicate.value(forKey: name) as? NSSet)?.allObjects as? [NSManagedObject] ?? []
+            survivor.mutableSetValue(forKey: name).addObjects(from: related)
+        }
+        context.delete(duplicate)
+    }
+
     func deduplicate(objectId: NSManagedObjectID, context: NSManagedObjectContext) {
         guard let object = try? context.existingObject(with: objectId) else { return }
 
@@ -365,7 +435,7 @@ extension CoreDataManager {
             request?.predicate = NSPredicate(format: "sourceId == %@ AND id == %@", object.sourceId, object.id)
         } else if let object = object as? CategoryObject {
             request = CategoryObject.fetchRequest()
-            request?.predicate = NSPredicate(format: "title == %@", object.title ?? "")
+            request?.predicate = NSPredicate(format: "title == %@ AND group == %@", object.title ?? "", NSNumber(value: object.group))
         } else if let object = object as? ChapterObject {
             request = ChapterObject.fetchRequest()
             request?.predicate = NSPredicate(
@@ -386,7 +456,10 @@ extension CoreDataManager {
             )
         } else if let object = object as? TrackObject {
             request = TrackObject.fetchRequest()
-            request?.predicate = NSPredicate(format: "id == %@ AND trackerId == %@", object.id ?? "", object.trackerId ?? "")
+            request?.predicate = NSPredicate(
+                format: "id == %@ AND trackerId == %@ AND mangaId == %@ AND sourceId == %@",
+                object.id ?? "", object.trackerId ?? "", object.mangaId ?? "", object.sourceId ?? ""
+            )
         } else {
             request = nil
         }
@@ -394,11 +467,10 @@ extension CoreDataManager {
         guard let request = request else { return }
 
         if (try? context.count(for: request)) ?? 0 > 1 {
-            guard let objects = try? context.fetch(request) else { return }
-            for object in objects.dropFirst(1) {
-                if let object = object as? NSManagedObject {
-                    context.delete(object)
-                }
+            guard let fetched = try? context.fetch(request),
+                  let objects = fetched as? [NSManagedObject], let survivor = objects.first else { return }
+            for duplicate in objects.dropFirst() {
+                mergeDuplicate(duplicate, into: survivor, context: context)
             }
         }
     }

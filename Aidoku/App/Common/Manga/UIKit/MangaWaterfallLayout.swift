@@ -102,7 +102,7 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
                 layout: .custom
             )
         }
-        let columns = max(1, unclampedColumns)
+        let columns = OldMangaCollectionViewController.normalizedGridItemsPerRow(unclampedColumns)
         let contentWidth = width - sectionInset.left - sectionInset.right
         let columnWidth = max(1, (contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns))
         columnAttributes = Array(repeating: [], count: columns)

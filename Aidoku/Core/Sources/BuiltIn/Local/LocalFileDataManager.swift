@@ -13,11 +13,20 @@ final actor LocalFileDataManager {
     static let shared = LocalFileDataManager()
 
     private let context: NSManagedObjectContext
+    private let documentsDirectory: URL
+    private let saveContext: @Sendable (NSManagedObjectContext) throws -> Void
     private let objectExecutor: ObjectActorSerialExecutor
     public nonisolated let unownedExecutor: UnownedSerialExecutor
 
-    init() {
-        context = CoreDataManager.shared.container.newBackgroundContext()
+    init(
+        context: NSManagedObjectContext? = nil,
+        documentsDirectory: URL? = nil,
+        save: @escaping @Sendable (NSManagedObjectContext) throws -> Void = { try $0.save() }
+    ) {
+        let context = context ?? CoreDataManager.shared.container.newBackgroundContext()
+        self.context = context
+        self.documentsDirectory = documentsDirectory ?? FileManager.default.documentDirectory
+        self.saveContext = save
         context.automaticallyMergesChangesFromParent = true
         context.mergePolicy = NSMergePolicy(merge: .mergeByPropertyObjectTrumpMergePolicyType)
         self.objectExecutor = ObjectActorSerialExecutor(context: context)
@@ -33,6 +42,18 @@ extension LocalFileDataManager {
         request.predicate = NSPredicate(format: "id == %@ AND sourceId == %@", id, LocalSourceRunner.sourceKey)
         request.fetchLimit = 1
         return (try? context.count(for: request)) == 1
+    }
+
+    func hasArchive(mangaId: String, url: URL) -> Bool {
+        let request = ChapterObject.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "mangaId == %@ AND sourceId == %@ AND fileInfo.path == %@",
+            mangaId, LocalSourceRunner.sourceKey, removeDocumentsDirPrefix(from: url)
+        )
+        request.fetchLimit = 1
+        // On failure defer importing to the next scan rather than risk a duplicate.
+        guard let count = try? context.count(for: request) else { return true }
+        return count > 0
     }
 
     // check if a series has a chapter with the given volume and chapter numbers
@@ -93,6 +114,7 @@ extension LocalFileDataManager {
             let results = try context.fetch(request)
             return results.map {
                 LocalSeriesInfo(
+                    id: $0.id,
                     coverUrl: $0.cover ?? "",
                     name: $0.title,
                     chapterCount: $0.chapters?.count ?? 0
@@ -187,6 +209,7 @@ extension LocalFileDataManager {
         }
 
         var mangaPath: String?
+        let hasLibraryReference = mangaObjects.contains { $0.libraryObject != nil }
 
         for mangaObject in mangaObjects {
             guard mangaObject.libraryObject == nil else {
@@ -215,10 +238,11 @@ extension LocalFileDataManager {
 
             // remove manga object
             context.delete(mangaObject)
-
-            try? context.save()
         }
 
+        guard commitChanges() else { return nil }
+        // A library duplicate can still reference the same folder.
+        guard !hasLibraryReference else { return nil }
         return mangaPath
     }
 
@@ -246,7 +270,7 @@ extension LocalFileDataManager {
         // remove chapter object
         context.delete(object)
 
-        try? context.save()
+        guard commitChanges() else { return nil }
 
         // only report the file for removal if no other chapters still reference it
         if let filePath {
@@ -258,7 +282,7 @@ extension LocalFileDataManager {
                 filePath
             )
             request.fetchLimit = 1
-            if let remaining = try? context.count(for: request), remaining > 0 {
+            guard let remaining = try? context.count(for: request), remaining == 0 else {
                 return nil
             }
         }
@@ -272,15 +296,14 @@ extension LocalFileDataManager {
         availableChapters: Set<String>
     ) -> Set<String> {
         // fetch db chapters for the manga
-        let dbChapters: [ChapterObject] = {
-            let request = ChapterObject.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "mangaId == %@ AND sourceId == %@",
-                mangaId,
-                LocalSourceRunner.sourceKey
-            )
-            return (try? self.context.fetch(request)) ?? []
-        }()
+        let request = ChapterObject.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "mangaId == %@ AND sourceId == %@",
+            mangaId,
+            LocalSourceRunner.sourceKey
+        )
+        // Skip this scan on fetch failure; treating it as empty would import duplicates.
+        guard let dbChapters = try? context.fetch(request) else { return availableChapters }
 
         // remove chapters from db that no longer exist on disk
         let chaptersToRemove = dbChapters.filter { chapter in
@@ -292,7 +315,7 @@ extension LocalFileDataManager {
             self.context.delete(chapter)
         }
 
-        try? self.context.save()
+        guard commitChanges() else { return availableChapters }
 
         // get db chapters file names
         let dbChapterFileNames: Set<String> = Set(dbChapters.compactMap { chapter in
@@ -307,6 +330,7 @@ extension LocalFileDataManager {
 
 // MARK: Creating
 extension LocalFileDataManager {
+    @discardableResult
     func createManga(
         url: URL,
         id: String,
@@ -315,7 +339,12 @@ extension LocalFileDataManager {
         description: String? = nil,
         viewer: AidokuRunner.Viewer = .unknown,
         comicInfo: ComicInfo? = nil
-    ) {
+    ) -> Bool {
+        let request = MangaObject.fetchRequest()
+        request.predicate = NSPredicate(format: "id == %@ AND sourceId == %@", id, LocalSourceRunner.sourceKey)
+        request.fetchLimit = 1
+        guard let count = try? context.count(for: request) else { return false }
+        if count > 0 { return true }
         let fileInfo = LocalFileInfoObject(context: context)
         fileInfo.path = removeDocumentsDirPrefix(from: url)
         let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
@@ -353,9 +382,10 @@ extension LocalFileDataManager {
         }
         object.fileInfo = fileInfo
 
-        try? context.save()
+        return commitChanges()
     }
 
+    @discardableResult
     func createChapter(
         mangaId: String,
         url: URL,
@@ -364,11 +394,11 @@ extension LocalFileDataManager {
         volume: Float? = nil,
         chapter: Float? = nil,
         comicInfo: ComicInfo? = nil
-    ) {
+    ) -> Bool {
         let request = MangaObject.fetchRequest()
         request.predicate = NSPredicate(format: "id == %@ AND sourceId == %@", mangaId, LocalSourceRunner.sourceKey)
         request.fetchLimit = 1
-        guard let mangaObject = (try? context.fetch(request))?.first else { return }
+        guard let mangaObject = (try? context.fetch(request))?.first else { return false }
 
         // create chapter in db
         let fileInfo = LocalFileInfoObject(context: self.context)
@@ -405,11 +435,11 @@ extension LocalFileDataManager {
         chapterObject.manga = mangaObject
         chapterObject.fileInfo = fileInfo
         // add to the top of the chapter list
-        chapterObject.sourceOrder = -Int16((mangaObject.chapters?.count ?? 0) + 1)
+        chapterObject.sourceOrder = -Int16(clamping: (mangaObject.chapters?.count ?? 0) + 1)
 
         mangaObject.addToChapters(chapterObject)
 
-        try? context.save()
+        return commitChanges()
     }
 }
 
@@ -420,11 +450,9 @@ extension LocalFileDataManager {
         let folderMangaIds = Set(mangaFolders.map { $0.lastPathComponent.normalized })
 
         // fetch all local manga objects from db
-        let coreDataManga: [MangaObject] = {
-            let request = MangaObject.fetchRequest()
-            request.predicate = NSPredicate(format: "sourceId == %@", LocalSourceRunner.sourceKey)
-            return (try? self.context.fetch(request)) ?? []
-        }()
+        let request = MangaObject.fetchRequest()
+        request.predicate = NSPredicate(format: "sourceId == %@", LocalSourceRunner.sourceKey)
+        guard let coreDataManga = try? context.fetch(request) else { return ([], []) }
         let dbMangaIds = Set(coreDataManga.map { $0.id })
         let toRemove = dbMangaIds.subtracting(folderMangaIds)
 
@@ -435,18 +463,38 @@ extension LocalFileDataManager {
                 guard !toRemove.contains($0.id) else { return false }
                 // check if cover url is nil or doesn't exist on disk
                 guard let coverUrl = $0.cover, let url = URL(string: coverUrl) else { return true }
-                return !url.exists
+                let fileURL = url.toAidokuFileUrl() ?? (url.isFileURL ? url : nil)
+                guard let fileURL else { return true }
+                return !fileURL.exists
             }
         for manga in toFixCovers {
             // try to find a cover image in the manga folder
-            for ext in LocalFileManager.allowedImageExtensions {
-                let coverPath = mangaFolders.first(where: { $0.lastPathComponent == manga.id })?
-                    .appendingPathComponent("cover.\(ext)")
-                if let coverPath, coverPath.exists {
-                    manga.cover = coverPath.absoluteString
-                    break
+            guard let mangaFolder = mangaFolders.first(where: {
+                $0.lastPathComponent.normalized == manga.id
+            }) else { continue }
+            let coverPath = mangaFolder.contents
+                .filter { url in
+                    guard !url.isDirectory,
+                          LocalFileManager.allowedImageExtensions.contains(url.pathExtension.lowercased())
+                    else { return false }
+                    let baseName = url.deletingPathExtension().lastPathComponent.lowercased()
+                    return baseName == "cover" || baseName.hasPrefix("cover.")
                 }
+                .sorted { lhs, rhs in
+                    let lhsBase = lhs.deletingPathExtension().lastPathComponent.lowercased()
+                    let rhsBase = rhs.deletingPathExtension().lastPathComponent.lowercased()
+                    if (lhsBase == "cover") != (rhsBase == "cover") {
+                        return lhsBase == "cover"
+                    }
+                    return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+                }
+                .first
+            if let coverPath, let coverURL = coverPath.toAidokuImageUrl()?.absoluteString {
+                manga.cover = coverURL
             }
+        }
+        if !toFixCovers.isEmpty, !commitChanges() {
+            return ([], [])
         }
 
         return (
@@ -460,8 +508,18 @@ extension LocalFileDataManager {
 
 // MARK: Helpers
 extension LocalFileDataManager {
+    private func commitChanges() -> Bool {
+        do {
+            try SourcePersistence.perform(context: context, save: saveContext) {}
+            return true
+        } catch {
+            LogManager.logger.error("Failed to save local file changes: \(error)")
+            return false
+        }
+    }
+
     private func removeDocumentsDirPrefix(from url: URL) -> String {
-        let documentsDirPath = FileManager.default.documentDirectory.path + "/"
+        let documentsDirPath = documentsDirectory.path + "/"
         let path = url.path.replacingOccurrences(of: documentsDirPath, with: "")
         let privatePrefix = "/private"
         if path.hasPrefix(privatePrefix) {

@@ -59,15 +59,15 @@ struct BackupManga: Codable, Hashable {
         obj.tags = tags
         obj.cover = cover
         obj.url = url
-        obj.status = Int16(status)
-        obj.nsfw = Int16(nsfw)
-        obj.viewer = Int16(viewer)
+        obj.status = Int16(clamping: status)
+        obj.nsfw = Int16(clamping: nsfw)
+        obj.viewer = Int16(clamping: viewer)
         obj.neverUpdate = neverUpdate ?? false
         obj.nextUpdateTime = nextUpdateTime
-        obj.chapterFlags = Int16(chapterFlags ?? 0)
+        obj.chapterFlags = Int16(clamping: chapterFlags ?? 0)
         obj.langFilter = langFilter
         obj.scanlatorFilter = scanlatorFilter
-        obj.editedKeys = Int32(editedKeys ?? 0)
+        obj.editedKeys = Int32(clamping: editedKeys ?? 0)
         return obj
     }
 }

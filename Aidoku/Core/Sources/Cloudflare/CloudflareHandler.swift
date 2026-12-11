@@ -14,6 +14,28 @@ import WebKit
 actor CloudflareHandler: NSObject {
     static let shared = CloudflareHandler()
 
+    // Inject only platform effects. Tests still run this actor's real host map,
+    // lock, continuation, timeout checks and finish/cleanup ordering.
+    struct Environment: Sendable {
+        let prepare: @Sendable (URLRequest, UUID) async -> Bool
+        let load: @Sendable (URLRequest, UUID) async -> Void
+        let cleanup: @Sendable (UUID) async -> Void
+        let waitForTimeout: @Sendable (UUID) async throws -> Void
+        var observe: @Sendable (LifecycleEvent) -> Void = { _ in }
+    }
+
+    enum LifecycleEvent: Sendable {
+        case joined(UUID)
+        case queued(UUID)
+    }
+
+    private let environment: Environment?
+
+    init(environment: Environment? = nil) {
+        self.environment = environment
+        super.init()
+    }
+
     private let blockedStatusCodes: Set<Int> = [403, 503]
 
     private struct ChallengeKey: Hashable {
@@ -30,6 +52,7 @@ actor CloudflareHandler: NSObject {
     }
     private var challenges: [ChallengeKey: ChallengeTask] = [:]
 
+    private var activeChallengeID: UUID?
     private var shouldTimeout = true
     private var finishContinuation: CheckedContinuation<Void, Error>?
     private var timeoutTask: Task<Void, Never>?
@@ -41,12 +64,10 @@ actor CloudflareHandler: NSObject {
     private lazy var webView = WKWebView(frame: .zero)
 
     @MainActor
-    private var popupController: WebViewViewController?
+    private var webViewChallengeID: UUID?
 
     @MainActor
-    private var popupShown: Bool {
-        popupController?.presentingViewController != nil
-    }
+    private var popupController: WebViewViewController?
 
     @MainActor
     private var parent: UIViewController? {
@@ -91,6 +112,7 @@ actor CloudflareHandler: NSObject {
     func handle(request: URLRequest) async throws -> (Data, URLResponse) {
         // handle challenges one at a time, waiting for a solution for the request url host
         try await awaitChallenge(for: request)
+        try Task.checkCancellation()
 
         // retry request
         let newRequest = if let url = request.url {
@@ -110,58 +132,104 @@ actor CloudflareHandler: NSObject {
 }
 
 extension CloudflareHandler {
-    private func completeChallenge(for request: URLRequest) async throws {
+    private func completeChallenge(for request: URLRequest, id: UUID) async throws {
+        activeChallengeID = id
         shouldTimeout = true
 
-        guard await addWebView(for: request) else { throw HandleError.missingParentView }
-
-        _ = await webView.load(request)
+        let prepared: Bool
+        if let environment {
+            prepared = await environment.prepare(request, id)
+        } else {
+            prepared = await addWebView(for: request, id: id)
+        }
+        guard prepared else {
+            activeChallengeID = nil
+            proxy = nil
+            throw HandleError.missingParentView
+        }
 
         try await withCheckedThrowingContinuation { continuation in
-            self.finishContinuation = continuation
+            finishContinuation = continuation
 
-            // timeout after 12s if bypass doesn't work
-            timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                guard !Task.isCancelled else { return }
-
-                if self.shouldTimeout, finishContinuation != nil {
-                    self.finishChallenge(with: .failure(HandleError.timedOut))
+            // Install completion before navigation can deliver any delegate callback.
+            Task {
+                if let environment {
+                    await environment.load(request, id)
+                } else {
+                    await loadWebView(for: request, id: id)
                 }
+            }
+
+            timeoutTask = Task {
+                do {
+                    if let environment {
+                        try await environment.waitForTimeout(id)
+                    } else {
+                        try await Task.sleep(nanoseconds: 12_000_000_000)
+                    }
+                } catch { return }
+                guard !Task.isCancelled else { return }
+                await self.timeoutFired(id: id)
             }
         }
     }
 
-    private func finishChallenge(with result: Result<Void, Error> = .success(())) {
-        guard let continuation = finishContinuation else { return }
+    func timeoutFired(id: UUID) async {
+        guard activeChallengeID == id, shouldTimeout else { return }
+        await finishChallenge(id: id, with: .failure(HandleError.timedOut))
+    }
 
-        Task { @MainActor in
-            webView.removeFromSuperview()
-            popupController?.dismiss(animated: true)
-            popupController = nil
-        }
-
+    func finishChallenge(id: UUID, with result: Result<Void, Error> = .success(())) async {
+        guard activeChallengeID == id, let continuation = finishContinuation else { return }
+        activeChallengeID = nil
         timeoutTask?.cancel()
         finishContinuation = nil
         timeoutTask = nil
         proxy = nil
 
+        // Keep the challenge lock until cleanup completes. The next challenge
+        // must not replace the WebView before this one removes it.
+        if let environment {
+            await environment.cleanup(id)
+        } else {
+            await removeWebView(id: id)
+        }
+
         continuation.resume(with: result)
     }
 
-    private func proxy(for request: URLRequest) async -> Proxy {
+    @MainActor
+    private func loadWebView(for request: URLRequest, id: UUID) {
+        guard webViewChallengeID == id else { return }
+        webView.load(request)
+    }
+
+    @MainActor
+    private func removeWebView(id: UUID) {
+        guard webViewChallengeID == id else { return }
+        webViewChallengeID = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+        popupController?.dismiss(animated: false)
+        popupController = nil
+    }
+
+    private func proxy(for request: URLRequest, id: UUID) async -> Proxy? {
+        guard activeChallengeID == id else { return nil }
         if let proxy {
             return proxy
         }
-        let proxy = await Proxy(request: request, handler: self)
+        let proxy = await Proxy(request: request, id: id, handler: self)
+        guard activeChallengeID == id else { return nil }
         self.proxy = proxy
         return proxy
     }
 
     // add hidden web view to a visible view controller
     @MainActor
-    private func addWebView(for request: URLRequest) async -> Bool {
-        guard let parentView else { return false }
+    private func addWebView(for request: URLRequest, id: UUID) async -> Bool {
+        guard let parentView, let proxy = await proxy(for: request, id: id) else { return false }
 
         // match web view rendering mode with user agent
         let userAgent = request.value(forHTTPHeaderField: "User-Agent")
@@ -169,8 +237,9 @@ extension CloudflareHandler {
         if let userAgent, userAgent.contains("iPhone") || userAgent.contains("iPad") {
             config.defaultWebpagePreferences.preferredContentMode = .mobile
         }
+        webViewChallengeID = id
         webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = await proxy(for: request)
+        webView.navigationDelegate = proxy
         webView.customUserAgent = userAgent
         webView.translatesAutoresizingMaskIntoConstraints = false
         parentView.addSubview(webView)
@@ -185,12 +254,13 @@ extension CloudflareHandler {
         return true
     }
 
-    private func awaitChallenge(for request: URLRequest) async throws {
+    func awaitChallenge(for request: URLRequest) async throws {
         guard let key = ChallengeKey(url: request.url) else {
             throw HandleError.invalidRequest
         }
 
         if let challenge = challenges[key] {
+            environment?.observe(.joined(challenge.id))
             return try await challenge.task.value
         }
 
@@ -199,11 +269,11 @@ extension CloudflareHandler {
         let task = Task { [weak self] in
             guard let self else { throw CancellationError() }
 
-            await self.acquire()
+            await self.acquire(id: id)
 
             do {
                 try Task.checkCancellation()
-                try await self.completeChallenge(for: request)
+                try await self.completeChallenge(for: request, id: id)
                 await self.release()
             } catch {
                 await self.release()
@@ -227,10 +297,11 @@ extension CloudflareHandler {
         }
     }
 
-    private func acquire() async {
+    private func acquire(id: UUID) async {
         guard !isChallengeActive else {
             await withCheckedContinuation { continuation in
                 challengeWaiters.append(continuation)
+                environment?.observe(.queued(id))
             }
             return
         }
@@ -250,23 +321,27 @@ extension CloudflareHandler {
     @MainActor
     final class Proxy: NSObject, PopupWebViewHandler, WKNavigationDelegate {
         let request: URLRequest
+        let challengeID: UUID
 
         weak var handler: CloudflareHandler?
 
-        init(request: URLRequest, handler: CloudflareHandler) {
+        init(request: URLRequest, id: UUID, handler: CloudflareHandler) {
             self.request = request
+            self.challengeID = id
             self.handler = handler
         }
 
         func navigated(webView: WKWebView, for request: URLRequest) {
+            let id = challengeID
             Task { [weak handler] in
-                await handler?.navigated(webView: webView, for: request)
+                await handler?.navigated(webView: webView, for: request, id: id)
             }
         }
 
         func canceled(request: URLRequest) {
+            let id = challengeID
             Task { [weak handler] in
-                await handler?.canceled(request: request)
+                await handler?.canceled(id: id)
             }
         }
 
@@ -275,29 +350,15 @@ extension CloudflareHandler {
         }
     }
 
-    // handle web view reload/redirect
-    nonisolated func navigated(webView: WKWebView, for request: URLRequest) async {
-        guard let url = request.url, let host = url.host?.lowercased() else { return }
-
-        await MainActor.run {
-            if self.popupController == nil {
-                // delay captcha check by 3s (so it loads in)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    self?.checkForCaptcha(for: request)
-                }
-                // try again in 5s if the first check didn't catch the captcha (dumb hack)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-                    self?.checkForCaptcha(for: request)
-                }
-            }
-        }
+    // Every delegate and delayed check belongs to one challenge, even when
+    // the previous page finishes navigating after the next request begins.
+    private func navigated(webView: WKWebView, for request: URLRequest, id: UUID) async {
+        guard activeChallengeID == id, let url = request.url, let host = url.host?.lowercased() else { return }
+        await scheduleCaptchaChecks(for: request, id: id)
 
         var webViewCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-
-        // check for old (expired) clearance cookie
+        guard activeChallengeID == id else { return }
         let oldCookie = HTTPCookieStorage.shared.allCookies(for: url)?.first { $0.name == "cf_clearance" }
-
-        // check for clearance cookie
         let hasClearance = webViewCookies.contains { cookie in
             let domain = cookie.domain
                 .lowercased()
@@ -308,7 +369,8 @@ extension CloudflareHandler {
         }
         guard hasClearance else { return }
 
-        // remove old cookie and save new cookies for future requests
+        let isCaptcha = await isCaptchaPage(webView: webView, id: id)
+        guard activeChallengeID == id, !isCaptcha else { return }
         if let oldCookie {
             HTTPCookieStorage.shared.deleteCookie(oldCookie)
             if let idx = webViewCookies.firstIndex(of: oldCookie) {
@@ -316,72 +378,73 @@ extension CloudflareHandler {
             }
         }
         HTTPCookieStorage.shared.setCookies(webViewCookies, for: url, mainDocumentURL: url)
-
-        let isCaptcha = await isCaptchaPage()
-        guard !isCaptcha else { return }
-
-        await webView.removeFromSuperview()
-        await self.popupController?.dismiss(animated: true)
-
-        await self.finishChallenge()
+        await finishChallenge(id: id)
     }
 
-    // handle user popover dismiss
-    nonisolated func canceled(request: URLRequest) async {
-        await self.finishChallenge(with: .failure(HandleError.canceled))
+    func canceled(id: UUID) async {
+        await finishChallenge(id: id, with: .failure(HandleError.canceled))
     }
 }
 
 extension CloudflareHandler {
-    private func disableTimeout() {
+    func disableTimeout(id: UUID) -> Bool {
+        guard activeChallengeID == id else { return false }
         shouldTimeout = false
+        return true
     }
 
-    // show captcha sheet view to user
     @MainActor
-    private func showPopup(for request: URLRequest) async {
-        guard !popupShown else { return }
+    private func scheduleCaptchaChecks(for request: URLRequest, id: UUID) {
+        guard webViewChallengeID == id, popupController == nil else { return }
+        // Give the challenge time to render, then retry once for slower pages.
+        for delay in [3.0, 6.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.checkForCaptcha(for: request, id: id)
+            }
+        }
+    }
 
-        // don't timeout while popup is shown
-        await disableTimeout()
-
+    @MainActor
+    private func showPopup(for request: URLRequest, id: UUID) async {
+        guard webViewChallengeID == id, popupController == nil else { return }
+        guard await disableTimeout(id: id), webViewChallengeID == id, popupController == nil else { return }
         guard let parent else {
-            await self.finishChallenge(with: .failure(HandleError.missingParentView))
+            await finishChallenge(id: id, with: .failure(HandleError.missingParentView))
             return
         }
+        guard let proxy = await proxy(for: request, id: id), webViewChallengeID == id, popupController == nil else { return }
 
         popupController?.dismiss(animated: true)
-        let popup = WebViewViewController(request: request, handler: await proxy(for: request))
+        let popup = WebViewViewController(request: request, handler: proxy)
         popupController = popup
-
         webView.navigationDelegate = popup
         webView.removeFromSuperview()
         popup.view.addSubview(webView)
-
         NSLayoutConstraint.activate([
             webView.widthAnchor.constraint(equalTo: popup.view.widthAnchor),
             webView.heightAnchor.constraint(equalTo: popup.view.heightAnchor),
             webView.centerXAnchor.constraint(equalTo: popup.view.centerXAnchor),
             webView.centerYAnchor.constraint(equalTo: popup.view.centerYAnchor)
         ])
-
         parent.present(popup, animated: true)
     }
 
-    // check if captcha or verify button is shown, and show the popup if it is
     @MainActor
-    private func checkForCaptcha(for request: URLRequest) {
-        guard !popupShown else { return }
+    private func checkForCaptcha(for request: URLRequest, id: UUID) {
+        guard webViewChallengeID == id, popupController == nil else { return }
+        let webView = self.webView
         Task {
-            let found = await isCaptchaPage()
+            let found = await isCaptchaPage(webView: webView, id: id)
+            guard webViewChallengeID == id else { return }
             if found {
-                await showPopup(for: request)
+                await showPopup(for: request, id: id)
             }
         }
     }
 
     @MainActor
-    private func isCaptchaPage() async -> Bool {
+    private func isCaptchaPage(webView: WKWebView, id: UUID) async -> Bool {
+        guard webViewChallengeID == id, self.webView === webView else { return false }
         let js = """
         (document.querySelector('input[name="cf-turnstile-response"]') !== null
             || document.getElementById('challenge-error-title') !== null
@@ -389,7 +452,7 @@ extension CloudflareHandler {
             || document.title === "Just a moment..."
         """
         let result = try? await webView.evaluateJavaScript(js)
-        guard let result = result as? Int else { return false }
+        guard webViewChallengeID == id, self.webView === webView, let result = result as? Int else { return false }
         return result == 1
     }
 }

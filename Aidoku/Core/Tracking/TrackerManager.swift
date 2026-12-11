@@ -9,14 +9,113 @@ import AidokuRunner
 import CoreData
 import Foundation
 
+struct EnhancedTrackingGenerationToken: Sendable, Equatable {
+    let generation: UInt64
+    let enabled: Bool
+}
+
+/// Synchronous state shared by every enhanced-tracking entry point. The
+/// TrackerManager actor serializes its own work, while register/page callers
+/// may arrive from different tasks before they enter it.
+private final class EnhancedTrackingStateGate: @unchecked Sendable {
+    private struct State {
+        var generation: UInt64
+        var enabled: Bool
+    }
+
+    static let shared = EnhancedTrackingStateGate()
+
+    private let lock = NSLock()
+    private var states: [String: State] = [:]
+
+    func set(sourceKey: String, enabled: Bool) -> EnhancedTrackingGenerationToken {
+        lock.lock()
+        defer { lock.unlock() }
+        var state = states[sourceKey] ?? initialState(sourceKey: sourceKey)
+        state.generation &+= 1
+        state.enabled = enabled
+        states[sourceKey] = state
+        return .init(generation: state.generation, enabled: state.enabled)
+    }
+
+    func token(sourceKey: String) -> EnhancedTrackingGenerationToken {
+        lock.lock()
+        defer { lock.unlock() }
+        let state = states[sourceKey] ?? initialState(sourceKey: sourceKey)
+        states[sourceKey] = state
+        return .init(generation: state.generation, enabled: state.enabled)
+    }
+
+    /// Checks and performs only the synchronous database commit while holding
+    /// the same lock as state changes. Notifications and all async work must
+    /// happen after this lock is released; observers may synchronously re-enter
+    /// the gate.
+    func withCurrent(
+        sourceKey: String,
+        generation: UInt64,
+        _ body: () -> Bool
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let state = states[sourceKey] ?? initialState(sourceKey: sourceKey)
+        guard state.enabled, state.generation == generation else { return false }
+        return body()
+    }
+
+    private func initialState(sourceKey: String) -> State {
+        .init(
+            generation: 0,
+            enabled: !UserDefaults.standard.bool(forKey: "\(sourceKey).disableTracking")
+        )
+    }
+}
+
 /// An interface to interact with title tracking services.
 actor TrackerManager {
     /// The shared tracker mangaer instance.
     static let shared = TrackerManager()
 
+    /// Changes the source generation before any asynchronous cleanup starts.
+    /// Every enhanced register and page-update caller observes this token.
+    nonisolated static func setEnhancedTrackingEnabled(
+        sourceKey: String,
+        enabled: Bool
+    ) -> EnhancedTrackingGenerationToken {
+        EnhancedTrackingStateGate.shared.set(sourceKey: sourceKey, enabled: enabled)
+    }
+
+    nonisolated static func enhancedTrackingToken(
+        sourceKey: String
+    ) -> EnhancedTrackingGenerationToken {
+        EnhancedTrackingStateGate.shared.token(sourceKey: sourceKey)
+    }
+
+    nonisolated static func isEnhancedTrackingCurrent(
+        sourceKey: String,
+        token: EnhancedTrackingGenerationToken
+    ) -> Bool {
+        let current = EnhancedTrackingStateGate.shared.token(sourceKey: sourceKey)
+        return current == token && current.enabled
+    }
+
+    /// Runs a synchronous enhanced-tracking commit only when its source token
+    /// is still current. The closure must not await or post notifications.
+    nonisolated static func withCurrentEnhancedTrackingCommit(
+        sourceKey: String,
+        token: EnhancedTrackingGenerationToken,
+        _ body: () -> Bool
+    ) -> Bool {
+        guard token.enabled else { return false }
+        return EnhancedTrackingStateGate.shared.withCurrent(
+            sourceKey: sourceKey,
+            generation: token.generation,
+            body
+        )
+    }
+
     /// An instance of the Komga tracker.
     static let komga = KomgaTracker()
-    /// An instance of the Komga tracker.
+    /// An instance of the Kavita tracker.
     static let kavita = KavitaTracker()
     /// An instance of the Suwayomi tracker.
     static let suwayomi = SuwayomiTracker()
@@ -60,16 +159,27 @@ actor TrackerManager {
         }
     }
     private var pageUpdateRevisions: [PageUpdateKey: UUID] = [:]
+    private var pageUpdateTokens: [PageUpdateKey: EnhancedTrackingGenerationToken] = [:]
 
     init() {
-        self.trackingState = UserDefaults.standard.data(forKey: "Tracker.pageTrackingState")
+        let restored = UserDefaults.standard.data(forKey: "Tracker.pageTrackingState")
             .flatMap { try? JSONDecoder().decode(TrackingState.self, from: $0) } ?? .init()
+        // Persisted updates have no durable source generation. Do not promote
+        // enhanced work from an earlier app session into the current generation.
+        let pending = restored.pendingPageUpdates.filter { update in
+            !(Self.getTracker(id: update.trackerId) is EnhancedTracker)
+        }
+        self.trackingState = .init(pendingPageUpdates: pending)
+        if pending.count != restored.pendingPageUpdates.count,
+           let data = try? JSONEncoder().encode(self.trackingState) {
+            UserDefaults.standard.set(data, forKey: "Tracker.pageTrackingState")
+        }
     }
 
     /// Send chapter read update to logged in trackers.
     func setCompleted(mangaId: MangaIdentifier, chapter: AidokuRunner.Chapter, skipTracker: Tracker? = nil) async {
-        let chapterNum = chapter.chapterNumber
-        let volumeNum = chapter.volumeNumber.flatMap { Int(floor($0)) }
+        let chapterNum = chapter.chapterNumber.flatMap { $0.isFinite ? $0 : nil }
+        let volumeNum = chapter.volumeNumber.flatMap(TrackUpdate.chapterInteger)
         guard chapterNum != nil || volumeNum != nil else { return }
 
         let key = "Manga.chapterDisplayMode.\(mangaId)"
@@ -116,9 +226,8 @@ actor TrackerManager {
                 // volume mode: only update volume, don't update chapter
                 if let volumeNum, volumeNum > 0 && state.lastReadVolume ?? 0 < volumeNum {
                     update.lastReadVolume = volumeNum
-                } else if let chapterNum {
+                } else if let chapterNum, let volumeFromChapter = TrackUpdate.chapterInteger(chapterNum) {
                     // no volume metadata, use chapter number as volume
-                    let volumeFromChapter = Int(floor(chapterNum))
                     if volumeFromChapter > state.lastReadVolume ?? 0 {
                         update.lastReadVolume = volumeFromChapter
                     }
@@ -152,7 +261,7 @@ actor TrackerManager {
                 let totalChapters = state.totalChapters,
                 let effectiveLastReadChapter
             {
-                totalChapters == Int(floor(effectiveLastReadChapter))
+                totalChapters == TrackUpdate.chapterInteger(effectiveLastReadChapter)
             } else if (chapterNum == nil || displayMode == .volume) && update.lastReadVolume != nil {
                 update.lastReadVolume == state.totalVolumes
             } else {
@@ -185,6 +294,10 @@ actor TrackerManager {
     }
 
     func setProgress(mangaId: MangaIdentifier, chapters: [AidokuRunner.Chapter], progress: ChapterReadProgress) async {
+        // Capture before the Core Data await. If disable is followed by enable
+        // while the read is suspended, this operation must not adopt the new
+        // generation and send an old page update under it.
+        let enhancedToken = Self.enhancedTrackingToken(sourceKey: mangaId.sourceKey)
         let trackItems: [TrackItem] = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.getTracks(
                 mangaId: mangaId,
@@ -193,13 +306,19 @@ actor TrackerManager {
         }
 
         var newUpdates: [PageTrackUpdate] = []
+        var updateTokens: [PageUpdateKey: EnhancedTrackingGenerationToken] = [:]
 
         for item in trackItems {
             guard let tracker = Self.getTracker(id: item.trackerId) as? PageTracker else {
                 continue
             }
+            if tracker is EnhancedTracker {
+                guard Self.isEnhancedTrackingCurrent(sourceKey: mangaId.sourceKey, token: enhancedToken) else {
+                    continue
+                }
+            }
             for chapter in chapters {
-                newUpdates.append(.init(
+                let update = PageTrackUpdate(
                     trackerId: tracker.id,
                     trackId: item.id,
                     chapterId: .init(
@@ -208,17 +327,37 @@ actor TrackerManager {
                         chapterKey: chapter.key
                     ),
                     progress: progress
-                ))
+                )
+                newUpdates.append(update)
+                if tracker is EnhancedTracker {
+                    updateTokens[PageUpdateKey(update)] = enhancedToken
+                }
             }
         }
 
-        queuePageUpdates(newUpdates)
+        queuePageUpdates(newUpdates, tokens: updateTokens)
         await processPendingUpdates()
     }
 
     /// Register a new track item to a manga and save to the data store.
-    func register(tracker: Tracker, manga: AidokuRunner.Manga, item: TrackSearchItem) async {
+    /// Enhanced registrations carry a source generation through every await;
+    /// a disable invalidates the token before cleanup starts.
+    @discardableResult
+    func register(
+        tracker: Tracker,
+        manga: AidokuRunner.Manga,
+        item: TrackSearchItem,
+        enhancedTrackingToken: EnhancedTrackingGenerationToken? = nil
+    ) async -> Bool {
         let mangaId = manga.identifier
+        let token = if tracker is EnhancedTracker {
+            enhancedTrackingToken ?? Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
+        } else {
+            nil
+        }
+        if let token, !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return false
+        }
         let (highestReadNumber, earliestReadDate) = await CoreDataManager.shared.container.performBackgroundTask { context in
             (
                 CoreDataManager.shared.getHighestReadNumber(
@@ -231,12 +370,18 @@ actor TrackerManager {
                 )
             )
         }
+        if let token, !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return false
+        }
         do {
             let id = try await tracker.register(
                 trackId: item.id,
                 highestChapterRead: highestReadNumber,
                 earliestReadDate: earliestReadDate
             )
+            if let token, !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+                return false
+            }
             let trackItem = TrackItem(
                 id: id ?? item.id,
                 trackerId: tracker.id,
@@ -244,38 +389,91 @@ actor TrackerManager {
                 title: item.title ?? manga.title,
                 chapterOffset: 0
             )
-            await TrackerManager.shared.saveTrackItem(item: trackItem)
+            guard await saveTrackItem(item: trackItem, enhancedTrackingToken: token) else { return false }
+            if let token, !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+                return false
+            }
 
             // Sync progress from tracker if enabled or is enhanced tracker
             if AppSettings.tracking.autoSyncFromTracker.get() || (tracker is EnhancedTracker) || (tracker is PageTracker) {
-                await syncProgressFromTracker(tracker: tracker, trackItem: trackItem, manga: manga)
+                await syncProgressFromTracker(
+                    tracker: tracker,
+                    trackItem: trackItem,
+                    manga: manga,
+                    enhancedTrackingToken: token
+                )
             } else {
                 NotificationCenter.default.post(name: .syncTrackItem, object: trackItem)
             }
+            return true
         } catch {
             LogManager.logger.error("Failed to register tracker \(tracker.id): \(error)")
+            return false
         }
     }
 
     /// Saves a TrackItem to the data store.
-    private func saveTrackItem(item: TrackItem) async {
-        await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
-            CoreDataManager.shared.createTrack(
-                id: item.id,
-                trackerId: item.trackerId,
-                mangaId: item.mangaId,
-                title: item.title,
-                chapterOffset: item.chapterOffset,
-                context: context
-            )
-            do {
-                try context.save()
-            } catch {
-                LogManager.logger.error("TrackManager.saveTrackItem(item:): \(error)")
+    private func saveTrackItem(
+        item: TrackItem,
+        enhancedTrackingToken token: EnhancedTrackingGenerationToken? = nil
+    ) async -> Bool {
+        if let token, !Self.isEnhancedTrackingCurrent(sourceKey: item.mangaId.sourceKey, token: token) {
+            return false
+        }
+        let saved: Bool
+        if let token {
+            saved = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+                Self.withCurrentEnhancedTrackingCommit(
+                    sourceKey: item.mangaId.sourceKey,
+                    token: token
+                ) {
+                    CoreDataManager.shared.createTrack(
+                        id: item.id,
+                        trackerId: item.trackerId,
+                        mangaId: item.mangaId,
+                        title: item.title,
+                        chapterOffset: item.chapterOffset,
+                        context: context
+                    )
+                    do {
+                        try context.save()
+                    } catch {
+                        context.rollback()
+                        LogManager.logger.error("TrackManager.saveTrackItem(item:): \(error)")
+                        return false
+                    }
+                    return true
+                }
             }
+        } else {
+            saved = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+                CoreDataManager.shared.createTrack(
+                    id: item.id,
+                    trackerId: item.trackerId,
+                    mangaId: item.mangaId,
+                    title: item.title,
+                    chapterOffset: item.chapterOffset,
+                    context: context
+                )
+                do {
+                    try context.save()
+                } catch {
+                    context.rollback()
+                    LogManager.logger.error("TrackManager.saveTrackItem(item:): \(error)")
+                    return false
+                }
+                return true
+            }
+        }
+        guard saved else { return false }
+        if let token, !Self.isEnhancedTrackingCurrent(sourceKey: item.mangaId.sourceKey, token: token) {
+            // Disable cleanup removes a commit that won the race before the
+            // generation changed; do not advertise it after the state changed.
+            return false
         }
         NotificationCenter.default.post(name: .updateTrackers, object: nil)
         NotificationCenter.default.post(name: .trackItemAdded, object: item)
+        return true
     }
 
     /// Removes the TrackItem from the data store.
@@ -287,7 +485,7 @@ actor TrackerManager {
 
     /// Sets the chapter offset for a track item.
     func setTrackChapterOffset(item: TrackItem, chapterOffset: Int) async {
-        await CoreDataManager.shared.container.performBackgroundTask { context in
+        let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.setTrackChapterOffset(
                 trackerId: item.trackerId,
                 mangaId: item.mangaId,
@@ -297,9 +495,13 @@ actor TrackerManager {
             do {
                 try context.save()
             } catch {
+                context.rollback()
                 LogManager.logger.error("TrackManager.setTrackChapterOffset(item:chapterOffset:): \(error)")
+                return false
             }
+            return true
         }
+        guard saved else { return }
         NotificationCenter.default.post(name: .updateTrackers, object: nil)
     }
 
@@ -312,7 +514,9 @@ actor TrackerManager {
         do {
             try context.save()
         } catch {
+            context.rollback()
             LogManager.logger.error("TrackManager.removeTrackItem(item:): \(error)")
+            return
         }
         NotificationCenter.default.post(name: .updateTrackers, object: nil)
     }
@@ -339,13 +543,24 @@ actor TrackerManager {
         tracker: Tracker,
         trackItem: TrackItem,
         manga: AidokuRunner.Manga,
-        chapters: [AidokuRunner.Chapter]? = nil
+        chapters: [AidokuRunner.Chapter]? = nil,
+        enhancedTrackingToken: EnhancedTrackingGenerationToken? = nil
     ) async {
+        let effectiveToken = if tracker is EnhancedTracker {
+            enhancedTrackingToken ?? Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
+        } else {
+            nil
+        }
+        if let token = effectiveToken,
+           !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return
+        }
         if tracker is PageTracker {
             await syncPageTrackerHistory(
                 tracker: tracker,
                 manga: manga,
-                chapters: chapters
+                chapters: chapters,
+                enhancedTrackingToken: effectiveToken
             )
         } else {
             let chaptersToMark = await getChaptersToSyncProgressFromTracker(
@@ -368,14 +583,26 @@ actor TrackerManager {
     func syncPageTrackerHistory(
         tracker: Tracker? = nil,
         manga: AidokuRunner.Manga,
-        chapters: [AidokuRunner.Chapter]? = nil
+        chapters: [AidokuRunner.Chapter]? = nil,
+        enhancedTrackingToken: EnhancedTrackingGenerationToken? = nil
     ) async {
+        let effectiveToken: EnhancedTrackingGenerationToken? = if let enhancedTrackingToken {
+            enhancedTrackingToken
+        } else if tracker == nil || tracker is EnhancedTracker {
+            Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
+        } else {
+            nil
+        }
         let chapters = if let chapters {
             chapters
         } else {
             await getChapters(manga: manga)
         }
         guard !chapters.isEmpty else { return }
+        if let token = effectiveToken,
+           !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return
+        }
 
         // fetch remote history from linked page trackers
         var result: [String: ChapterReadProgress] = [:]
@@ -388,6 +615,10 @@ actor TrackerManager {
         }
 
         for item in trackItems {
+            if let token = effectiveToken,
+               !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+                return
+            }
             guard let targetTracker = Self.getTracker(id: item.trackerId) as? PageTracker else { continue }
             if let tracker, targetTracker.id != tracker.id {
                 continue // if a specific tracker is provided, only sync that one
@@ -417,6 +648,10 @@ actor TrackerManager {
         }
 
         guard !result.isEmpty else { return }
+        if let token = effectiveToken,
+           !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return
+        }
 
         // create local history
         let (completed, progressed) = await CoreDataManager.shared.container.performBackgroundTask { [result] context in
@@ -474,12 +709,43 @@ actor TrackerManager {
                 )
             }
 
-            try? context.save()
+            let didSave: Bool
+            if let token = effectiveToken {
+                didSave = Self.withCurrentEnhancedTrackingCommit(
+                    sourceKey: manga.sourceKey,
+                    token: token
+                ) {
+                    do {
+                        try context.save()
+                        return true
+                    } catch {
+                        context.rollback()
+                        LogManager.logger.error("Tracker history sync failed to save: \(error)")
+                        return false
+                    }
+                }
+                if !didSave {
+                    context.rollback()
+                    return ([String](), [String: Int]())
+                }
+            } else {
+                do {
+                    try context.save()
+                } catch {
+                    context.rollback()
+                    LogManager.logger.error("Tracker history sync failed to save: \(error)")
+                    return ([String](), [String: Int]())
+                }
+            }
 
             return (completed, progressed)
         }
 
         // post notifications to update ui
+        if let token = effectiveToken,
+           !Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) {
+            return
+        }
         if !completed.isEmpty {
             NotificationCenter.default.post(
                 name: .historyAdded,
@@ -506,6 +772,8 @@ actor TrackerManager {
     /// Add all applicable enhanced trackers to a given manga.
     func bindEnhancedTrackers(manga: AidokuRunner.Manga) async {
         for tracker in Self.trackers where tracker is EnhancedTracker {
+            let token = Self.enhancedTrackingToken(sourceKey: manga.sourceKey)
+            guard Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) else { continue }
             if tracker.canRegister(mangaId: manga.identifier) {
                 let isTracking = await CoreDataManager.shared.container.performBackgroundTask { context in
                     CoreDataManager.shared.hasTrack(
@@ -514,14 +782,21 @@ actor TrackerManager {
                         context: context
                     )
                 }
+                guard Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) else { continue }
                 guard !isTracking else { continue }
                 do {
                     let items = try await tracker.search(for: manga, includeNsfw: true)
+                    guard Self.isEnhancedTrackingCurrent(sourceKey: manga.sourceKey, token: token) else { continue }
                     guard let item = items.first else {
                         LogManager.logger.error("Unable to find track item from tracker \(tracker.id)")
-                        return
+                        continue
                     }
-                    await TrackerManager.shared.register(tracker: tracker, manga: manga, item: item)
+                    _ = await TrackerManager.shared.register(
+                        tracker: tracker,
+                        manga: manga,
+                        item: item,
+                        enhancedTrackingToken: token
+                    )
                 } catch {
                     LogManager.logger.error("Unable to find track item from tracker \(tracker.id): \(error)")
                 }
@@ -532,6 +807,7 @@ actor TrackerManager {
 
 extension TrackerManager {
     static func applyChapterOffset(to chapter: Float, offset: Int, maxChapters: Int?) -> Float {
+        guard chapter.isFinite else { return 0 }
         var adjusted = chapter + Float(offset)
         adjusted = max(0, adjusted)
         if let maxChapters {
@@ -666,6 +942,27 @@ extension TrackerManager {
 
 // MARK: Tracking State
 extension TrackerManager {
+    /// Drops queued enhanced-tracker page updates for a source. Ordinary
+    /// tracker updates are retained. The generation gate is changed by the
+    /// caller before invoking this cleanup.
+    func clearPendingEnhancedTrackingUpdates(sourceKey: String) {
+        let removedKeys = trackingState.pendingPageUpdates.compactMap { update -> PageUpdateKey? in
+            guard update.chapterId.sourceKey == sourceKey,
+                  let tracker = Self.getTracker(id: update.trackerId),
+                  tracker is EnhancedTracker else { return nil }
+            return PageUpdateKey(update)
+        }
+        guard !removedKeys.isEmpty else { return }
+        trackingState.pendingPageUpdates.removeAll { update in
+            removedKeys.contains(PageUpdateKey(update))
+        }
+        for key in removedKeys {
+            pageUpdateRevisions.removeValue(forKey: key)
+            pageUpdateTokens.removeValue(forKey: key)
+        }
+        savePageTrackingState()
+    }
+
     func processPendingUpdates() async {
         guard !trackingState.pendingPageUpdates.isEmpty else { return }
 
@@ -690,17 +987,9 @@ extension TrackerManager {
                     return attemptedRevisions[key] != pageUpdateRevisions[key]
                 }
                 guard !batch.isEmpty else { break }
-                // Capture the batch and its revisions together before any
-                // child task can start, so a replacement cannot be mistaken
-                // for the value represented by this batch.
-                let batchRevisions = Dictionary(
-                    uniqueKeysWithValues: batch.compactMap { update in
-                        let key = PageUpdateKey(update)
-                        guard let revision = pageUpdateRevisions[key] else { return nil }
-                        return (key, revision)
-                    }
-                )
-                let revisions = batchRevisions
+                // Snapshot the revisions in the same actor turn as the batch.
+                // No suspension occurs between the two snapshots.
+                let revisions = pageUpdateRevisions
                 var successes = 0
 
                 for var update in batch {
@@ -710,6 +999,15 @@ extension TrackerManager {
                     // A newer value may already be queued while another entry
                     // in this batch was being sent. Leave that version to drain.
                     guard pageUpdateRevisions[key] == revision else { continue }
+                    if let token = pageUpdateTokens[key],
+                       !Self.isEnhancedTrackingCurrent(sourceKey: update.chapterId.sourceKey, token: token) {
+                        if let index = trackingState.pendingPageUpdates.firstIndex(where: { PageUpdateKey($0) == key }) {
+                            trackingState.pendingPageUpdates.remove(at: index)
+                        }
+                        pageUpdateRevisions.removeValue(forKey: key)
+                        pageUpdateTokens.removeValue(forKey: key)
+                        continue
+                    }
                     var retry: PageTrackUpdate?
                     if let tracker = TrackerManager.getTracker(id: update.trackerId) as? PageTracker {
                         do {
@@ -731,6 +1029,15 @@ extension TrackerManager {
                             }
                         }
                     }
+                    if let token = pageUpdateTokens[key],
+                       !Self.isEnhancedTrackingCurrent(sourceKey: update.chapterId.sourceKey, token: token) {
+                        if let index = trackingState.pendingPageUpdates.firstIndex(where: { PageUpdateKey($0) == key }) {
+                            trackingState.pendingPageUpdates.remove(at: index)
+                        }
+                        pageUpdateRevisions.removeValue(forKey: key)
+                        pageUpdateTokens.removeValue(forKey: key)
+                        continue
+                    }
                     guard pageUpdateRevisions[key] == revision,
                           let index = trackingState.pendingPageUpdates.firstIndex(where: { PageUpdateKey($0) == key })
                     else { continue }
@@ -739,6 +1046,7 @@ extension TrackerManager {
                     } else {
                         trackingState.pendingPageUpdates.remove(at: index)
                         pageUpdateRevisions.removeValue(forKey: key)
+                        pageUpdateTokens.removeValue(forKey: key)
                     }
                 }
 
@@ -759,13 +1067,22 @@ extension TrackerManager {
         }
     }
 
-    private func queuePageUpdates(_ updates: [PageTrackUpdate]) {
+    private func queuePageUpdates(
+        _ updates: [PageTrackUpdate],
+        tokens: [PageUpdateKey: EnhancedTrackingGenerationToken] = [:]
+    ) {
         // merge new updates into existing failed updates, preserving the latest ones
         for update in updates {
-            pageUpdateRevisions[PageUpdateKey(update)] = UUID()
+            let key = PageUpdateKey(update)
+            pageUpdateRevisions[key] = UUID()
+            if let token = tokens[key] {
+                pageUpdateTokens[key] = token
+            } else {
+                pageUpdateTokens.removeValue(forKey: key)
+            }
             // remove any old update, assuming it's not as recent as the new one
             let existingUpdateIndex = trackingState.pendingPageUpdates.firstIndex(where: {
-                $0.trackerId == update.trackerId && $0.trackId == update.trackId && $0.chapterId == update.chapterId
+                PageUpdateKey($0) == key
             })
             if let existingUpdateIndex {
                 trackingState.pendingPageUpdates.remove(at: existingUpdateIndex)

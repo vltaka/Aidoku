@@ -14,7 +14,11 @@ final class BangumiTracker: OAuthTracker {
     let name = "Bangumi"
     let icon = PlatformImage(named: "bangumi")
 
-    let api = BangumiApi()
+    let api: BangumiApi
+
+    init(api: BangumiApi = BangumiApi()) {
+        self.api = api
+    }
 
     let callbackHost = "bangumi-auth"
     var oauthClient: OAuthClient { api.oauth }
@@ -27,14 +31,16 @@ final class BangumiTracker: OAuthTracker {
         guard let id = Int(trackId) else {
             throw BangumiTrackerError.invalidId
         }
+        let generation = await oauthClient.currentSessionGeneration()
         // set status to reading if status doesn't already exist
-        let state = await api.getSubjectState(id: id)
-        if state?.collect == nil {
-            await api.update(subject: id, update: TrackUpdate(
+        let state = try await api.getSubjectState(id: id)
+        try await oauthClient.validateSession(generation)
+        if state == nil {
+            guard await api.update(subject: id, update: TrackUpdate(
                 status: earliestReadDate != nil ? .reading : .planning,
                 lastReadChapter: highestChapterRead,
                 startReadDate: earliestReadDate
-            ))
+            ), generation: generation) else { throw BangumiTrackerError.updateFailed }
         }
         return nil
     }
@@ -59,7 +65,7 @@ final class BangumiTracker: OAuthTracker {
             throw BangumiTrackerError.notLoggedIn
         }
 
-        guard let result = await api.getSubjectState(id: id) else {
+        guard let result = try await api.getSubjectState(id: id) else {
             throw BangumiTrackerError.getStateFailed
         }
 
@@ -134,11 +140,7 @@ final class BangumiTracker: OAuthTracker {
     func handleAuthenticationCallback(url: URL) async {
         guard let code = url.queryParameters?["code"] else { return }
 
-        let oauth = await api.getAccessToken(authCode: code)
-        if let oauth = oauth {
-            token = oauth.accessToken
-            UserDefaults.standard.set(try? JSONEncoder().encode(oauth), forKey: "Tracker.\(id).oauth")
-        }
+        _ = await api.getAccessToken(authCode: code)
     }
 }
 

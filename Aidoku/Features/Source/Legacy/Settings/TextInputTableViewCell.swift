@@ -45,6 +45,7 @@ class TextInputTableViewCell: UITableViewCell {
     }
 
     func configureTextField() {
+        cancellables.removeAll()
         placeholder = item?.placeholder
         textField.text = UserDefaults.standard.string(forKey: item?.key ?? "")
         if let value = item?.autocapitalizationType,
@@ -72,7 +73,8 @@ class TextInputTableViewCell: UITableViewCell {
             NotificationCenter.default.publisher(for: .init(key))
                 .sink { [weak self] _ in
                     Task { @MainActor in
-                        self?.textField.text = UserDefaults.standard.string(forKey: key)
+                        guard let self, self.item?.key == key else { return }
+                        self.textField.text = UserDefaults.standard.string(forKey: key)
                     }
                 }
                 .store(in: &cancellables)
@@ -100,6 +102,7 @@ extension TextInputTableViewCell: UITextFieldDelegate {
     func textFieldDidEndEditing(_ textField: UITextField) {
         if let key = item?.key {
             UserDefaults.standard.set(textField.text, forKey: key)
+            NotificationCenter.default.post(name: Notification.Name(key), object: textField.text)
             if let notification = item?.notification {
                 source?.performAction(key: notification)
                 NotificationCenter.default.post(name: Notification.Name(notification), object: nil)

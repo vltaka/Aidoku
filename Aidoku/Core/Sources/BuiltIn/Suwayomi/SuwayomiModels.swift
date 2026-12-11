@@ -238,7 +238,7 @@ struct SuwayomiMangaNode: Decodable, Sendable {
             case "ONGOING": .ongoing
             case "COMPLETED", "PUBLISHING_FINISHED": .completed
             case "CANCELLED": .cancelled
-            case "HIATUS": .hiatus
+            case "ON_HIATUS", "HIATUS": .hiatus
             default: .unknown
         }
         let urlString = realUrl ?? url

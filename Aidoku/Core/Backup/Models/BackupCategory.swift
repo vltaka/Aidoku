@@ -23,7 +23,7 @@ struct BackupCategory {
     func toObject(context: NSManagedObjectContext) -> CategoryObject {
         let obj = CategoryObject(context: context)
         obj.title = title
-        obj.sort = Int16(sort ?? 0)
+        obj.sort = Int16(clamping: sort ?? 0)
         obj.group = group ?? false
         obj.data = data as NSData?
         return obj
@@ -43,10 +43,10 @@ extension BackupCategory: Decodable {
         }
         // otherwise, assume object
         let objectContainer = try decoder.container(keyedBy: CodingKeys.self)
-        self.title = try? objectContainer.decodeIfPresent(String.self, forKey: .title)
-        self.sort = try? objectContainer.decodeIfPresent(Int.self, forKey: .sort)
-        self.group = try? objectContainer.decodeIfPresent(Bool.self, forKey: .group)
-        self.data = try? objectContainer.decodeIfPresent(Data.self, forKey: .data)
+        self.title = try objectContainer.decodeIfPresent(String.self, forKey: .title)
+        self.sort = try objectContainer.decodeIfPresent(Int.self, forKey: .sort)
+        self.group = try objectContainer.decodeIfPresent(Bool.self, forKey: .group)
+        self.data = try objectContainer.decodeIfPresent(Data.self, forKey: .data)
     }
 
     private enum CodingKeys: String, CodingKey {

@@ -16,6 +16,11 @@ struct TrackerView: View {
     let info: TrackerInfo
     let manga: AidokuRunner.Manga
 
+    static func status(at index: Int?, in statuses: [TrackStatus]) -> TrackStatus? {
+        guard let index, statuses.indices.contains(index) else { return nil }
+        return statuses[index]
+    }
+
     @Binding var refresh: Bool
 
     @State var state: TrackState?
@@ -157,7 +162,7 @@ struct TrackerView: View {
             stateUpdated = true
         }
         .onChange(of: statusOption) { newValue in
-            let new = info.supportedStatuses.count > newValue ?? 100 ? info.supportedStatuses[newValue!] : nil
+            let new = Self.status(at: newValue, in: info.supportedStatuses)
             guard state?.status != new else { return }
             if new == .completed || new == .dropped {
                 finishReadDate = Date()

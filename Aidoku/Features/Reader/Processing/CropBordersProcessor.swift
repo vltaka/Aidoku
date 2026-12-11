@@ -26,11 +26,20 @@ struct CropBordersProcessor: ImageProcessing {
         return autoreleasepool {
             let downsampledImage = downsampleImage(image)
             guard let downsampledCGImage = downsampledImage.cgImage else { return image }
-            let newRect = createCropRect(downsampledCGImage, scale: downscale)
+            let sampledRect = createCropRect(downsampledCGImage)
+            guard !sampledRect.isEmpty else { return image }
+            let scaleX = CGFloat(cgImage.width) / CGFloat(downsampledCGImage.width)
+            let scaleY = CGFloat(cgImage.height) / CGFloat(downsampledCGImage.height)
+            let newRect = CGRect(
+                x: sampledRect.minX * scaleX,
+                y: sampledRect.minY * scaleY,
+                width: sampledRect.width * scaleX,
+                height: sampledRect.height * scaleY
+            ).integral.intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
             guard !newRect.isEmpty else { return image }
 
             if let croppedImage = cgImage.cropping(to: newRect) {
-                return PlatformImage(cgImage: croppedImage)
+                return PlatformImage(cgImage: croppedImage, scale: image.scale, orientation: image.imageOrientation)
             } else {
                 return image
             }
@@ -94,7 +103,13 @@ struct CropBordersProcessor: ImageProcessing {
             }
         }
 
-        return CGRect(x: lowX / scale, y: lowY / scale, width: (highX - lowX) / scale, height: (highY - lowY) / scale)
+        guard scale.isFinite, scale > 0, highX >= lowX, highY >= lowY else { return .zero }
+        return CGRect(
+            x: lowX / scale,
+            y: lowY / scale,
+            width: (highX - lowX + 1) / scale,
+            height: (highY - lowY + 1) / scale
+        )
     }
 
     func createARGBBitmapContext(width: Int, height: Int) -> CGContext? {
@@ -115,32 +130,13 @@ struct CropBordersProcessor: ImageProcessing {
     }
 
     func downsampleImage(_ image: PlatformImage) -> PlatformImage {
-        guard let data = image.jpegData(compressionQuality: 0) else {
-            return image
-        }
-
-        let finalSize = CGSize(
-            width: CGFloat(round(image.size.width * downscale)),
-            height: CGFloat(round(image.size.height * downscale))
-        )
-
-        let imageSourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let imageSource = CGImageSourceCreateWithData(data as CFData, imageSourceOptions) else {
-            return image
-        }
-
-        let maxDimension = round(max(finalSize.width, finalSize.height))
-        let options = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxDimension
-        ] as [CFString: Any] as CFDictionary
-
-        guard let output = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options) else {
-            return image
-        }
-
-        return PlatformImage(cgImage: output, scale: 1, orientation: image.imageOrientation)
+        guard let cgImage = image.cgImage else { return image }
+        let width = max(1, Int((Double(cgImage.width) * downscale).rounded()))
+        let height = max(1, Int((Double(cgImage.height) * downscale).rounded()))
+        guard let context = createARGBBitmapContext(width: width, height: height) else { return image }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let output = context.makeImage() else { return image }
+        return PlatformImage(cgImage: output)
     }
 }

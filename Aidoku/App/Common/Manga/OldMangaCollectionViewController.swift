@@ -262,7 +262,7 @@ extension OldMangaCollectionViewController {
         let isLandscape = containerWidth > environment.container.contentSize.height
 
         let itemsPerRow = if let rowsOverride {
-            isLandscape ? rowsOverride.landscape : rowsOverride.portrait
+            normalizedGridItemsPerRow(isLandscape ? rowsOverride.landscape : rowsOverride.portrait)
         } else {
             getGridItemsPerRow(
                 containerWidth: containerWidth,
@@ -293,6 +293,12 @@ extension OldMangaCollectionViewController {
         return section
     }
 
+    /// Imported settings can bypass the stepper's 1...15 bounds.
+    /// Normalize before using a count in division, ranges or allocations.
+    static func normalizedGridItemsPerRow(_ count: Int) -> Int {
+        min(15, max(1, count))
+    }
+
     static func getGridItemsPerRow(
         containerWidth: CGFloat,
         isLandscape: Bool,
@@ -306,11 +312,12 @@ extension OldMangaCollectionViewController {
                 let idealWidth: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 150 : 120
                 return max(1, Int(floor(containerWidth / idealWidth)))
             case .custom, .waterfall:
-                return if isLandscape {
+                let count = if isLandscape {
                     AppSettings.appearance.customLandscapeRows.get()
                 } else {
                     AppSettings.appearance.customPortraitRows.get()
                 }
+                return normalizedGridItemsPerRow(count)
         }
     }
 }
@@ -538,7 +545,7 @@ extension OldMangaCollectionViewController {
 
         var position = focusedIndexPath.row
         var section = focusedIndexPath.section
-        let itemsPerRow = if usesListLayout {
+        let configuredItemsPerRow = if usesListLayout {
             1
         } else {
             if UIScreen.main.bounds.width > UIScreen.main.bounds.height {
@@ -547,6 +554,7 @@ extension OldMangaCollectionViewController {
                 AppSettings.appearance.customPortraitRows.get()
             }
         }
+        let itemsPerRow = Self.normalizedGridItemsPerRow(configuredItemsPerRow)
         switch sender.input {
             case UIKeyCommand.inputLeftArrow: position -= 1
             case UIKeyCommand.inputRightArrow: position += 1

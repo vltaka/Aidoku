@@ -152,11 +152,11 @@ public class MangaObject: NSManagedObject {
             description: desc,
             url: url.flatMap { URL(string: $0) },
             tags: tags,
-            status: AidokuRunner.PublishingStatus(rawValue: UInt8(status)) ?? .unknown,
-            contentRating: AidokuRunner.ContentRating(rawValue: UInt8(nsfw + 1)) ?? .unknown,
+            status: UInt8(exactly: status).flatMap { AidokuRunner.PublishingStatus(rawValue: $0) } ?? .unknown,
+            contentRating: UInt8(exactly: Int(nsfw) + 1).flatMap { AidokuRunner.ContentRating(rawValue: $0) } ?? .unknown,
             viewer: viewer,
             updateStrategy: neverUpdate ? .never : .always,
-            nextUpdateTime: nextUpdateTime.flatMap { Int($0.timeIntervalSince1970) },
+            nextUpdateTime: nextUpdateTime.flatMap { $0.unixTimeSeconds },
             chapters: nil
         )
     }

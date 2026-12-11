@@ -50,6 +50,7 @@ class UserDefaultsObserver: ObservableObject {
     }
 }
 
+@MainActor
 class UserDefaultsBool: ObservableObject {
     @Published var value: Bool {
         didSet {
@@ -62,14 +63,16 @@ class UserDefaultsBool: ObservableObject {
 
     init(key: String, defaultValue: Bool = false) {
         self.key = key
-        self.value = UserDefaults.standard.bool(forKey: key)
+        self.value = UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
 
         cancellable = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .sink { [weak self] _ in
-                guard let self else { return }
-                let newValue = UserDefaults.standard.bool(forKey: self.key)
-                if self.value != newValue {
-                    self.value = newValue
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let newValue = UserDefaults.standard.object(forKey: self.key) as? Bool ?? defaultValue
+                    if self.value != newValue {
+                        self.value = newValue
+                    }
                 }
             }
     }

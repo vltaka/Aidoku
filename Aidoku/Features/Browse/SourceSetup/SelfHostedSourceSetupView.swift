@@ -71,6 +71,8 @@ struct SelfHostedSourceSetupView: View {
     @State private var state: ViewState = .initial
     @State private var error: ServerError?
     @State private var showLoginSheet = false
+    @State private var submissionTask: Task<Void, Never>?
+    @State private var submissionGeneration = UUID()
 
     private var isLogInState: Bool {
         if case .logIn = state { return true }
@@ -275,9 +277,7 @@ struct SelfHostedSourceSetupView: View {
                         }
                         .sheet(isPresented: $showLoginSheet) {
                             OIDCLoginView(loginURL: loginURL) { cookies in
-                                Task {
-                                    await logIn(cookies: cookies)
-                                }
+                                submit(cookies: cookies)
                             }
                             .interactiveDismissDisabled()
                         }
@@ -356,6 +356,16 @@ struct SelfHostedSourceSetupView: View {
             guard sourceNames.isEmpty else { return }
             await loadInfo()
         }
+        .onDisappear {
+            submissionGeneration = UUID()
+            submissionTask?.cancel()
+            submissionTask = nil
+            if state == .loading {
+                state = .initial
+            } else if case let .loadingLogin(check) = state {
+                state = .logIn(check)
+            }
+        }
     }
 
     var submitDisabled: Bool {
@@ -373,6 +383,7 @@ struct SelfHostedSourceSetupView: View {
 
     func loadInfo() async {
         let sources = await SourceManager.shared.getSourceInfos(sorted: false)
+        guard !Task.isCancelled else { return }
         sourceNames = Set(sources.map { $0.name })
 
         // find unique default name
@@ -389,18 +400,28 @@ struct SelfHostedSourceSetupView: View {
         self.existingServers = Set(relatedSources.compactMap { UserDefaults.standard.string(forKey: "\($0.sourceId).server") })
     }
 
-    func submit() {
+    func submit(cookies: [HTTPCookie] = []) {
+        guard submissionTask == nil else { return }
+        let shouldCheck: Bool
         switch state {
-            case .initial:
-                Task {
-                    await checkServer()
+            case .initial: shouldCheck = true
+            case .logIn: shouldCheck = false
+            default: return
+        }
+        let generation = UUID()
+        submissionGeneration = generation
+        submissionTask = Task {
+            defer {
+                if submissionGeneration == generation {
+                    submissionTask = nil
                 }
-            case .logIn:
-                Task {
-                    await logIn()
-                }
-            default:
-                break
+            }
+            guard !Task.isCancelled else { return }
+            if shouldCheck {
+                await checkServer()
+            } else {
+                await logIn(cookies: cookies)
+            }
         }
     }
 
@@ -429,6 +450,7 @@ struct SelfHostedSourceSetupView: View {
         }
 
         let serverCheck = await checkHandler(server)
+        guard !Task.isCancelled else { return }
 
         guard serverCheck.hasLoginMethod else {
             state = .initial
@@ -476,6 +498,7 @@ struct SelfHostedSourceSetupView: View {
             await logInHandler(name, serverURL, username, password)
         }
 
+        guard !Task.isCancelled else { return }
         guard didLogIn else {
             state = .logIn(check)
             error = .authorization
@@ -486,6 +509,7 @@ struct SelfHostedSourceSetupView: View {
     }
 
     func noLogIn() async {
+        guard !Task.isCancelled else { return }
         guard
             let serverURL = server.urlWithTrailingSlash(),
             let noLogInHandler
@@ -496,6 +520,7 @@ struct SelfHostedSourceSetupView: View {
         }
 
         let success = await noLogInHandler(name, serverURL)
+        guard !Task.isCancelled else { return }
 
         guard success else {
             state = .initial

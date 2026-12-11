@@ -5,6 +5,7 @@
 //  Created by Skitty on 5/21/25.
 //
 
+import Foundation
 import WebKit
 
 extension WKWebView {
@@ -14,12 +15,13 @@ extension WKWebView {
                 var cookieDict = [String: String]()
                 for cookie in cookies {
                     if let domain {
-                        if cookie.domain.contains(domain) {
-                            cookieDict[cookie.name] = cookie.value
+                        let requestedDomain = domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                        let cookieDomain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                        guard requestedDomain == cookieDomain || requestedDomain.hasSuffix("." + cookieDomain) else {
+                            continue
                         }
-                    } else {
-                        cookieDict[cookie.name] = cookie.value
                     }
+                    cookieDict[cookie.name] = cookie.value
                 }
                 continuation.resume(returning: cookieDict)
             }
@@ -27,11 +29,14 @@ extension WKWebView {
     }
 
     func getLocalStorage(keys: [String]) async -> [String: String] {
-        guard !keys.isEmpty else { return [:] }
+        guard !keys.isEmpty,
+              let keyData = try? JSONSerialization.data(withJSONObject: keys),
+              let keysJSON = String(data: keyData, encoding: .utf8)
+        else { return [:] }
         let js = """
         (function() {
             var result = {};
-            var keys = \(keys);
+            var keys = \(keysJSON);
             for (var i = 0; i < keys.length; i++) {
                 var key = keys[i];
                 var value = localStorage.getItem(key);

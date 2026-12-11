@@ -41,25 +41,50 @@ class SourceSearchViewController: MangaCollectionViewController {
 
     override func configure() {
         super.configure()
+        onContinueLoading = { [weak self] in
+            Task { [weak self] in
+                guard let self else { return }
+                await self.viewModel.loadMore(searchText: self.searchText, filters: self.enabledFilters)
+            }
+        }
 
         errorView.onRetry = { [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
             self.viewModel.loadManga(
                 searchText: self.searchText,
                 filters: self.enabledFilters,
                 force: true
             )
+            await self.viewModel.waitForSearch()
         }
+    }
+
+    override func bookmarkDidChange(_ id: MangaIdentifier, inLibrary: Bool) {
+        viewModel.bookmarkDidChange(id, inLibrary: inLibrary)
     }
 
     override func observe() {
         super.observe()
 
+        viewModel.$canContinueLoading
+            .sink { [weak self] visible in
+                self?.setContinueLoadingVisible(visible)
+            }
+            .store(in: &cancellables)
+
         viewModel.$loadingInitial
             .sink { [weak self] loading in
                 guard let self, !loading else { return }
-                self.hideLoadingView()
+                if self.viewModel.error == nil {
+                    self.hideLoadingView()
+                    self.errorView.hide()
+                }
             }
             .store(in: &cancellables)
 
@@ -81,7 +106,7 @@ class SourceSearchViewController: MangaCollectionViewController {
                     self.errorView.setError(error)
                     self.errorView.show()
                     self.clearEntries()
-                } else {
+                } else if !self.viewModel.loadingInitial {
                     self.errorView.hide()
                 }
             }

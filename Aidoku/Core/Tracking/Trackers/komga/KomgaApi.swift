@@ -40,19 +40,19 @@ actor KomgaApi {
         if useChapters {
             return .init(
                 lastReadChapter: data.lastReadContinuousNumberSort,
-                totalChapters: Int(floor(data.maxNumberSort)),
+                totalChapters: TrackUpdate.chapterInteger(data.maxNumberSort),
             )
         } else {
             return .init(
-                lastReadVolume: Int(floor(data.lastReadContinuousNumberSort)),
-                totalVolumes: Int(floor(data.maxNumberSort)),
+                lastReadVolume: TrackUpdate.chapterInteger(data.lastReadContinuousNumberSort),
+                totalVolumes: TrackUpdate.chapterInteger(data.maxNumberSort),
             )
         }
     }
 
     func update(sourceKey: String, seriesId: String, update: TrackUpdate) async throws {
         let useChapters = shouldUseChapters(mangaId: .init(sourceKey: sourceKey, mangaKey: seriesId))
-        guard let lastReadVolume = useChapters ? update.lastReadChapter.flatMap({ Int(floor($0)) }) : update.lastReadVolume
+        guard let lastReadVolume = useChapters ? update.lastReadChapter.flatMap(TrackUpdate.chapterInteger) : update.lastReadVolume
         else { return }
 
         let helper = KomgaHelper(sourceKey: sourceKey)
@@ -67,10 +67,11 @@ actor KomgaApi {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpMethod = "PUT"
 
-        request.httpBody = try? JSONEncoder().encode(KomgaReadProgressUpdate(lastBookNumberSortRead: Float(lastReadVolume)))
+        request.httpBody = try JSONEncoder().encode(KomgaReadProgressUpdate(lastBookNumberSortRead: Float(lastReadVolume)))
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        _ = try await URLSession.shared.data(for: request)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try TrackingRequestError.validate(response)
     }
 
     func updateReadProgress(
@@ -108,14 +109,15 @@ actor KomgaApi {
                 }
             }()
 
-            request.httpBody = try? JSONEncoder().encode(KomgaBookReadProgressUpdate(
+            request.httpBody = try JSONEncoder().encode(KomgaBookReadProgressUpdate(
                 page: page,
                 completed: progress.completed
             ))
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
-        _ = try await URLSession.shared.data(for: request)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try TrackingRequestError.validate(response)
     }
 
     func getSeriesReadProgress(sourceKey: String, seriesId: String) async throws -> [String: ChapterReadProgress] {

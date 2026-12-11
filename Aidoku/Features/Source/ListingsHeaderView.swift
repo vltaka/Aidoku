@@ -15,6 +15,8 @@ struct ListingsHeaderView: View {
 
     @State private var error: Error?
     @State private var listingsLoaded: Bool = false
+    @State private var refreshRequested = false
+    @State private var loadGeneration = UUID()
 
     var body: some View {
         Group {
@@ -39,26 +41,28 @@ struct ListingsHeaderView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("refresh-listings"))) { _ in
             listingsLoaded = false
+            refreshRequested = true
             self.error = nil
-            Task {
-                await load()
-            }
+            loadGeneration = UUID()
         }
-        .task {
-            if listings.isEmpty {
-                await load()
-            }
+        .task(id: loadGeneration) {
+            guard refreshRequested || (listings.isEmpty && !listingsLoaded) else { return }
+            await load(generation: loadGeneration)
         }
     }
 
-    func load() async {
+    func load(generation: UUID? = nil) async {
+        let generation = generation ?? loadGeneration
         do {
             let newListings = try await source.getListings()
+            guard !Task.isCancelled, loadGeneration == generation else { return }
             withAnimation {
                 listings = newListings
                 listingsLoaded = true
+                refreshRequested = false
             }
         } catch {
+            guard !Task.isCancelled, loadGeneration == generation else { return }
             withAnimation {
                 self.error = error
             }

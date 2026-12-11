@@ -12,14 +12,17 @@ actor BangumiApi {
     private let decoder = JSONDecoder()
     private let userAgent = "Aidoku/Aidoku (https://github.com/Aidoku/Aidoku)"
 
-    nonisolated let oauth = OAuthClient(
-        id: "bangumi",
-        clientId: "bgm479068d16523bfca2",
-        clientSecret: "d6328f094c5e43a082b6141ab1f4ecc5",
-        baseUrl: "https://bgm.tv/oauth"
-    )
+    nonisolated let oauth: OAuthClient
+    private let session: URLSession
 
-    init() {
+    init(session: URLSession = .shared, oauth: OAuthClient? = nil) {
+        self.session = session
+        self.oauth = oauth ?? OAuthClient(
+            id: "bangumi",
+            clientId: "bgm479068d16523bfca2",
+            clientSecret: "d6328f094c5e43a082b6141ab1f4ecc5",
+            baseUrl: "https://bgm.tv/oauth"
+        )
         decoder.dateDecodingStrategy = .iso8601
     }
 
@@ -43,33 +46,20 @@ actor BangumiApi {
         ]
         request.httpBody = body.percentEncoded()
 
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+        return await oauth.exchangeTokens(request: request, session: session)
     }
 
-    func refreshAccessToken() async -> OAuthResponse? {
-        guard let refreshToken = await oauth.tokens?.refreshToken else { return nil }
-
-        guard let url = URL(string: oauth.baseUrl + "/access_token") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-
-        let body = [
-            "grant_type": "refresh_token",
-            "client_id": oauth.clientId,
-            "client_secret": oauth.clientSecret!,
-            "refresh_token": refreshToken,
-            "redirect_uri": "aidoku://bangumi-auth"
-        ]
-        request.httpBody = body.percentEncoded()
-
-        let response: OAuthResponse? = try? await URLSession.shared.object(from: request)
-        await oauth.setTokens(response)
-        return response
+    private func refreshAccessToken(generation: UUID, authorization: String?) async -> OAuthResponse? {
+        await oauth.refreshTokens(
+            session: session,
+            path: "/access_token",
+            parameters: ["client_secret": oauth.clientSecret ?? "", "redirect_uri": "aidoku://bangumi-auth"],
+            headers: ["User-Agent": userAgent],
+            rejectedAuthorization: authorization,
+            generation: generation
+        )
     }
+
 }
 
 // MARK: - Data
@@ -103,7 +93,7 @@ extension BangumiApi {
         fallbackRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         fallbackRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
-        let fallbackResponse: BangumiSearchResponse? = try? await URLSession.shared.object(from: fallbackRequest)
+        let fallbackResponse: BangumiSearchResponse? = try? await session.object(from: fallbackRequest)
         return fallbackResponse?.subjects
     }
 
@@ -117,18 +107,21 @@ extension BangumiApi {
         return await request(url)
     }
 
-    func getSubjectState(id: Int) async -> BangumiCollection? {
-        // First get current user info
-        guard let user = await getUser() else {
+    func getSubjectState(id: Int) async throws -> BangumiCollection? {
+        let generation = await oauth.currentSessionGeneration()
+        let user: BangumiUser = try await requestObject(URL(string: "https://api.bgm.tv/v0/me")!)
+        try await oauth.validateSession(generation)
+        let url = URL(string: "https://api.bgm.tv/v0/users/\(user.username)/collections/\(id)")!
+        do {
+            return try await requestObject(url)
+        } catch TrackingRequestError.httpStatus(404) {
+            // Only an absent collection permits registration. Failed /me must never create one.
             return nil
         }
-
-        let url = URL(string: "https://api.bgm.tv/v0/users/\(user.username)/collections/\(id)")!
-        return await request(url)
     }
 
     @discardableResult
-    func update(subject: Int, update: TrackUpdate) async -> Bool {
+    func update(subject: Int, update: TrackUpdate, generation: UUID? = nil) async -> Bool {
         let url = URL(string: "https://api.bgm.tv/v0/users/-/collections/\(subject)")!
         var request = await authorizedRequest(for: url)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -141,13 +134,13 @@ extension BangumiApi {
             comment: nil,
             tags: nil,
             vol_status: update.lastReadVolume.map { Int($0) },
-            ep_status: update.lastReadChapter.map { Int($0) }
+            ep_status: update.lastReadChapter.flatMap(TrackUpdate.chapterInteger)
         )
 
         request.httpBody = try? encoder.encode(collectionUpdate)
 
         do {
-            let (_, response) = try await requestData(urlRequest: request)
+            let (_, response) = try await requestData(urlRequest: request, expectedGeneration: generation)
             if let httpResponse = response as? HTTPURLResponse {
                 return httpResponse.statusCode == 200 || httpResponse.statusCode == 201
             }
@@ -158,42 +151,43 @@ extension BangumiApi {
         }
     }
 
-    private func requestData(urlRequest: URLRequest) async throws -> (Data, URLResponse) {
-        var (data, response) = try await URLSession.shared.data(for: urlRequest)
+    private func requestData(urlRequest: URLRequest, expectedGeneration: UUID? = nil) async throws -> (Data, URLResponse) {
+        let generation = try await oauth.generation(for: urlRequest)
+        if let expectedGeneration, expectedGeneration != generation { throw CancellationError() }
+        var (data, response) = try await session.data(for: urlRequest)
+        try await oauth.validateSession(generation)
         let statusCode = (response as? HTTPURLResponse)?.statusCode
 
-        if await oauth.tokens == nil {
-            await oauth.loadTokens()
-        }
-
-        let tokenExpired = await oauth.tokens?.expired == true
-
         // Check if token expired (401 Unauthorized)
-        if statusCode == 401 || statusCode == 40101 || statusCode == 40102 || tokenExpired {
+        if statusCode == 401 || statusCode == 40101 || statusCode == 40102 {
             // ensure we have a refresh token, otherwise we need to fully re-auth
             let reloginNeeded = await oauth.checkIfReloginNeeded(trackerName: "Bangumi")
             guard !reloginNeeded else {
+                try TrackingRequestError.validate(response)
                 return (data, response)
             }
 
-            // Try to refresh token and retry request
-            guard await refreshAccessToken() != nil else {
-                return (data, response)
-            }
-
-            // Retry the original request with refreshed token
-            if let newAuthorization = await oauth.authorizedRequest(for: urlRequest.url!).value(forHTTPHeaderField: "Authorization") {
-                var newRequest = urlRequest
-                newRequest.setValue(newAuthorization, forHTTPHeaderField: "Authorization")
-                newRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-                (data, response) = try await URLSession.shared.data(for: newRequest)
+            if let refreshed = await refreshAccessToken(
+                generation: generation,
+                authorization: urlRequest.value(forHTTPHeaderField: "Authorization")
+            ), let accessToken = refreshed.accessToken {
+                try await oauth.validateSession(generation)
+                var retryRequest = urlRequest
+                retryRequest.setValue("\(refreshed.tokenType ?? "Bearer") \(accessToken)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await session.data(for: retryRequest)
             }
         }
 
+        try await oauth.validateSession(generation)
+        try TrackingRequestError.validate(response)
         return (data, response)
     }
 
     private func request<T: Codable>(_ url: URL, method: String = "GET", body: Data? = nil) async -> T? {
+        try? await requestObject(url, method: method, body: body)
+    }
+
+    private func requestObject<T: Codable>(_ url: URL, method: String = "GET", body: Data? = nil) async throws -> T {
         var request = await authorizedRequest(for: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpMethod = method
@@ -202,11 +196,8 @@ extension BangumiApi {
             request.httpBody = body
         }
 
-        guard let (data, _) = try? await requestData(urlRequest: request) else {
-            return nil
-        }
-
-        return try? JSONDecoder().decode(T.self, from: data)
+        let (data, _) = try await requestData(urlRequest: request)
+        return try decoder.decode(T.self, from: data)
     }
 }
 

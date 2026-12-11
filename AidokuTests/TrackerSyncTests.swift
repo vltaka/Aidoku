@@ -67,11 +67,12 @@ actor TestableTracker: Tracker {
 
 @Suite struct TrackerSyncTests {
     static let testId = "test"
-    static let testManga: AidokuRunner.Manga = .init(sourceKey: "test", key: "test", title: "Test")
+    private static let testSourceKey = "tracker-sync-\(UUID().uuidString)"
+    static let testManga: AidokuRunner.Manga = .init(sourceKey: testSourceKey, key: "test", title: "Test")
     static let testTrackItem = TrackItem(
         id: Self.testId,
         trackerId: "test",
-        mangaId: .init(sourceKey: "test", mangaKey: "test"),
+        mangaId: .init(sourceKey: testSourceKey, mangaKey: "test"),
         title: nil,
         state: nil,
         chapterOffset: 0

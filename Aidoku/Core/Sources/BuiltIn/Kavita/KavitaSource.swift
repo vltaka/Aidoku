@@ -222,6 +222,7 @@ actor KavitaSourceRunner: Runner {
 
         baseUrl = lastWorkingMirrorCopy ?? baseUrl
 
+        guard chapter.pages >= 0 else { throw SourceError.message("Invalid page count") }
         return (0..<chapter.pages).compactMap { page in
             let path = "api/Reader/image?chapterId=\(chapter.id)&page=\(page)&apiKey=\(apiKey)&extractPdf=true"
             return URL(string: path, relativeTo: baseUrl).flatMap {
@@ -295,7 +296,6 @@ actor KavitaSourceRunner: Runner {
                 let filter = KavitaFilterV2(
                     statements: [.init(comparison: .equal, field: .libraries, value: id)],
                 )
-                var lastWorkingMirrorCopy = lastWorkingMirror
                 let res: [KavitaSeries] = try await helper.request(
                     path: "api/series/v2",
                     method: .POST,
@@ -324,13 +324,13 @@ actor KavitaSourceRunner: Runner {
 
             var path: String {
                 switch self {
-                    case .libraries: "/api/library/libraries"
-                    default: "/api/metadata/\(self.rawValue)"
+                    case .libraries: "api/library/libraries"
+                    default: "api/metadata/\(self.rawValue)"
                 }
             }
         }
         let result = try await withThrowingTaskGroup(
-            of: (ResultType, [FilterItem]).self,
+            of: (ResultType, [FilterItem], URL?).self,
             returning: [ResultType: [FilterItem]].self
         ) { [helper] taskGroup in
             for type in ResultType.allCases {
@@ -351,12 +351,13 @@ actor KavitaSourceRunner: Runner {
                     }
                     var lastWorkingMirrorCopy = lastWorkingMirror
                     let result: [Result] = try await helper.request(path: type.path, lastWorkingMirror: &lastWorkingMirrorCopy)
-                    return (type, result.map { $0.into() })
+                    return (type, result.map { $0.into() }, lastWorkingMirrorCopy)
                 }
             }
             var result: [ResultType: [FilterItem]] = [:]
             for try await value in taskGroup {
                 result[value.0] = value.1
+                lastWorkingMirror = value.2
             }
             return result
         }
@@ -914,8 +915,22 @@ extension KavitaSourceRunner {
 
     static func getLoginResponse(server: URL, cookies: [HTTPCookie]) async -> LoginResponse? {
         guard
-            let cookie = cookies.first(where: { $0.name == ".AspNetCore.Cookies" }),
-            let accountUrl = URL(string: "api/account", relativeTo: server)
+            let host = server.host?.lowercased(),
+            let accountUrl = URL(string: "api/account", relativeTo: server),
+            let cookie = cookies
+                .filter({ cookie in
+                    guard cookie.name == ".AspNetCore.Cookies" else { return false }
+                    guard cookie.expiresDate.map({ $0 > Date() }) ?? true else { return false }
+                    let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    guard host == domain || host.hasSuffix("." + domain) else { return false }
+                    guard !cookie.isSecure || server.scheme?.lowercased() == "https" else { return false }
+                    let path = accountUrl.path.isEmpty ? "/" : accountUrl.path
+                    let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+                    return cookiePath == "/"
+                        || path == cookiePath
+                        || (path.hasPrefix(cookiePath) && path.dropFirst(cookiePath.count).first == "/")
+                })
+                .first
         else {
             return nil
         }

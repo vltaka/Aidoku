@@ -14,6 +14,8 @@ struct FilterGroupCreateView: View {
     @State private var title: String = ""
     @State private var filters: [LibraryFilter] = []
     @State private var isValid = false
+    @State private var isSaving = false
+    @State private var showSaveFailedAlert = false
 
     @State private var categories: [String] = []
     @State private var sourceKeys: [String] = []
@@ -155,6 +157,11 @@ struct FilterGroupCreateView: View {
             .scrollDismissesKeyboardImmediately()
             .navigationTitle(editingGroupTitle != nil ? NSLocalizedString("EDIT_FILTER_GROUP") : NSLocalizedString("CREATE_FILTER_GROUP"))
             .navigationBarTitleDisplayMode(.inline)
+            .alert(NSLocalizedString("RENAME_CATEGORY_FAIL"), isPresented: $showSaveFailedAlert) {
+                Button(NSLocalizedString("OK"), role: .cancel) {}
+            } message: {
+                Text(NSLocalizedString("RENAME_CATEGORY_FAIL_INFO"))
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     CloseButton {
@@ -163,12 +170,20 @@ struct FilterGroupCreateView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     DoneButton {
-                        Task {
-                            await commit()
+                        guard !isSaving else { return }
+                        isSaving = true
+                        Task { @MainActor in
+                            let saved = await Self.dismissAfterSuccessfulCommit(
+                                commit: { await commit() },
+                                dismiss: { dismiss() }
+                            )
+                            isSaving = false
+                            if !saved {
+                                showSaveFailedAlert = true
+                            }
                         }
-                        dismiss()
                     }
-                    .disabled(!isValid)
+                    .disabled(!isValid || isSaving)
                 }
             }
             .onChange(of: title) { _ in
@@ -267,45 +282,80 @@ extension FilterGroupCreateView {
 }
 
 extension FilterGroupCreateView {
-    func commit() async {
-        guard isValid else { return }
+    @MainActor
+    static func dismissAfterSuccessfulCommit(
+        commit: @MainActor () async -> Bool,
+        dismiss: @MainActor () -> Void
+    ) async -> Bool {
+        guard await commit() else { return false }
+        dismiss()
+        return true
+    }
+
+    /// Keep the title-based lock unchanged until persistence has succeeded.
+    @MainActor
+    static func saveGroupEdit(
+        from oldTitle: String,
+        to newTitle: String,
+        defaults: UserDefaults = .standard,
+        save: () async throws -> Bool
+    ) async rethrows -> Bool {
+        guard try await save() else { return false }
+        let key = AppSettings.library.lockedCategories.key
+        var locked = defaults.stringArray(forKey: key) ?? []
+        if oldTitle != newTitle, locked.contains(oldTitle) {
+            locked = locked.map { $0 == oldTitle ? newTitle : $0 }
+            defaults.set(locked, forKey: key)
+        }
+        return true
+    }
+
+    @MainActor
+    func commit() async -> Bool {
+        guard isValid else { return false }
         guard let data = try? JSONEncoder().encode(filters) else {
             LogManager.logger.error("Failed to encode filters data")
-            return
+            return false
         }
         let title = title.trim()
+        let saved: Bool
         if let editingGroupTitle {
-            do {
-                try await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
-                    let request = CategoryObject.fetchRequest()
-                    request.predicate = NSPredicate(format: "title == %@", editingGroupTitle)
-                    request.fetchLimit = 1
-                    let result = try context.fetch(request)
-                    guard let category = result.first else {
-                        return
+            saved = await Self.saveGroupEdit(from: editingGroupTitle, to: title.isEmpty ? editingGroupTitle : title) {
+                await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+                    do {
+                        let request = CategoryObject.fetchRequest()
+                        request.predicate = NSPredicate(format: "title == %@ AND group == YES", editingGroupTitle)
+                        request.fetchLimit = 1
+                        let result = try context.fetch(request)
+                        guard let category = result.first else { return false }
+                        category.title = title.isEmpty ? editingGroupTitle : title
+                        category.data = data as NSObject
+                        try context.save()
+                        return true
+                    } catch {
+                        context.rollback()
+                        LogManager.logger.error("Failed to edit filter group: \(error)")
+                        return false
                     }
-                    category.title = title.isEmpty ? editingGroupTitle : title
-                    category.data = data as NSObject
-                    try context.save()
                 }
-            } catch {
-                LogManager.logger.error("Failed to edit filter group: \(error)")
-                return
             }
         } else {
-            do {
-                try await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
-                    let category = CoreDataManager.shared.createCategory(title: title, group: true, context: context)
-                    category.data = data as NSObject
+            saved = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+                let category = CoreDataManager.shared.createCategory(title: title, group: true, context: context)
+                category.data = data as NSObject
+                do {
                     try context.save()
+                    return true
+                } catch {
+                    context.rollback()
+                    LogManager.logger.error("Failed to create filter group: \(error)")
+                    return false
                 }
-                NotificationCenter.default.post(name: .updateCategories, object: nil)
-            } catch {
-                LogManager.logger.error("Failed to create filter group: \(error)")
-                return
             }
         }
+        guard saved else { return false }
         NotificationCenter.default.post(name: .updateCategories, object: nil)
+        return true
     }
 }
 

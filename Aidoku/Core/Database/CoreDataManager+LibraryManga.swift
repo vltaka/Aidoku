@@ -11,7 +11,7 @@ import AidokuRunner
 extension CoreDataManager {
     /// Remove all library manga objects.
     func clearLibrary(context: NSManagedObjectContext) {
-        clear(request: LibraryMangaObject.fetchRequest(), context: context)
+        _ = clear(request: LibraryMangaObject.fetchRequest(), context: context)
     }
 
     /// Get library objects from a particular source.

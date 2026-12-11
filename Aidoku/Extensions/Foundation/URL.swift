@@ -33,18 +33,29 @@ extension URL {
 extension URL {
     func toAidokuFileUrl() -> URL? {
         guard scheme == "aidoku-image" else { return nil }
-        let documentsDirectory = FileManager.default.documentDirectory
-        let path = host.map { $0 + self.path } ?? self.path
-        return documentsDirectory.appendingPathComponent(path)
+        let documentsDirectory = FileManager.default.documentDirectory.standardizedFileURL
+        let relativePath = (host.map { $0 + self.path } ?? self.path)
+            .split(separator: "/", omittingEmptySubsequences: true)
+        guard !relativePath.isEmpty, !relativePath.contains(".."), !relativePath.contains(".") else { return nil }
+
+        let fileURL = relativePath.reduce(documentsDirectory) { url, component in
+            url.appendingPathComponent(String(component))
+        }.standardizedFileURL
+        guard fileURL.path.hasPrefix(documentsDirectory.path + "/") else { return nil }
+        return fileURL
     }
 
     func toAidokuImageUrl() -> URL? {
         guard isFileURL else { return nil }
-        // remove documents directory from the path
-        let documentsDirectory = FileManager.default.documentDirectory
-        guard path.hasPrefix(documentsDirectory.path) else { return nil }
-        let relativePath = String(path.dropFirst(documentsDirectory.path.count))
-        return URL(string: "aidoku-image://\(relativePath)")
+        let documentsDirectory = FileManager.default.documentDirectory.standardizedFileURL
+        let fileURL = standardizedFileURL
+        let documentsPath = documentsDirectory.path
+        guard fileURL.path.hasPrefix(documentsPath + "/") else { return nil }
+        let relativePath = String(fileURL.path.dropFirst(documentsPath.count))
+        var components = URLComponents()
+        components.scheme = "aidoku-image"
+        components.path = relativePath
+        return components.url
     }
 }
 

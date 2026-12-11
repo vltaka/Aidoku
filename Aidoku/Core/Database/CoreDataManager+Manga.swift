@@ -8,10 +8,15 @@
 import CoreData
 import AidokuRunner
 
+enum MangaCoverUpdateResult: Sendable {
+    case saved(previousCover: String?)
+    case failed
+}
+
 extension CoreDataManager {
     /// Remove all history objects.
     func clearManga(context: NSManagedObjectContext) {
-        clear(request: MangaObject.fetchRequest(), context: context)
+        _ = clear(request: MangaObject.fetchRequest(), context: context)
     }
 
     /// Gets all manga objects.
@@ -90,13 +95,13 @@ extension CoreDataManager {
         mangaId: MangaIdentifier,
         coverUrl: String?,
         original: Bool = false,
-    ) async -> String? {
+    ) async -> MangaCoverUpdateResult {
         await container.performBackgroundTask { context in
             guard let object = self.getManga(
                 mangaId: mangaId,
                 context: context
             ) else {
-                return nil
+                return .failed
             }
             let originalCover = object.cover
             object.cover = coverUrl
@@ -111,10 +116,11 @@ extension CoreDataManager {
             object.editedKeys = editedKeys.rawValue
             do {
                 try context.save()
-                return originalCover
+                return .saved(previousCover: originalCover)
             } catch {
+                context.rollback()
                 LogManager.logger.error("CoreDataManager.setCover: \(error.localizedDescription)")
-                return nil
+                return .failed
             }
         }
     }

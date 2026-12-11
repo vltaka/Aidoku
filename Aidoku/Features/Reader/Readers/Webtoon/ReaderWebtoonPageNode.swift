@@ -438,9 +438,15 @@ extension ReaderWebtoonPageNode {
 
         let imageTask = ImagePipeline.shared.loadImage(
             with: request,
-            progress: { [weak progressView] _, completed, total in
-                guard let progressView else { return }
-                Task { @MainActor in
+            progress: { [weak self, weak progressView] _, completed, total in
+                guard total > 0 else { return }
+                Task { @MainActor [weak self, weak progressView] in
+                    guard
+                        let self,
+                        let progressView,
+                        self.pageLoadGeneration == generation,
+                        !Task.isCancelled
+                    else { return }
                     progressView.setProgress(value: Float(completed) / Float(total), withAnimation: false)
                 }
             },
@@ -457,7 +463,7 @@ extension ReaderWebtoonPageNode {
             } onCancel: {
                 imageTask.cancel()
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, pageLoadGeneration == generation else { return }
             image = response.image
             if response.container.type == .gif, let data = response.container.data {
                 imageNode.animate(withGIFData: data)
@@ -466,10 +472,10 @@ extension ReaderWebtoonPageNode {
                 displayPage()
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, pageLoadGeneration == generation else { return }
 
-            switch error {
-                case .dataLoadingFailed, .dataIsEmpty:
+            switch error as? ImagePipeline.Error {
+                case .dataLoadingFailed?, .dataIsEmpty?:
                     // we can still send to image processor even if the request failed
                     if request.userInfo[.processesKey] as? Bool == true {
                         let processor = request.processors.first(where: { $0 is PageInterceptorProcessor }) as? PageInterceptorProcessor
@@ -501,6 +507,7 @@ extension ReaderWebtoonPageNode {
                     break
             }
 
+            guard !Task.isCancelled, pageLoadGeneration == generation else { return }
             // TODO: handle failure
             await self.progressView.setProgress(value: 0, withAnimation: true)
         }
@@ -544,23 +551,28 @@ extension ReaderWebtoonPageNode {
             }
 
             if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
+                guard !Task.isCancelled else { return nil }
                 let processor = CropBordersProcessor()
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }
             }
             if shouldDownsample {
+                guard !Task.isCancelled else { return nil }
                 let processor = await DownsampleProcessor(width: downsampleWidth)
+                guard !Task.isCancelled else { return nil }
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }
             } else if UserDefaults.standard.bool(forKey: "Reader.upscaleImages") {
+                guard !Task.isCancelled else { return nil }
                 let processor = UpscaleProcessor()
                 if let processedImage = processor.process(image) {
                     image = processedImage
                 }
             }
 
+            guard !Task.isCancelled else { return nil }
             return image
         }
         self.imageProcessingTask = processingTask
@@ -581,13 +593,15 @@ extension ReaderWebtoonPageNode {
     }
 
     private func loadImage(zipURL: URL, filePath: String) async {
+        let generation = pageLoadGeneration
+        guard !Task.isCancelled else { return }
         guard let extractedURL = await self.temporaryPageStore.storeArchiveEntry(
             from: zipURL,
             path: filePath
         ) else {
             return
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, pageLoadGeneration == generation else { return }
         await loadImage(url: extractedURL, context: nil)
     }
 

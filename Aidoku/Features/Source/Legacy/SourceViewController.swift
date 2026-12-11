@@ -16,6 +16,7 @@ class SourceViewController: OldMangaCollectionViewController {
     var hidesListings = false
 
     private var ignoreOptionChange = false
+    private var dataSourceUpdateGeneration = UUID()
     private var storedTabBarAppearance: UITabBarAppearance?
 
     private lazy var refreshControl = UIRefreshControl()
@@ -168,6 +169,7 @@ class SourceViewController: OldMangaCollectionViewController {
                     context: context
                 )
             }
+            guard cell.identifier == info.id else { return }
             cell.showsBookmark = inLibrary
             await cell.loadImage(url: info.coverUrl)
         }
@@ -410,38 +412,39 @@ extension SourceViewController {
 extension SourceViewController {
 
     func updateDataSource() async {
+        let generation = UUID()
+        dataSourceUpdateGeneration = generation
+        let manga = await viewModel.uniqueManga() // ensure unique elements for data source
+        guard dataSourceUpdateGeneration == generation else { return }
+        let hasMore = await viewModel.hasMore
+        guard dataSourceUpdateGeneration == generation else { return }
+
         // show/hide loading indicator
-        let manga = await viewModel.manga.unique() // ensure unique elements for data source
-        Task {
-            let hasMore = await viewModel.hasMore
-            if manga.isEmpty && hasMore {
-                activityIndicator.startAnimating()
-                UIView.animate(withDuration: 0.3) {
-                    self.activityIndicator.alpha = 1
-                }
-            } else if activityIndicator.alpha == 1 {
-                UIView.animate(withDuration: 0.3) {
-                    self.activityIndicator.alpha = 0
-                } completion: { _ in
-                    self.activityIndicator.stopAnimating()
-                }
+        if manga.isEmpty && hasMore {
+            activityIndicator.startAnimating()
+            UIView.animate(withDuration: 0.3) {
+                self.activityIndicator.alpha = 1
             }
-            await viewModel.setManga(manga)
+        } else if activityIndicator.alpha == 1 {
+            UIView.animate(withDuration: 0.3) {
+                self.activityIndicator.alpha = 0
+            } completion: { _ in
+                self.activityIndicator.stopAnimating()
+            }
         }
 
         var snapshot = NSDiffableDataSourceSnapshot<Section, MangaInfo>()
-
-        await viewModel.setManga(manga)
-
         snapshot.appendSections([.regular])
         snapshot.appendItems(manga)
-
         await dataSource.apply(snapshot)
     }
 
     func refreshCells(for mangaInfo: [MangaInfo]) {
         var snapshot = dataSource.snapshot()
-        snapshot.reconfigureItems(mangaInfo)
+        let presentItems = Set(snapshot.itemIdentifiers)
+        let items = mangaInfo.filter { presentItems.contains($0) }
+        guard !items.isEmpty else { return }
+        snapshot.reconfigureItems(items)
         dataSource.apply(snapshot)
     }
 }

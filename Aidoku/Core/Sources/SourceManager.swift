@@ -6,6 +6,7 @@
 //
 
 import AidokuRunner
+import CoreData
 import Foundation
 import UIKit
 import ZIPFoundation
@@ -27,6 +28,12 @@ actor SourceManager {
 
     private var loadSourcesTask: Task<(), Never>?
     private var loadSourceListsTask: Task<(), Never>?
+
+    // Source mutations that replace or remove package directories must not
+    // overlap across actor suspension points. In particular, two imports for
+    // the same key could otherwise remove or move each other's files.
+    private var sourceMutationInProgress = false
+    private var sourceMutationWaiters: [CheckedContinuation<Void, Never>] = []
 
     private enum SourceListLoadState {
         case loading
@@ -62,6 +69,24 @@ actor SourceManager {
             await reloadSources()
         }
     }
+
+    private func waitForSourceMutationTurn() async {
+        guard sourceMutationInProgress else {
+            sourceMutationInProgress = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            sourceMutationWaiters.append(continuation)
+        }
+    }
+
+    private func finishSourceMutationTurn() {
+        if sourceMutationWaiters.isEmpty {
+            sourceMutationInProgress = false
+        } else {
+            sourceMutationWaiters.removeFirst().resume()
+        }
+    }
 }
 
 // MARK: Source Loading
@@ -87,6 +112,10 @@ extension SourceManager {
         }
         var sourcesByKey: [String: AidokuRunner.Source] = [:]
         for dbSource in objects where !disabledSourceKeys.contains(dbSource.id) {
+            // Recovery backups are never installed sources, even if a stale record names one.
+            guard !dbSource.id.hasPrefix("."),
+                  !(dbSource.path?.split(separator: "/").contains(where: { $0.hasPrefix(".") }) ?? false)
+            else { continue }
             if let source = await dbSource.toNewSource() {
                 if sourcesByKey[source.key] != nil {
                     // remove duplicate coredata sources
@@ -122,8 +151,8 @@ extension SourceManager {
     }
 
     func startSourceListsReload(skipUpdateNotification: Bool = false) {
-        if let loadSourcesTask {
-            loadSourcesTask.cancel()
+        if let loadSourceListsTask {
+            loadSourceListsTask.cancel()
             finishSourceListStreams()
         }
 
@@ -453,10 +482,14 @@ extension SourceManager {
     }
 
     func importSource(from url: URL) async -> AidokuRunner.Source? {
+        await waitForSourceMutationTurn()
+        defer { finishSourceMutationTurn() }
+
         await waitForSourcesLoad()
 
         // download and unzip source aix
         guard let temporaryDirectory = FileManager.default.createTemporaryDirectory() else { return nil }
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
         var secured = false
         var fileUrl = url
         if !fileUrl.isFileURL {
@@ -514,44 +547,50 @@ extension SourceManager {
             return nil
         }
 
-        // move to final location
+        // Keep the old package until initialization and database persistence both succeed.
         Self.directory.createDirectory()
         let destination = Self.directory.appendingPathComponent(sourceKey)
-        if destination.exists {
-            try? FileManager.default.removeItem(at: destination)
-        }
-        do {
-            try FileManager.default.moveItem(at: payload, to: destination)
-        } catch {
-            LogManager.logger.error("Failed to unarchive source package: \(error)")
-            return nil
-        }
-        try? FileManager.default.removeItem(at: temporaryDirectory)
-
-        // update initialized location
         let result: AidokuRunner.Source
-        if newSource != nil {
-            do {
-                result = try await AidokuRunner.Source(key: sourceKey, url: destination)
-            } catch {
-                LogManager.logger.error("Failed to load moved source: \(error)")
-                return nil
-            }
-        } else if let legacySource {
-            legacySource.url = destination
-            result = .legacy(source: legacySource)
-        } else {
+        let usesNewRunner = newSource != nil
+        do {
+            result = try await SourcePackageTransaction.install(
+                payload: payload,
+                destination: destination,
+                initialize: { location in
+                    if usesNewRunner {
+                        return try await AidokuRunner.Source(key: sourceKey, url: location)
+                    } else if let legacySource {
+                        legacySource.url = location
+                        return .legacy(source: legacySource)
+                    } else {
+                        throw SourceError.missingResult
+                    }
+                },
+                persist: { result in
+                    let failure: String? = await CoreDataManager.shared.container.performBackgroundTask { context in
+                        do {
+                            try SourcePersistence.perform(context: context) {
+                                // Fetch errors must abort replacement instead of creating duplicates.
+                                let request = SourceObject.fetchRequest()
+                                request.predicate = NSPredicate(format: "id == %@", sourceKey)
+                                for object in try context.fetch(request) {
+                                    context.delete(object)
+                                }
+                                CoreDataManager.shared.createSource(source: result, context: context)
+                            }
+                            return nil
+                        } catch {
+                            return String(describing: error)
+                        }
+                    }
+                    if let failure { throw SourcePersistence.Failure(message: failure) }
+                }
+            )
+        } catch {
+            LogManager.logger.error("Failed to install source \(sourceKey): \(error)")
             return nil
         }
-
-        // remove old source version (on update) and add new version to coredata
-        let installedSource = sourcesByKey.removeValue(forKey: sourceKey)
-
-        await CoreDataManager.shared.container.performBackgroundTask { [result] context in
-            CoreDataManager.shared.removeSource(key: sourceKey, context: context)
-            CoreDataManager.shared.createSource(source: result, context: context)
-            try? context.save()
-        }
+        let installedSource = sourcesByKey[sourceKey]
 
         // if there was a breaking change, prompt for migration
         if
@@ -596,7 +635,12 @@ extension SourceManager {
 
     @discardableResult
     func createCustomSource(_ kind: CustomSourceKind) async -> String? {
+        await waitForSourceMutationTurn()
+        defer { finishSourceMutationTurn() }
+        guard !Task.isCancelled else { return nil }
+
         let config: CustomSourceConfig
+        var initialSettings: [String: String] = [:]
         switch kind {
             case .local:
                 config = CustomSourceConfig.local
@@ -637,24 +681,34 @@ extension SourceManager {
                 if url.last == "/" {
                     url.removeLast()
                 }
-                UserDefaults.standard.setValue(url, forKey: "\(key).server")
+                initialSettings["\(key).server"] = url
                 if username != nil || password != nil {
-                    UserDefaults.standard.setValue("logged_in", forKey: "\(key).login")
+                    initialSettings["\(key).login"] = "logged_in"
                 }
                 if let username {
-                    UserDefaults.standard.setValue(username, forKey: "\(key).login.username")
+                    initialSettings["\(key).login.username"] = username
                 }
                 if let password {
-                    UserDefaults.standard.setValue(password, forKey: "\(key).login.password")
+                    initialSettings["\(key).login.password"] = password
                 }
         }
         let source = config.toSource()
 
-        // add to coredata
-        await CoreDataManager.shared.container.performBackgroundTask { context in
+        // Publish the source and its settings only after the database save succeeds.
+        let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             let result = CoreDataManager.shared.createSource(source: source, context: context)
             result.customSource = config.encode() as NSObject
-            try? context.save()
+            do {
+                try context.save()
+                return true
+            } catch {
+                context.rollback()
+                return false
+            }
+        }
+        guard saved else { return nil }
+        for (key, value) in initialSettings {
+            UserDefaults.standard.setValue(value, forKey: key)
         }
 
         sourcesByKey[source.key] = source
@@ -666,11 +720,23 @@ extension SourceManager {
     }
 
     func updateCustomSource(key: String, config: CustomSourceConfig, updateSourceList: Bool = false) async {
-        let newDbSource = await CoreDataManager.shared.container.performBackgroundTask { context in
-            let source = CoreDataManager.shared.getSource(key: key, context: context)
-            source?.customSource = config.encode() as NSObject
-            try? context.save()
-            return source?.toData()
+        await waitForSourceMutationTurn()
+        defer { finishSourceMutationTurn() }
+
+        let newDbSource: SourceObjectData? = await CoreDataManager.shared.container.performBackgroundTask { context in
+            do {
+                let request = SourceObject.fetchRequest()
+                request.predicate = NSPredicate(format: "id == %@", key)
+                request.fetchLimit = 1
+                guard let source = try context.fetch(request).first else { return nil }
+                try SourcePersistence.perform(context: context) {
+                    source.customSource = config.encode() as NSObject
+                }
+                return source.toData()
+            } catch {
+                LogManager.logger.error("Failed to update custom source \(key): \(error)")
+                return nil
+            }
         }
         if updateSourceList, let newSource = await newDbSource?.toNewSource() {
             sourcesByKey[newSource.key] = newSource
@@ -680,14 +746,23 @@ extension SourceManager {
     }
 
     func clearSources() async {
-        let objects: [SourceObjectData] = await CoreDataManager.shared.container.performBackgroundTask { context in
-            let objects = CoreDataManager.shared.getSources(context: context).map { $0.toData() }
+        await waitForSourceMutationTurn()
+        defer { finishSourceMutationTurn() }
 
-            CoreDataManager.shared.clearSources(context: context)
-            try? context.save()
-
-            return objects
+        let objects: [SourceObjectData]? = await CoreDataManager.shared.container.performBackgroundTask { context in
+            do {
+                return try SourcePersistence.perform(context: context) {
+                    let objects = try context.fetch(SourceObject.fetchRequest())
+                    let snapshots = objects.map { $0.toData() }
+                    for object in objects { context.delete(object) }
+                    return snapshots
+                }
+            } catch {
+                LogManager.logger.error("Failed to clear sources: \(error)")
+                return nil
+            }
         }
+        guard let objects else { return }
 
         var sourceKeys: [String] = []
         sourceKeys.reserveCapacity(objects.count)
@@ -695,7 +770,7 @@ extension SourceManager {
         for object in objects {
             sourceKeys.append(object.id)
 
-            removeSettings(from: object.id)
+            removeSettings(from: object.id, enhancedTrackingEnabled: false)
             await removeEnhancedTrackerItems(for: object.id)
 
             // remove from filesystem
@@ -716,13 +791,23 @@ extension SourceManager {
     }
 
     func remove(sourceKey: String, skipUpdateNotification: Bool = false) async {
+        await waitForSourceMutationTurn()
+        defer { finishSourceMutationTurn() }
+
         let data: SourceObjectData? = await CoreDataManager.shared.container.performBackgroundTask { context in
-            let data = CoreDataManager.shared.getSource(key: sourceKey, context: context)?.toData()
-            if data != nil {
-                CoreDataManager.shared.removeSource(key: sourceKey, context: context)
-                try? context.save()
+            do {
+                return try SourcePersistence.perform(context: context) {
+                    let request = SourceObject.fetchRequest()
+                    request.predicate = NSPredicate(format: "id == %@", sourceKey)
+                    let objects = try context.fetch(request)
+                    let snapshot = objects.first?.toData()
+                    for object in objects { context.delete(object) }
+                    return snapshot
+                }
+            } catch {
+                LogManager.logger.error("Failed to remove source \(sourceKey): \(error)")
+                return nil
             }
-            return data
         }
         guard let data else { return }
 
@@ -732,7 +817,7 @@ extension SourceManager {
         }
 
         sourcesByKey.removeValue(forKey: sourceKey)
-        removeSettings(from: sourceKey)
+        removeSettings(from: sourceKey, enhancedTrackingEnabled: false)
         unpin(sourceKey: sourceKey, skipUpdateNotification: true)
         await enable(sourceKey: sourceKey, skipUpdateNotification: true)
         await removeEnhancedTrackerItems(for: sourceKey)
@@ -743,22 +828,34 @@ extension SourceManager {
         }
     }
 
-    nonisolated func removeSettings(from sourceKey: String) {
+    nonisolated func removeSettings(from sourceKey: String, enhancedTrackingEnabled: Bool = true) {
+        // Reset restores the default enabled state; removal keeps work invalid
+        // until a later source load establishes a new generation.
+        _ = TrackerManager.setEnhancedTrackingEnabled(sourceKey: sourceKey, enabled: enhancedTrackingEnabled)
         let userDefaults = UserDefaults.standard
         let keys = userDefaults.dictionaryRepresentation().keys
 
-        for key in keys where key.hasPrefix(sourceKey) {
+        for key in keys where key == sourceKey || key.hasPrefix(sourceKey + ".") {
             userDefaults.removeObject(forKey: key)
         }
     }
 
     private func removeEnhancedTrackerItems(for sourceKey: String) async {
+        let tracker: EnhancedTracker
         if sourceKey.hasPrefix(KomgaSourceRunner.sourceKeyPrefix) {
-            await TrackerManager.komga.removeTrackItems(sourceKey: sourceKey)
+            tracker = TrackerManager.komga
         } else if sourceKey.hasPrefix(KavitaSourceRunner.sourceKeyPrefix) {
-            await TrackerManager.kavita.removeTrackItems(sourceKey: sourceKey)
+            tracker = TrackerManager.kavita
         } else if sourceKey.hasPrefix(SuwayomiSourceRunner.sourceKeyPrefix) {
-            await TrackerManager.suwayomi.removeTrackItems(sourceKey: sourceKey)
+            tracker = TrackerManager.suwayomi
+        } else {
+            return
+        }
+        await TrackerManager.shared.clearPendingEnhancedTrackingUpdates(sourceKey: sourceKey)
+        do {
+            try await tracker.removeTrackItems(sourceKey: sourceKey)
+        } catch {
+            LogManager.logger.error("Failed to remove enhanced tracking for source \(sourceKey): \(error)")
         }
     }
 }
@@ -825,7 +922,7 @@ extension SourceManager {
 
     // checks if a source key matches ^[A-Za-z0-9.\-]+$ and doesn't use a reserved prefix
     private nonisolated func isValidSourceKey(_ sourceKey: String) -> Bool {
-        guard !sourceKey.isEmpty else {
+        guard !sourceKey.isEmpty, !sourceKey.hasPrefix(".") else {
             return false
         }
 
@@ -941,6 +1038,10 @@ extension SourceManager {
 
     private func notifySourcesLoaded(keys: some Sequence<String>, skipUpdateNotification: Bool = false) {
         for sourceKey in keys {
+            _ = TrackerManager.setEnhancedTrackingEnabled(
+                sourceKey: sourceKey,
+                enabled: !UserDefaults.standard.bool(forKey: "\(sourceKey).disableTracking")
+            )
             NotificationCenter.default.post(name: .sourceLoaded, object: sourceKey)
         }
         if !skipUpdateNotification {
@@ -959,5 +1060,76 @@ extension SourceManager {
 
     private func notifySourceListsLoaded() {
         NotificationCenter.default.post(name: .updateSourceLists, object: nil)
+    }
+}
+
+// Shared by source mutations and local-file database writes. Call on the context's queue.
+enum SourcePersistence {
+    struct Failure: Error, Sendable {
+        let message: String
+    }
+
+    @discardableResult
+    static func perform<Value>(
+        context: NSManagedObjectContext,
+        save: (NSManagedObjectContext) throws -> Void = { try $0.save() },
+        mutation: () throws -> Value
+    ) throws -> Value {
+        do {
+            let value = try mutation()
+            try save(context)
+            return value
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+}
+
+// Backups live beside the installed package, outside the import's temporary directory.
+// A failed rollback leaves the backup there for recovery instead of deleting it.
+enum SourcePackageTransaction {
+    static func install<Value>(
+        payload: URL,
+        destination: URL,
+        fileManager: FileManager = .default,
+        move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) },
+        remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
+        initialize: (URL) async throws -> Value,
+        persist: (Value) async throws -> Void
+    ) async throws -> Value {
+        let backup = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).backup-\(UUID().uuidString)")
+        let hadPrevious = fileManager.fileExists(atPath: destination.path)
+        if hadPrevious {
+            // Failure here leaves the old package in place and does not touch the database.
+            try move(destination, backup)
+        }
+        let value: Value
+        do {
+            try move(payload, destination)
+            value = try await initialize(destination)
+            try await persist(value)
+        } catch {
+            do {
+                if fileManager.fileExists(atPath: destination.path) {
+                    // Both URLs are fixed siblings derived from the validated source key.
+                    try remove(destination)
+                }
+                if hadPrevious { try move(backup, destination) }
+            } catch let rollbackError {
+                LogManager.logger.error("Source install failed: \(error); rollback failed; retained backup at \(backup.path): \(rollbackError)")
+            }
+            throw error
+        }
+        if hadPrevious {
+            do {
+                try remove(backup)
+            } catch {
+                // Persistence is committed; a leftover backup must not report install failure.
+                LogManager.logger.error("Failed to remove committed source backup \(backup.path): \(error)")
+            }
+        }
+        return value
     }
 }

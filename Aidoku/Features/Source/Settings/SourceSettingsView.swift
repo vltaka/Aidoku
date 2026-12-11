@@ -16,6 +16,7 @@ struct SourceSettingsView: View {
     @State private var showingClearCacheConfirm = false
     @State private var showingResetAlert = false
     @State private var error: Error?
+    @State private var loadGeneration = UUID()
 
     @EnvironmentObject var path: NavigationCoordinator
 
@@ -44,7 +45,7 @@ struct SourceSettingsView: View {
                     ErrorView(
                         error: error,
                         restart: { try await source.restart() },
-                        retry: loadSettings
+                        retry: { loadGeneration = UUID() }
                     )
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding()
@@ -86,14 +87,14 @@ struct SourceSettingsView: View {
             }
         }
         .animation(.default, value: settings)
-        .task {
+        .task(id: loadGeneration) {
             guard settings.isEmpty else { return }
-            await loadSettings()
+            await loadSettings(generation: loadGeneration)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("refresh-settings"))) { _ in
-            Task {
-                await loadSettings()
-            }
+            settings = []
+            error = nil
+            loadGeneration = UUID()
         }
         .alert(NSLocalizedString("RESET_SETTINGS"), isPresented: $showingResetAlert) {
             Button(NSLocalizedString("CANCEL"), role: .cancel) {}
@@ -114,13 +115,17 @@ struct SourceSettingsView: View {
         }
     }
 
-    func loadSettings() async {
+    func loadSettings(generation: UUID? = nil) async {
+        let generation = generation ?? loadGeneration
         withAnimation {
             error = nil
         }
         do {
-            settings = try await source.getSettings()
+            let newSettings = try await source.getSettings()
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            settings = newSettings
         } catch {
+            guard !Task.isCancelled, loadGeneration == generation else { return }
             withAnimation {
                 self.error = error
             }
@@ -154,10 +159,16 @@ struct SourceSettingsView: View {
         await withCheckedContinuation { continuation in
             let store = WKWebsiteDataStore.default()
             store.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { records in
-                for record in records where source.urls.contains(where: { $0.domain == record.displayName }) {
-                    store.removeData(ofTypes: record.dataTypes, for: [record], completionHandler: {})
+                let matchingRecords = records.filter { record in
+                    source.urls.contains(where: { $0.domain == record.displayName })
                 }
-                continuation.resume()
+                guard !matchingRecords.isEmpty else {
+                    continuation.resume()
+                    return
+                }
+                store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: matchingRecords) {
+                    continuation.resume()
+                }
             }
         }
 

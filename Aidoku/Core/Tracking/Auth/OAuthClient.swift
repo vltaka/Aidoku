@@ -22,7 +22,9 @@ actor OAuthClient {
     }
 
     var codeVerifier = ""
-    var tokens: OAuthResponse?
+    private(set) var tokens: OAuthResponse?
+    private(set) var sessionGeneration = UUID()
+    private var refreshTask: (id: UUID, task: Task<OAuthResponse?, Never>)?
 
     init(
         id: String,
@@ -85,37 +87,144 @@ extension OAuthClient {
             body["redirect_uri"] = redirectUri
         }
         request.httpBody = body.percentEncoded()
-        tokens = try? await URLSession.shared.object(from: request)
-        return tokens
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        return await exchangeTokens(request: request)
     }
 
-//    func refreshAccessToken(refreshToken: String) async -> OAuthResponse? {
-//        guard let url = URL(string: baseUrl + "/token") else { return nil }
-//        var request = URLRequest(url: url)
-//        request.httpMethod = "POST"
-//        request.httpBody = [
-//            "grant_type": "refresh_token",
-//            "refresh_token": refreshToken
-//        ].percentEncoded()
-//        tokens = try? await URLSession.shared.object(from: request)
-//        return tokens
-//    }
+    /// Installs a login only if logout/account replacement has not invalidated the exchange.
+    func exchangeTokens(request: URLRequest, session: URLSession = .shared) async -> OAuthResponse? {
+        let generation = sessionGeneration
+        guard let (data, response) = try? await session.data(for: request),
+              (try? TrackingRequestError.validate(response)) != nil,
+              let result = try? JSONDecoder().decode(OAuthResponse.self, from: data),
+              let accessToken = result.accessToken, !accessToken.isEmpty,
+              sessionGeneration == generation
+        else { return nil }
+        setTokens(result)
+        return result
+    }
 
     func loadTokens() {
-        if let data = UserDefaults.standard.data(forKey: "Tracker.\(id).oauth") {
-            tokens = (try? JSONDecoder().decode(OAuthResponse.self, from: data)) ?? OAuthResponse()
-        } else {
-            tokens = OAuthResponse()
+        let loaded = UserDefaults.standard.data(forKey: "Tracker.\(id).oauth")
+            .flatMap { try? JSONDecoder().decode(OAuthResponse.self, from: $0) }
+        if tokens?.accessToken != loaded?.accessToken || tokens?.refreshToken != loaded?.refreshToken {
+            invalidateSession()
         }
+        tokens = loaded
     }
 
-    func saveTokens() {
+    private func saveTokens() {
         UserDefaults.standard.set(try? JSONEncoder().encode(tokens), forKey: "Tracker.\(id).oauth")
     }
 
+    private func invalidateSession() {
+        sessionGeneration = UUID()
+        refreshTask?.task.cancel()
+        refreshTask = nil
+    }
+
+    func clearTokens() {
+        invalidateSession()
+        tokens = nil
+        codeVerifier = ""
+        for suffix in ["oauth", "token", "user_id"] {
+            UserDefaults.standard.removeObject(forKey: "Tracker.\(id).\(suffix)")
+        }
+    }
+
+    /// Used for a new login, never for refresh or alert bookkeeping.
     func setTokens(_ response: OAuthResponse?) {
+        clearTokens()
+        guard let response else { return }
         tokens = response
         saveTokens()
+        UserDefaults.standard.set(response.accessToken, forKey: "Tracker.\(id).token")
+    }
+
+    func currentSessionGeneration() -> UUID {
+        if tokens == nil { loadTokens() }
+        return sessionGeneration
+    }
+
+    func validateSession(_ generation: UUID) throws {
+        guard generation == sessionGeneration else { throw CancellationError() }
+    }
+
+    func generation(for request: URLRequest) throws -> UUID {
+        if tokens == nil { loadTokens() }
+        guard request.value(forHTTPHeaderField: "Authorization") == authorization else {
+            throw CancellationError()
+        }
+        return sessionGeneration
+    }
+
+    private var authorization: String {
+        "\(tokens?.tokenType ?? "Bearer") \(tokens?.accessToken ?? "")"
+    }
+
+    /// One refresh per client. A delayed 401 reuses an already refreshed token in the same session.
+    func refreshTokens(
+        session: URLSession = .shared,
+        path: String = "/token",
+        parameters: [String: String] = [:],
+        headers: [String: String] = [:],
+        multipart: Bool = false,
+        rejectedAuthorization: String? = nil,
+        generation: UUID? = nil
+    ) async -> OAuthResponse? {
+        if tokens == nil { loadTokens() }
+        let expectedGeneration = generation ?? sessionGeneration
+        guard expectedGeneration == sessionGeneration else { return nil }
+        if let rejectedAuthorization, rejectedAuthorization != authorization { return tokens }
+        guard let refreshToken = tokens?.refreshToken, !refreshToken.isEmpty else { return nil }
+        let flight: (id: UUID, task: Task<OAuthResponse?, Never>)
+        if let refreshTask {
+            flight = refreshTask
+        } else {
+            guard let url = URL(string: baseUrl + path) else { return nil }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            var body = parameters
+            body["client_id"] = clientId
+            body["grant_type"] = "refresh_token"
+            body["refresh_token"] = refreshToken
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            if multipart {
+                let boundary = UUID().uuidString
+                request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                let parts = body.map { key, value in
+                    "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(key)\"\r\n\r\n\(value)\r\n"
+                }.joined() + "--\(boundary)--\r\n"
+                request.httpBody = Data(parts.utf8)
+            } else {
+                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                request.httpBody = body.percentEncoded()
+            }
+            let refreshRequest = request
+            flight = (UUID(), Task<OAuthResponse?, Never> {
+                guard !Task.isCancelled else { return nil }
+                guard let (data, response) = try? await session.data(for: refreshRequest),
+                      !Task.isCancelled,
+                      (try? TrackingRequestError.validate(response)) != nil,
+                      var result = try? JSONDecoder().decode(OAuthResponse.self, from: data),
+                      let accessToken = result.accessToken, !accessToken.isEmpty
+                else { return nil }
+                result.refreshToken = result.refreshToken ?? refreshToken
+                return result
+            })
+            refreshTask = flight
+        }
+        let result = await flight.task.value
+        guard expectedGeneration == sessionGeneration else { return nil }
+        if refreshTask?.id == flight.id {
+            refreshTask = nil
+            if let result {
+                tokens = result
+                saveTokens()
+                UserDefaults.standard.set(result.accessToken, forKey: "Tracker.\(id).token")
+            }
+        }
+        return result
     }
 
     func authorizedRequest(for url: URL, additionalHeaders: [String: String]? = nil) -> URLRequest {
@@ -193,7 +302,8 @@ extension OAuthClient {
         guard var tokens else { return }
         if !tokens.askedForRefresh {
             tokens.askedForRefresh = true
-            setTokens(tokens)
+            self.tokens = tokens
+            saveTokens()
             await MainActor.run {
                 UIApplication.shared.appDelegate?.presentAlert(
                     title: String(format: NSLocalizedString("%@_TRACKER_LOGIN_NEEDED"), trackerName),

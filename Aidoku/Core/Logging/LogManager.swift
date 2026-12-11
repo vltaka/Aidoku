@@ -12,12 +12,12 @@ class LogManager {
 
     static let directory = FileManager.default.documentDirectory.appendingPathComponent("Logs", isDirectory: true)
 
-    static func export(to fileUrl: URL? = nil) async -> URL {
+    static func export(to fileUrl: URL? = nil) async -> URL? {
         Self.directory.createDirectory()
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let url = fileUrl ?? Self.directory.appendingPathComponent("log_\(dateFormatter.string(from: Date())).txt")
-        await Self.logger.store.export(to: url)
+        guard await Self.logger.store.export(to: url) else { return nil }
         return url
     }
 }

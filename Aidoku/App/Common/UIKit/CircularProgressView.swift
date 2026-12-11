@@ -14,14 +14,7 @@ class CircularProgressView: UIView {
             progressLayer.strokeEnd = newValue
         }
     }
-    private var oldProgress: Float = 0 {
-        didSet {
-            if oldProgress >= 1 {
-                oldProgress = 0
-            }
-        }
-    }
-
+    private var oldProgress: Float = 0
     private var progressLayer = CAShapeLayer()
     private var trackLayer = CAShapeLayer()
 
@@ -40,6 +33,7 @@ class CircularProgressView: UIView {
 
     private var progressQueue: [Float] = []
     private var isAnimating = false
+    private var currentAnimationID: String?
 
     override func draw(_ rect: CGRect) {
         layer.cornerRadius = radius
@@ -66,14 +60,40 @@ class CircularProgressView: UIView {
         layer.addSublayer(progressLayer)
     }
 
+    private func setModelProgress(_ value: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        progress = value
+        CATransaction.commit()
+    }
+
     func setProgress(value: Float, withAnimation: Bool) {
-        guard value >= oldProgress, value <= 1 else { return }
+        guard value.isFinite, value >= 0, value <= 1 else { return }
+
+        if value == 0 {
+            currentAnimationID = nil
+            progressLayer.removeAnimation(forKey: "animateProgress")
+            setModelProgress(0)
+            oldProgress = 0
+            progressQueue.removeAll()
+            isAnimating = false
+            return
+        }
+
+        guard value >= oldProgress else { return }
 
         if withAnimation {
-            progressQueue.append(value)
+            guard value > oldProgress else { return }
+            // Only the newest pending value matters. Keeping every progress
+            // callback can make the indicator animate stale values long after
+            // the download has completed.
+            guard progressQueue.last.map({ value > $0 }) ?? true else { return }
+            progressQueue = [value]
             startNextAnimationIfNeeded()
         } else {
-            progress = CGFloat(value)
+            currentAnimationID = nil
+            progressLayer.removeAnimation(forKey: "animateProgress")
+            setModelProgress(CGFloat(value))
             oldProgress = value
             progressQueue.removeAll()
             isAnimating = false
@@ -91,11 +111,12 @@ class CircularProgressView: UIView {
         animation.toValue = nextValue
         animation.timingFunction = CAMediaTimingFunction(name: .linear)
         animation.delegate = self
+        let animationID = UUID().uuidString
+        currentAnimationID = animationID
+        animation.setValue(animationID, forKey: "progressAnimationID")
         progressLayer.add(animation, forKey: "animateProgress")
 
-        CATransaction.setDisableActions(true)
-        progress = CGFloat(nextValue)
-        CATransaction.setDisableActions(false)
+        setModelProgress(CGFloat(nextValue))
 
         oldProgress = nextValue
         isAnimating = true
@@ -104,6 +125,13 @@ class CircularProgressView: UIView {
 
 extension CircularProgressView: @MainActor CAAnimationDelegate {
     func animationDidStop(_ anim: CAAnimation, finished flag: Bool) {
+        guard
+            let animationID = anim.value(forKey: "progressAnimationID") as? String,
+            animationID == currentAnimationID
+        else {
+            return
+        }
+        currentAnimationID = nil
         isAnimating = false
         startNextAnimationIfNeeded()
     }

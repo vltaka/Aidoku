@@ -352,6 +352,10 @@ struct HistoryView: View {
     /// through the hashing/distribution work while inferring the view
     /// tree (doing it inline made the build fail at the section
     /// ForEach with misleading Binding errors).
+    private func historyRatioKey(_ id: MangaIdentifier) -> String {
+        "\(id.sourceKey.utf8.count):\(id.sourceKey)\(id.mangaKey)"
+    }
+
     private func historyWaterfallLayout(
         section: HistorySection,
         columnCount: Int,
@@ -360,7 +364,7 @@ struct HistoryView: View {
         let cacheKey = "history-\(section.daysAgo)"
         var signatureHasher = Hasher()
         for entry in section.entries {
-            signatureHasher.combine(entry.chapterId.mangaIdentifier.mangaKey)
+            signatureHasher.combine(entry.chapterId)
         }
         // the heights depend on the displayed titles, so the
         // signature keys on those titles themselves: a translation
@@ -382,7 +386,7 @@ struct HistoryView: View {
                 let entry = section.entries[index]
                 let manga = viewModel.mangaCache[entry.chapterId.mangaIdentifier]
                 let ratio = CoverAspectCache.shared.aspectRatio(for: manga?.cover) ?? (2.0 / 3.0)
-                ratios[entry.chapterId.mangaIdentifier.mangaKey] = ratio
+                ratios[historyRatioKey(entry.chapterId.mangaIdentifier)] = ratio
                 return itemWidth / ratio
                     + WaterfallItemMetrics.textHeight(
                         title: manga.map {
@@ -403,8 +407,7 @@ struct HistoryView: View {
     // still grouped into date sections like the list
     private var historyGridContent: some View {
         GeometryReader { geometry in
-            let columnCount = max(
-                1,
+            let columnCount = OldMangaCollectionViewController.normalizedGridItemsPerRow(
                 geometry.size.width > geometry.size.height ? effectiveLandscapeRows : effectivePortraitRows
             )
             ScrollView {
@@ -453,7 +456,7 @@ struct HistoryView: View {
                                                     let entry = section.entries[index]
                                                     historyCoverItem(
                                                         entry: entry,
-                                                        aspectRatio: frozenRatios[entry.chapterId.mangaIdentifier.mangaKey] ?? (2.0 / 3.0),
+                                                        aspectRatio: frozenRatios[historyRatioKey(entry.chapterId.mangaIdentifier)] ?? (2.0 / 3.0),
                                                         itemWidth: itemWidth
                                                     )
                                                 }
@@ -719,8 +722,9 @@ struct HistoryView: View {
             targetManga.chapters = chapters
         }
 
-        // the user can navigate elsewhere while the chapters are loading
+        // The user can navigate away or lock the tab while chapters are loading.
         guard
+            !locked, !Task.isCancelled,
             let rootViewController = path.rootViewController,
             rootViewController.view.window != nil,
             rootViewController.navigationController?.topViewController === rootViewController

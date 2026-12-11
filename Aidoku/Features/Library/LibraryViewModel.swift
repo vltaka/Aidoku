@@ -19,6 +19,7 @@ class LibraryViewModel {
     private var searchQuery: String = ""
     private var storedManga: [MangaInfo]?
     private var storedPinnedManga: [MangaInfo]?
+    private var loadGeneration = UUID()
 
     enum PinType: String, CaseIterable {
         case none
@@ -217,6 +218,8 @@ extension LibraryViewModel {
 
     // swiftlint:disable:next cyclomatic_complexity
     func loadLibrary() async {
+        let generation = UUID()
+        loadGeneration = generation
         // handle filter groups
         let filters = self.activeFilters
         let currentCategory = (isInUncategorizedCategory || isInRealCategory) ? self.currentCategory : nil
@@ -232,7 +235,7 @@ extension LibraryViewModel {
             var pinnedManga: [MangaInfo] = []
             var manga: [MangaInfo] = []
             var sourceKeys: Set<String> = []
-            var unappliedFilters: [LibraryFilter] = []
+            let unappliedFilters = filters.filter { $0.type == .downloaded || $0.type == .hasUnread }
 
             let request = LibraryMangaObject.fetchRequest()
             if let currentCategory {
@@ -290,7 +293,6 @@ extension LibraryViewModel {
                     let condition: Bool
                     switch filter.type {
                         case .downloaded:
-                            unappliedFilters.append(filter)
                             continue
                         case .tracking:
                             condition = CoreDataManager.shared.hasTrack(
@@ -298,7 +300,6 @@ extension LibraryViewModel {
                                 context: context
                             )
                         case .hasUnread:
-                            unappliedFilters.append(filter)
                             continue
                         case .started:
                             condition = CoreDataManager.shared.hasHistory(
@@ -369,7 +370,7 @@ extension LibraryViewModel {
             return (true, actuallyEmpty, pinnedManga, manga, sourceKeys, unappliedFilters)
         }
 
-        guard success else { return }
+        guard success, generation == loadGeneration, !Task.isCancelled else { return }
 
         self.pinnedManga = pinnedManga
         self.manga = manga
@@ -379,7 +380,9 @@ extension LibraryViewModel {
         self.actuallyEmpty = actuallyEmpty
 
         await fetchUnreads(skipSortCheck: true)
+        guard generation == loadGeneration, !Task.isCancelled else { return }
         await fetchDownloadCounts()
+        guard generation == loadGeneration, !Task.isCancelled else { return }
 
         if !unappliedFilters.isEmpty {
             let filter: (MangaInfo) -> Bool = { info in
@@ -425,56 +428,19 @@ extension LibraryViewModel {
 
     // updates unread counts and manga sort order for history change
     func updateHistory(for manga: [MangaInfo], read: Bool) async {
-        let currentManga = self.manga + self.pinnedManga
-        let unreadCounts = await withTaskGroup(of: (Int, Int)?.self, returning: [Int: Int].self) { group in
-            for item in manga {
-                group.addTask {
-                    func getUnreadCount() async -> Int {
-                        await CoreDataManager.shared.container.performBackgroundTask { context in
-                            let filters = CoreDataManager.shared.getMangaChapterFilters(
-                                mangaId: item.id,
-                                context: context
-                            )
-                            return CoreDataManager.shared.unreadCount(
-                                mangaId: item.id,
-                                lang: filters.language,
-                                scanlators: filters.scanlators,
-                                context: context
-                            )
-                        }
-                    }
-                    if let info = currentManga.first(where: { $0.id == item.id }) {
-                        return (info.hashValue, await getUnreadCount())
-                    } else {
-                        return nil
-                    }
-                }
-            }
-            var ret: [Int: Int] = [:]
-            for await result in group {
-                guard let result = result else { continue }
-                ret[result.0] = result.1
-            }
-            return ret
-        }
-        await MainActor.run {
-            for count in unreadCounts {
-                if let pinnedIndex = pinnedManga.firstIndex(where: { $0.hashValue == count.key }) {
-                    pinnedManga[pinnedIndex].unread = count.value
-                    if read && sortMethod == .lastRead && pinnedIndex != 0 {
-                        let manga = pinnedManga.remove(at: pinnedIndex)
-                        pinnedManga.insert(manga, at: 0)
-                    }
-                } else if let mangaIndex = self.manga.firstIndex(where: { $0.hashValue == count.key }) {
-                    self.manga[mangaIndex].unread = count.value
-                    if read && sortMethod == .lastRead && mangaIndex != 0 {
-                        let manga = self.manga.remove(at: mangaIndex)
-                        self.manga.insert(manga, at: 0)
-                    }
-                }
+        let generation = loadGeneration
+        let visibleIds = Set((self.manga + pinnedManga).map(\.id))
+        let identifiers = manga.map(\.id).filter { visibleIds.contains($0) }
+        let unreadCounts = await self.unreadCounts(for: identifiers)
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        for (identifier, count) in unreadCounts {
+            if let index = pinnedManga.firstIndex(where: { $0.id == identifier }) {
+                pinnedManga[index].unread = count
+            } else if let index = self.manga.firstIndex(where: { $0.id == identifier }) {
+                self.manga[index].unread = count
             }
         }
-        if pinType == .unread || activeFilters.contains(where: { $0.type == .hasUnread }) {
+        if pinType == .unread || activeFilters.contains(where: { $0.type == .hasUnread }) || (read && sortMethod == .lastRead) {
             await loadLibrary()
         } else if sortMethod == .unreadChapters {
             await sortLibrary()
@@ -487,39 +453,20 @@ extension LibraryViewModel {
             return await loadLibrary()
         }
 
+        let generation = loadGeneration
         let currentManga = self.manga + self.pinnedManga
 
-        // fetch new unread counts
-        let unreadCounts = await withTaskGroup(of: (Int, Int).self) { group in
-            var unreadCounts: [Int: Int] = [:]
-            for manga in currentManga {
-                group.addTask {
-                    let context = CoreDataManager.shared.container.newBackgroundContext()
-                    return context.performAndWait {
-                        let filters = CoreDataManager.shared.getMangaChapterFilters(mangaId: manga.id, context: context)
-                        let count = CoreDataManager.shared.unreadCount(
-                            mangaId: manga.id,
-                            lang: filters.language,
-                            scanlators: filters.scanlators,
-                            context: context
-                        )
-                        return (manga.hashValue, count)
-                    }
-                }
-            }
-            for await (key, count) in group {
-                unreadCounts[key] = count
-            }
-            return unreadCounts
-        }
+        // Query in one context rather than creating one task and context per manga.
+        let unreadCounts = await self.unreadCounts(for: currentManga.map(\.id))
+        guard generation == loadGeneration, !Task.isCancelled else { return }
 
         // set unread counts
         for (i, manga) in self.manga.enumerated() {
-            guard let count = unreadCounts[manga.hashValue] else { continue }
+            guard let count = unreadCounts[manga.id] else { continue }
             self.manga[i].unread = count
         }
         for (i, manga) in self.pinnedManga.enumerated() {
-            guard let count = unreadCounts[manga.hashValue] else { continue }
+            guard let count = unreadCounts[manga.id] else { continue }
             self.pinnedManga[i].unread = count
         }
 
@@ -529,7 +476,24 @@ extension LibraryViewModel {
         }
     }
 
+    private func unreadCounts(for identifiers: [MangaIdentifier]) async -> [MangaIdentifier: Int] {
+        await CoreDataManager.shared.container.performBackgroundTask { context in
+            var counts: [MangaIdentifier: Int] = [:]
+            for identifier in Set(identifiers) {
+                let filters = CoreDataManager.shared.getMangaChapterFilters(mangaId: identifier, context: context)
+                counts[identifier] = CoreDataManager.shared.unreadCount(
+                    mangaId: identifier,
+                    lang: filters.language,
+                    scanlators: filters.scanlators,
+                    context: context
+                )
+            }
+            return counts
+        }
+    }
+
     func fetchUnreads(for identifier: MangaIdentifier) async {
+        let generation = loadGeneration
         let unreadCount = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
             let filters = CoreDataManager.shared.getMangaChapterFilters(
                 mangaId: identifier,
@@ -542,6 +506,7 @@ extension LibraryViewModel {
                 context: context
             )
         }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
         var didUpdate = false
         if let index = self.manga.firstIndex(where: { $0.id == identifier }) {
             if self.manga[index].unread != unreadCount {
@@ -565,6 +530,7 @@ extension LibraryViewModel {
     }
 
     func fetchDownloadCounts(for identifier: MangaIdentifier? = nil) async {
+        let generation = loadGeneration
         var downloadCounts: [MangaIdentifier: Int] = [:]
         if let identifier {
             downloadCounts[identifier] = await DownloadManager.shared.downloadsCount(for: identifier)
@@ -575,6 +541,7 @@ extension LibraryViewModel {
                 downloadCounts[identifier] = await DownloadManager.shared.downloadsCount(for: identifier)
             }
         }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
         for (i, manga) in self.pinnedManga.enumerated() {
             if let count = downloadCounts[manga.id] {
                 self.pinnedManga[i].downloads = count
@@ -641,7 +608,7 @@ extension LibraryViewModel {
             sortMethod = method
             AppSettings.library.sortOption.set(sortMethod.rawValue)
         }
-        await sortLibrary()
+        await loadLibrary()
     }
 
     func toggleFilter(method: LibraryFilter.FilterMethod, value: String? = nil) async {
@@ -710,9 +677,9 @@ extension LibraryViewModel {
             if sortMethod == .lastOpened {
                 let manga = pinnedManga.remove(at: pinnedIndex)
                 if pinType.needsUpdateOnContentOpen {
-                    self.manga.insert(manga, at: 0)
+                    self.manga.insert(manga, at: sortAscending ? self.manga.count : 0)
                 } else {
-                    pinnedManga.insert(manga, at: 0)
+                    pinnedManga.insert(manga, at: sortAscending ? pinnedManga.count : 0)
                 }
             } else {
                 await loadLibrary() // don't know where to put in manga array, just refresh

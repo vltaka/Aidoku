@@ -47,6 +47,7 @@ struct SuwayomiSetupView: View {
     }
 
     private func noLogIn(name: String, server: URL) async -> Bool {
+        guard !Task.isCancelled else { return false }
         let success = await SourceManager.shared.createCustomSource(
             .suwayomi(.init(
                 name: name,
@@ -61,6 +62,7 @@ struct SuwayomiSetupView: View {
             return false
         }
 
+        guard !Task.isCancelled else { return false }
         guard let key = await SourceManager.shared.createCustomSource(
             .suwayomi(.init(
                 name: name,

@@ -82,6 +82,7 @@ struct KavitaSetupView: View {
             return false
         }
 
+        guard !Task.isCancelled else { return false }
         guard let key = await SourceManager.shared.createCustomSource(
             .kavita(.init(
                 name: name,
@@ -112,6 +113,7 @@ struct KavitaSetupView: View {
             return false
         }
 
+        guard !Task.isCancelled else { return false }
         guard let key = await SourceManager.shared.createCustomSource(
             .kavita(.init(
                 name: name,
@@ -134,6 +136,7 @@ struct KavitaSetupView: View {
 
         guard let response, let cookie = response.cookie else { return false }
 
+        guard !Task.isCancelled else { return false }
         guard let key = await SourceManager.shared.createCustomSource(
             .kavita(.init(
                 name: name,

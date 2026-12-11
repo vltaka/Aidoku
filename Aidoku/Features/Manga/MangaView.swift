@@ -125,7 +125,10 @@ struct MangaView: View {
                     Button(NSLocalizedString("CANCEL"), role: .cancel) {}
                     Button(NSLocalizedString("REMOVE"), role: .destructive) {
                         Task {
-                            await DownloadManager.shared.deleteChapters(for: viewModel.manga.identifier)
+                            let removed = await DownloadManager.shared.deleteChapters(for: viewModel.manga.identifier)
+                            if !removed {
+                                await viewModel.refreshDownloadState()
+                            }
                         }
                     }
                 },
@@ -140,13 +143,16 @@ struct MangaView: View {
                     Button(NSLocalizedString("CANCEL"), role: .cancel) {}
                     Button(NSLocalizedString("REMOVE"), role: .destructive) {
                         Task {
-                            await DownloadManager.shared.delete(chapters: selectedChapters.map {
+                            let removed = await DownloadManager.shared.delete(chapters: selectedChapters.map {
                                 .init(
                                     sourceKey: viewModel.manga.sourceKey,
                                     mangaKey: viewModel.manga.key,
                                     chapterKey: $0
                                 )
                             })
+                            if !removed {
+                                await viewModel.refreshDownloadState()
+                            }
                             withAnimation {
                                 editMode = .inactive
                             }
@@ -524,7 +530,10 @@ extension MangaView {
                 if downloadStatus == .finished || downloadStatus == .failed {
                     Button(role: .destructive) {
                         Task {
-                            await DownloadManager.shared.delete(chapters: [identifier])
+                            let removed = await DownloadManager.shared.delete(chapters: [identifier])
+                            if !removed {
+                                await viewModel.refreshDownloadState()
+                            }
                         }
                     } label: {
                         Label(NSLocalizedString("REMOVE_DOWNLOAD"), systemImage: "trash")

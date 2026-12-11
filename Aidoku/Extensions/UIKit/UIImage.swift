@@ -10,9 +10,16 @@ import UIKit
 
 extension UIImage {
     @MainActor
-    func saveToAlbum(_ name: String? = nil, viewController: UIViewController) {
-        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard status != .restricted && status != .denied else {
+    func saveToAlbum(_ name: String? = nil, viewController: UIViewController) async {
+        var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            status = await withCheckedContinuation { continuation in
+                PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+                    continuation.resume(returning: status)
+                }
+            }
+        }
+        guard status == .authorized || status == .limited else {
             let alertController = confirmAction(
                 title: NSLocalizedString("ENABLE_PERMISSION"),
                 message: NSLocalizedString("PHOTOS_ACCESS_DENIED_TEXT"),
@@ -29,25 +36,25 @@ extension UIImage {
         let albumName =
             name ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? "Aidoku"
-        func fallback() {
-            UIImageWriteToSavedPhotosAlbum(self, nil, nil, nil)
-            LogManager.logger.error("Failed to save image to album: \(albumName)")
-        }
-        guard let album = fetchAlbum(albumName) else {
-            fallback()
-            return
-        }
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "title == %@", albumName)
+        let album = PHAssetCollection.fetchAssetCollections(
+            with: .album, subtype: .any, options: options
+        ).firstObject
 
         PHPhotoLibrary.shared().performChanges {
             let request = PHAssetChangeRequest.creationRequestForAsset(from: self)
-            guard
-                let placeholder = request.placeholderForCreatedAsset,
-                let albumChangeRequest = PHAssetCollectionChangeRequest(for: album)
-            else {
-                fallback()
-                return
+            guard let placeholder = request.placeholderForCreatedAsset else { return }
+            let albumChangeRequest: PHAssetCollectionChangeRequest?
+            if let album {
+                albumChangeRequest = PHAssetCollectionChangeRequest(for: album)
+            } else {
+                albumChangeRequest = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumName)
             }
-            albumChangeRequest.addAssets([placeholder] as NSFastEnumeration)
+            albumChangeRequest?.addAssets([placeholder] as NSFastEnumeration)
+        } completionHandler: { success, error in
+            guard !success else { return }
+            LogManager.logger.error("Failed to save image to album \(albumName): \(error?.localizedDescription ?? "unknown error")")
         }
     }
 }
@@ -83,25 +90,3 @@ private func confirmAction(
     return alertView
 }
 
-private func fetchAlbum(_ name: String) -> PHAssetCollection? {
-    let options = PHFetchOptions()
-    options.predicate = NSPredicate(format: "title == %@", name)
-    if let album = PHAssetCollection.fetchAssetCollections(
-        with: .album, subtype: .any, options: options
-    ).firstObject {
-        return album
-    }
-
-    var placeholder: PHObjectPlaceholder?
-    do {
-        try PHPhotoLibrary.shared().performChangesAndWait {
-            let request = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(
-                withTitle: name)
-            placeholder = request.placeholderForCreatedAssetCollection
-        }
-    } catch { return nil }
-    guard let album = placeholder else { return nil }
-    return PHAssetCollection.fetchAssetCollections(
-        withLocalIdentifiers: [album.localIdentifier], options: nil
-    ).firstObject
-}

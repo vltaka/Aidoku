@@ -33,8 +33,8 @@ extension TextRecognizer {
             return results.compactMap { observation in
                 guard
                     let candidate = observation.topCandidates(1).first,
-                    case let characters = recognizedCharacters(from: candidate),
-                    case let text = characters.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines),
+                    case let characters = Self.trimmedCharacters(recognizedCharacters(from: candidate)),
+                    case let text = characters.map(\.text).joined(),
                     !text.isEmpty, !characters.isEmpty
                         else {
                     return nil
@@ -70,6 +70,15 @@ extension TextRecognizer {
             LogManager.logger.error("OCR Failed: \(error)")
             return []
         }
+    }
+
+    static func trimmedCharacters(_ characters: [OCRCharacter]) -> [OCRCharacter] {
+        let isWhitespace: (OCRCharacter) -> Bool = {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard let first = characters.firstIndex(where: { !isWhitespace($0) }),
+              let last = characters.lastIndex(where: { !isWhitespace($0) }) else { return [] }
+        return Array(characters[first...last])
     }
 
     private func recognizedCharacters(from candidate: RecognizedText) -> [OCRCharacter] {

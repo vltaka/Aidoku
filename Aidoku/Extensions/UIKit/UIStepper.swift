@@ -5,20 +5,34 @@
 //  Created by Skitty on 4/21/22.
 //
 
+import ObjectiveC
 import UIKit
 
+private final class StepperDefaultsStorage {
+    var key: String?
+    var handler: ((Double) -> Void)?
+}
+
 extension UIStepper {
-    private static var _defaultsKey = [String: String?]()
-    private static var _handlers = [String: (Double) -> Void]()
+    private static var defaultsStorageKey: UInt8 = 0
+
+    private var defaultsStorage: StepperDefaultsStorage {
+        if let storage = objc_getAssociatedObject(self, &Self.defaultsStorageKey) as? StepperDefaultsStorage {
+            return storage
+        }
+        let storage = StepperDefaultsStorage()
+        objc_setAssociatedObject(self, &Self.defaultsStorageKey, storage, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return storage
+    }
 
     var defaultsKey: String? {
         get {
-            let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-            return Self._defaultsKey[tmpAddress] ?? nil
+            defaultsStorage.key
         }
         set {
-            let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-            Self._defaultsKey[tmpAddress] = newValue
+            defaultsStorage.key = newValue
+            removeTarget(self, action: #selector(toggleDefaultsSetting), for: .valueChanged)
+            removeTarget(self, action: #selector(notifyHandler), for: .valueChanged)
             addTarget(self, action: #selector(toggleDefaultsSetting), for: .valueChanged)
             if let key = newValue {
                 value = UserDefaults.standard.double(forKey: key)
@@ -30,8 +44,7 @@ extension UIStepper {
     }
 
     @objc func handleChange(_ handler: @escaping (Double) -> Void) {
-        let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-        Self._handlers[tmpAddress] = handler
+        defaultsStorage.handler = handler
     }
 
     @objc func toggleDefaultsSetting() {
@@ -40,10 +53,7 @@ extension UIStepper {
     }
 
     @objc func notifyHandler() {
-        let tmpAddress = String(format: "%p", unsafeBitCast(self, to: Int.self))
-        if let handler = Self._handlers[tmpAddress] {
-            handler(value)
-        }
+        defaultsStorage.handler?(value)
         if let key = defaultsKey {
             NotificationCenter.default.post(name: Notification.Name(key), object: value)
         }

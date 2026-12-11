@@ -299,6 +299,11 @@ extension MangaListCell {
         updateTranslateBadge(sourceKey: info.id.sourceKey, mangaKey: info.id.mangaKey, originalTitle: info.title ?? "")
         subtitleLabel.text = info.author
         subtitleLabel.isHidden = subtitleLabel.text?.isEmpty ?? true
+        setBookmarked(false)
+        badgeNumber = 0
+        badgeNumber2 = 0
+        tagScrollView.tags = []
+        tagScrollView.isHidden = true
 
         Task {
             await loadImage(url: info.coverUrl)
@@ -366,6 +371,7 @@ extension MangaListCell {
                         return
                     }
                     Task { @MainActor in
+                        guard self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
                         if cached {
                             self.coverImageView.image = response.image
                         } else {

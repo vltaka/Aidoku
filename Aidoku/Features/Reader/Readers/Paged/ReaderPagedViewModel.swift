@@ -75,7 +75,8 @@ class ReaderPagedViewModel {
             chapterKey: chapter.key
         )
         let language = chapter.language ?? source?.languages.first
-        let isDownloaded = DownloadManager.shared.isChapterDownloaded(chapter: identifier)
+        let isDownloaded = await DownloadManager.shared.isChapterDownloaded(chapter: identifier)
+        guard !Task.isCancelled else { return [] }
         if isDownloaded {
             return await DownloadManager.shared.getDownloadedPages(for: identifier)
                 .map {
@@ -94,6 +95,7 @@ class ReaderPagedViewModel {
 
             // iterate in reverse so pages with image data are dropped
             while let sourcePage = sourcePages.popLast() {
+                guard !Task.isCancelled else { return [] }
                 var page = sourcePage.toOld(
                     sourceId: sourceId,
                     chapterId: chapter.key,

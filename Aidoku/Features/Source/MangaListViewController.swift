@@ -59,6 +59,14 @@ class MangaListViewController: MangaCollectionViewController {
     override func configure() {
         super.configure()
         navigationItem.largeTitleDisplayMode = .never
+        onContinueLoading = { [weak self] in
+            Task { [weak self] in
+                await self?.loadEntries()
+            }
+        }
+        errorView.onRetry = { [weak self] in
+            await self?.loadEntries()
+        }
 
         if getFilteredEntries != nil {
             installFilterHeader()
@@ -239,44 +247,55 @@ extension MangaListViewController {
             await loadTask?.value
             return
         }
+        guard getEntries != nil || getFilteredEntries != nil else { return }
         guard hasMore else { return }
+        setContinueLoadingVisible(false)
         let generation = loadGeneration
-        let page = nextPage
         let filters = baseFilters + enabledFilters
         let task = Task {
+            let initialCount = entries.count
+            var failed = false
             defer {
                 if loadGeneration == generation {
                     loadTask = nil
+                    setContinueLoadingVisible(!failed && hasMore && entries.count == initialCount)
                 }
             }
             do {
-                errorView.hide()
-                let result: AidokuRunner.MangaPageResult?
-                if let getFilteredEntries {
-                    result = try await getFilteredEntries(page, filters)
-                } else {
-                    result = try await getEntries?(page)
-                }
-                guard let result, !Task.isCancelled, loadGeneration == generation else { return }
-
-                let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
-                    var items: Set<String> = []
-                    for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
-                        mangaId: manga.identifier,
-                        context: context
-                    ) {
-                        items.insert(manga.key)
+                for _ in 0..<3 {
+                    let page = nextPage
+                    let result: AidokuRunner.MangaPageResult?
+                    if let getFilteredEntries {
+                        result = try await getFilteredEntries(page, filters)
+                    } else {
+                        result = try await getEntries?(page)
                     }
-                    return items
+                    guard let result, !Task.isCancelled, loadGeneration == generation else { return }
+
+                    let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
+                        var items: Set<String> = []
+                        for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
+                            mangaId: manga.identifier,
+                            context: context
+                        ) {
+                            items.insert(manga.key)
+                        }
+                        return items
+                    }
+                    guard !Task.isCancelled, loadGeneration == generation else { return }
+                    bookmarkedItems = mergingBookmarks(bookmarkedItems.union(newBookmarks), for: result.entries)
+                    hasMore = result.hasNextPage
+                    let newEntries = result.entries.filter { entryKeys.insert($0.key).inserted }
+                    entries += newEntries
+                    nextPage = page + 1
+                    updateDataSource()
+                    if !newEntries.isEmpty || !hasMore { break }
                 }
                 guard !Task.isCancelled, loadGeneration == generation else { return }
-                bookmarkedItems.formUnion(newBookmarks)
-                hasMore = result.hasNextPage
-                entries += result.entries.filter { entryKeys.insert($0.key).inserted }
-                nextPage = page + 1
-                updateDataSource()
+                errorView.hide()
             } catch {
                 guard !Task.isCancelled, loadGeneration == generation else { return }
+                failed = true
                 errorView.setError(error)
                 errorView.show()
             }

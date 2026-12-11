@@ -8,6 +8,34 @@
 import AidokuRunner
 import SwiftUI
 
+private struct RangeFilterValidation {
+    let fromError: Bool
+    let toError: Bool
+
+    var isValid: Bool { !fromError && !toError }
+
+    init(from: Float?, to: Float?, min: Float?, max: Float?) {
+        func invalid(_ value: Float?) -> Bool {
+            guard let value else { return false }
+            return !value.isFinite || min.map { value < $0 } == true || max.map { value > $0 } == true
+        }
+        let reversed = if let from, let to { from > to } else { false }
+        fromError = invalid(from) || reversed
+        toError = invalid(to) || reversed
+    }
+
+    static func hasInvalidRanges(filters: [AidokuRunner.Filter], values: [FilterValue]) -> Bool {
+        values.contains { value in
+            guard
+                case let .range(id, from, to) = value,
+                let filter = filters.first(where: { $0.id == id }),
+                case let .range(min, max, _) = filter.value
+            else { return false }
+            return !Self(from: from, to: to, min: min, max: max).isValid
+        }
+    }
+}
+
 struct FilterListSheetView: View {
     let sourceKey: String?
     let filters: [AidokuRunner.Filter]
@@ -21,6 +49,12 @@ struct FilterListSheetView: View {
     @State private var showConfirm = false
     @State private var showSaveErrorAlert = false
     @State private var discardChanges = false
+    @State private var hasInvalidRangeDraft = false
+
+    private var hasInvalidRanges: Bool {
+        hasInvalidRangeDraft || RangeFilterValidation.hasInvalidRanges(filters: filters, values: newEnabledFilters)
+    }
+
     @StateObject private var incognitoMode = UserDefaultsBool(key: AppSettings.general.incognitoMode.key)
 
     @Environment(\.dismiss) private var dismiss
@@ -59,7 +93,8 @@ struct FilterListSheetView: View {
                         filters: filters,
                         newSearch: $newSearch,
                         enabledFilters: $newEnabledFilters,
-                        savedSearches: $savedSearches
+                        savedSearches: $savedSearches,
+                        onRangeValidationChange: { hasInvalidRangeDraft = $0 }
                     )
                 }
             }
@@ -85,7 +120,7 @@ struct FilterListSheetView: View {
             }
             .onDisappear {
                 saveSavedSearches()
-                guard !discardChanges, newEnabledFilters != enabledFilters || newSearch != nil else { return }
+                guard !discardChanges, !hasInvalidRanges, newEnabledFilters != enabledFilters || newSearch != nil else { return }
                 if let newSearch {
                     search = newSearch
                 }
@@ -119,8 +154,10 @@ struct FilterListSheetView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button(NSLocalizedString("APPLY")) {
+                guard !hasInvalidRanges else { return }
                 dismiss()
             }
+            .disabled(hasInvalidRanges)
             .font(.body.weight(.medium))
         }
     }
@@ -132,6 +169,7 @@ struct FilterListSheetView: View {
 
         ToolbarItem(placement: .bottomBar) {
             Button(NSLocalizedString("RESET")) {
+                hasInvalidRangeDraft = false
                 newEnabledFilters = []
                 dismiss()
             }
@@ -144,6 +182,7 @@ struct FilterListSheetView: View {
                 Button(NSLocalizedString("SAVE")) {
                     promptSearchSave()
                 }
+                .disabled(hasInvalidRanges)
             }
         }
     }
@@ -155,6 +194,7 @@ struct FilterListSheetView: View {
         ToolbarItem(placement: .bottomBar) {
             HStack {
                 Button(NSLocalizedString("RESET")) {
+                    hasInvalidRangeDraft = false
                     newEnabledFilters = []
                     dismiss()
                 }
@@ -163,12 +203,14 @@ struct FilterListSheetView: View {
                     Button(NSLocalizedString("SAVE")) {
                         promptSearchSave()
                     }
+                    .disabled(hasInvalidRanges)
                 }
             }
         }
     }
 
     func promptSearchSave() {
+        guard !hasInvalidRanges else { return }
         var alertTextField: UITextField?
         UIApplication.shared.appDelegate?.presentAlert(
             title: NSLocalizedString("NAME_SAVED_SEARCH"),
@@ -176,6 +218,7 @@ struct FilterListSheetView: View {
             actions: [
                 UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel),
                 UIAlertAction(title: NSLocalizedString("OK"), style: .default) { _ in
+                    guard !hasInvalidRanges else { return }
                     guard let text = alertTextField?.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
                     guard !savedSearches.contains(where: { $0.name == text }) else {
                         showSaveErrorAlert = true
@@ -216,6 +259,7 @@ struct FilterListSheetView: View {
 private struct FilterListView: View {
     let filters: [AidokuRunner.Filter]
     let showTitles: Bool
+    let onRangeValidationChange: (Bool) -> Void
 
     @Binding var newSearch: String?
     @Binding var enabledFilters: [FilterValue]
@@ -231,7 +275,12 @@ private struct FilterListView: View {
     @State private var ascending: [String: Bool]
 
     @State private var search: [String: String] = [:]
-    @State private var hasError: [String: Bool] = [:]
+    private var hasInvalidRanges: Bool {
+        filters.contains { filter in
+            guard case let .range(min, max, _) = filter.value else { return false }
+            return !RangeFilterValidation(from: from[filter.id], to: to[filter.id], min: min, max: max).isValid
+        }
+    }
 
     @FocusState private var fieldFocused: String?
 
@@ -242,13 +291,15 @@ private struct FilterListView: View {
         showTitles: Bool = true,
         newSearch: Binding<String?>,
         enabledFilters: Binding<[FilterValue]>,
-        savedSearches: Binding<[SavedSearch]>
+        savedSearches: Binding<[SavedSearch]>,
+        onRangeValidationChange: @escaping (Bool) -> Void
     ) {
         self.filters = filters
         self.showTitles = showTitles
         self._newSearch = newSearch
         self._enabledFilters = enabledFilters
         self._savedSearches = savedSearches
+        self.onRangeValidationChange = onRangeValidationChange
 
         var text: [String: String] = [:]
         var from: [String: Float] = [:]
@@ -419,6 +470,8 @@ private struct FilterListView: View {
                 VStack(spacing: 0) {
                     ForEach(savedSearches, id: \.name) { savedSearch in
                         Button {
+                            guard !RangeFilterValidation.hasInvalidRanges(filters: filters, values: savedSearch.filters) else { return }
+                            onRangeValidationChange(false)
                             newSearch = savedSearch.search
                             enabledFilters = savedSearch.filters
                             dismiss()
@@ -503,8 +556,9 @@ private struct FilterListView: View {
     }
 
     private func rangeFilterView(filter: AidokuRunner.Filter, min: Float?, max: Float?, decimal: Bool) -> some View {
-        HStack {
-            TextFieldWrapper(hasError: hasError[filter.id + ".from", default: false]) {
+        let validation = RangeFilterValidation(from: from[filter.id], to: to[filter.id], min: min, max: max)
+        return HStack {
+            TextFieldWrapper(hasError: validation.fromError) {
                 let value = fromBinding(for: filter.id)
                 TextField(NSLocalizedString("RANGE_FROM"), value: value, format: .number)
                     .keyboardType(decimal ? .decimalPad : .numberPad)
@@ -514,7 +568,7 @@ private struct FilterListView: View {
                     }
                 }
             }
-            TextFieldWrapper(hasError: hasError[filter.id + ".to", default: false]) {
+            TextFieldWrapper(hasError: validation.toError) {
                 let value = toBinding(for: filter.id)
                 TextField(NSLocalizedString("RANGE_TO"), value: value, format: .number)
                     .keyboardType(decimal ? .decimalPad : .numberPad)
@@ -526,40 +580,6 @@ private struct FilterListView: View {
             }
         }
         .padding(.horizontal)
-        .onChange(of: from[filter.id]) { value in
-            let error = if let value {
-                if let min, value < min {
-                    true
-                } else if let toValue = to[filter.id], value > toValue {
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-            hasError[filter.id + ".from"] = error
-            if !error {
-                updateRangeFilter(id: filter.id)
-            }
-        }
-        .onChange(of: to[filter.id]) { value in
-            let error = if let value {
-                if let max, value > max {
-                    true
-                } else if let fromValue = from[filter.id], value < fromValue {
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-            hasError[filter.id + ".to"] = error
-            if !error {
-                updateRangeFilter(id: filter.id)
-            }
-        }
     }
 }
 
@@ -690,11 +710,13 @@ extension FilterListView {
     private func updateRangeFilter(id: String) {
         guard
             let filter = filters.first(where: { $0.id == id }),
-            case .range = filter.value
+            case let .range(min, max, _) = filter.value
         else { return }
 
+        onRangeValidationChange(hasInvalidRanges)
         let fromValue = from[id]
         let toValue = to[id]
+        guard RangeFilterValidation(from: fromValue, to: toValue, min: min, max: max).isValid else { return }
         let filterValue = FilterValue.range(id: id, from: fromValue, to: toValue)
 
         if let filterIndex = enabledFilters.firstIndex(where: { $0.id == id }) {
@@ -720,14 +742,20 @@ extension FilterListView {
     private func fromBinding(for id: String) -> Binding<Float?> {
         Binding(
             get: { from[id] },
-            set: { from[id] = $0 }
+            set: {
+                from[id] = $0
+                updateRangeFilter(id: id)
+            }
         )
     }
 
     private func toBinding(for id: String) -> Binding<Float?> {
         Binding(
             get: { to[id] },
-            set: { to[id] = $0 }
+            set: {
+                to[id] = $0
+                updateRangeFilter(id: id)
+            }
         )
     }
 

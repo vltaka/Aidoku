@@ -1540,25 +1540,14 @@ extension LibraryViewController {
         }
     }
 
-    private func mangaInfo(at path: IndexPath) -> MangaInfo {
-        let manga: [MangaInfo] = if path.section == 0 && !viewModel.pinnedManga.isEmpty {
-            viewModel.pinnedManga
-        } else {
-            viewModel.manga
-        }
-
-        return manga[path.row]
-    }
-
     func collectionView(
         _ collectionView: UICollectionView,
         contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
         guard let indexPath = indexPaths.first else { return nil }
-
-        let manga = mangaInfo(at: indexPath)
-        let mangaInfo = indexPaths.map(mangaInfo(at:))
+        let mangaInfo = indexPaths.compactMap { dataSource.itemIdentifier(for: $0) }
+        guard let manga = mangaInfo.first else { return nil }
 
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ -> UIMenu? in
             var actions: [UIMenuElement] = []
@@ -1856,8 +1845,8 @@ extension LibraryViewController {
     }
 
     @discardableResult
-    func removeFromCategory(mangaInfo: [MangaInfo]) -> Task<Void, Never>? {
-        guard let currentCategory = viewModel.currentCategory else { return nil }
+    func removeFromCategory(mangaInfo: [MangaInfo], category: String? = nil) -> Task<Void, Never>? {
+        guard let currentCategory = category ?? viewModel.currentCategory, !currentCategory.isEmpty else { return nil }
         let mangaCount = mangaInfo.count
         let actionName =
             mangaCount > 1
@@ -1871,12 +1860,12 @@ extension LibraryViewController {
 
         undoManager.registerUndo(withTarget: self) { target in
             target.undoManager.registerUndo(withTarget: target) { redoTarget in
-                redoTarget.removeFromCategory(mangaInfo: mangaInfo)
+                redoTarget.removeFromCategory(mangaInfo: mangaInfo, category: currentCategory)
             }
 
             Task {
                 for manga in mangaInfo {
-                    await target.viewModel.addToCurrentCategory(manga: manga)
+                    await CoreDataManager.shared.addCategoriesToManga(mangaId: manga.id, categories: [currentCategory])
                 }
 
                 NotificationCenter.default.post(name: .updateMangaCategories, object: nil)
@@ -1887,10 +1876,12 @@ extension LibraryViewController {
             guard let self else { return }
 
             for manga in mangaInfo {
-                await self.viewModel.removeFromCurrentCategory(manga: manga)
+                await CoreDataManager.shared.removeCategoriesFromManga(mangaId: manga.id, categories: [currentCategory])
             }
 
+            await self.viewModel.loadLibrary()
             self.updateDataSource()
+            NotificationCenter.default.post(name: .updateMangaCategories, object: nil)
         }
     }
 }

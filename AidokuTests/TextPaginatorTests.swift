@@ -35,6 +35,11 @@ import UIKit
         let pages = paginator.paginate(markdown: markdown, pageSize: pageSize)
 
         #expect(pages.count > 1)
+        #expect(pages.first?.range.location == 0)
+        let fullText = paginator.paginate(markdown: markdown, pageSize: .zero)
+            .map { $0.attributedContent.string }.joined()
+        #expect(pages.last.map { NSMaxRange($0.range) } == (fullText as NSString).length)
+        #expect(pages.map { $0.attributedContent.string }.joined() == fullText)
         for (index, page) in pages.enumerated() {
             #expect(page.id == index)
             #expect(page.range.length > 0)
@@ -78,14 +83,49 @@ import UIKit
     }
 
     @Test("A large page grows its look-ahead without losing text")
-    func largePageCanExceedTheInitialWindow() {
+    func largePageCanExceedTheInitialWindow() throws {
         let markdown = String(repeating: "Plain words fill a very large page. ", count: 1000)
         let pages = TextPaginator().paginate(markdown: markdown, pageSize: CGSize(width: 3000, height: 3000))
-        #expect(!pages.isEmpty)
-        #expect(pages[0].range.length > 8192)
+        let firstPage = try #require(pages.first)
+        #expect(firstPage.range.length > 8192)
         let rendered = TextPaginator().paginate(markdown: markdown, pageSize: .zero)
             .map { $0.attributedContent.string }.joined()
         #expect(pages.map { $0.attributedContent.string }.joined() == rendered)
+    }
+
+    @Test("Pagination does not truncate chapters above ten thousand pages")
+    func paginateMoreThanTenThousandPages() {
+        var config = PaginationConfig()
+        config.fontSize = 16
+        config.horizontalPadding = 0
+        config.verticalPadding = 0
+        config.paragraphSpacing = 100
+        let paginator = TextPaginator(config: config)
+        let markdown = String(repeating: "line\n", count: 10_005)
+
+        let pages = paginator.paginate(markdown: markdown, pageSize: CGSize(width: 120, height: 60))
+
+        #expect(pages.count > 10_000)
+        #expect(pages.first?.range.location == 0)
+        let renderedText = paginator.paginate(markdown: markdown, pageSize: .zero).first?.attributedContent.string ?? ""
+        #expect(pages.last.map { NSMaxRange($0.range) } == (renderedText as NSString).length)
+        #expect(pages.map { $0.attributedContent.string }.joined() == renderedText)
+    }
+
+    @Test("Markdown fallback matches rendered page text after markup is removed")
+    func markdownFallbackMatchesRenderedPages() throws {
+        let markdown = String(repeating: "# Heading\n\n**Bold** and [linked text](https://example.com) 👩🏽‍💻.\n\n", count: 100)
+        let paginator = TextPaginator()
+        let pages = paginator.paginate(markdown: markdown, pageSize: pageSize)
+        #expect(pages.count > 1)
+        for page in pages {
+            #expect(page.markdownContent == page.attributedContent.string)
+        }
+        let fullPage = paginator.paginate(markdown: markdown, pageSize: .zero)
+        #expect(fullPage.count == 1)
+        let completePage = try #require(fullPage.first)
+        #expect(completePage.markdownContent == completePage.attributedContent.string)
+        #expect(pages.map { $0.markdownContent }.joined() == completePage.markdownContent)
     }
 
     @Test("Empty markdown does not crash")

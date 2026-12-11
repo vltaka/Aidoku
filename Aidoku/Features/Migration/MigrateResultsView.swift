@@ -105,7 +105,7 @@ struct MigrateResultsView: View {
             Text(NSLocalizedString("MIGRATE_CONFIRM_TEXT"))
         }
         .task {
-            guard !didFirstLoad else { return }
+            guard !didFirstLoad || isLoading else { return }
             didFirstLoad = true
             await loadSourceNames()
             await startMatching()
@@ -115,7 +115,7 @@ struct MigrateResultsView: View {
 
 extension MigrateResultsView {
     func remove(manga: AidokuRunner.Manga) {
-        selectedSeries.removeAll { $0.key == manga.key }
+        selectedSeries.removeAll { $0.identifier == manga.identifier }
         let key = manga.identifier
         newChapters.removeValue(forKey: key)
         migratedManga.removeValue(forKey: key)
@@ -144,7 +144,10 @@ extension MigrateResultsView {
     }
 
     func startMatching() async {
-        selectedSeries.forEach {
+        let series = selectedSeries.filter {
+            migratedManga[$0.identifier, default: nil] == nil && states[$0.identifier] != .failed
+        }
+        series.forEach {
             states[$0.identifier] = .running
         }
 
@@ -154,6 +157,7 @@ extension MigrateResultsView {
         nonisolated func search(for manga: AidokuRunner.Manga) async -> (MangaIdentifier, AidokuRunner.Manga?) {
             // check sources until a manga is found
             for source in targetSources {
+                guard !Task.isCancelled else { return (manga.identifier, nil) }
                 let search = try? await source.getSearchMangaList(query: manga.title, page: 1, filters: [])
                 if let newManga = search?.entries.first {
                     return (manga.identifier, newManga)
@@ -164,9 +168,11 @@ extension MigrateResultsView {
         }
 
         await withTaskGroup(of: (MangaIdentifier, AidokuRunner.Manga?).self) { group in
-            // add the initial tasks to the group
-            for i in 0..<min(selectedSeries.count, maxConcurrentTasks) {
-                let manga = selectedSeries[i]
+            // Schedule from a snapshot: removing a visible result must not shift
+            // the indexes and skip a later series.
+            for i in 0..<min(series.count, maxConcurrentTasks) {
+                guard !Task.isCancelled else { break }
+                let manga = series[i]
                 group.addTask {
                     await search(for: manga)
                 }
@@ -174,17 +180,22 @@ extension MigrateResultsView {
 
             var index = maxConcurrentTasks
             while let (key, result) = await group.next() {
-                if index < selectedSeries.count {
-                    // once a task completes, we can start a new one if there are still series left
-                    let manga = selectedSeries[index]
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+                if index < series.count {
+                    let manga = series[index]
                     group.addTask {
                         await search(for: manga)
                     }
                     index += 1
                 }
 
-                // handle result
                 await MainActor.run {
+                    guard selectedSeries.contains(where: { $0.identifier == key }),
+                          migratedManga[key, default: nil] == nil
+                    else { return }
                     if let result {
                         withAnimation {
                             migratedManga[key] = result
@@ -197,6 +208,7 @@ extension MigrateResultsView {
             }
         }
 
+        guard !Task.isCancelled else { return }
         withAnimation {
             isLoading = false
         }

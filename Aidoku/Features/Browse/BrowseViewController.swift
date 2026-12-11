@@ -98,11 +98,11 @@ class BrowseViewController: BaseTableViewController {
                 await viewModel.loadExternalSources()
                 viewModel.loadUpdates()
                 updateDataSource()
-            }
 
-            if viewModel.hasLegacySourceList && !AppSettings.flags.showedLegacySourceListNotice.get() {
-                showLegacySourceListNotice()
-                AppSettings.flags.showedLegacySourceListNotice.set(true)
+                if viewModel.hasLegacySourceList && !AppSettings.flags.showedLegacySourceListNotice.get() {
+                    showLegacySourceListNotice()
+                    AppSettings.flags.showedLegacySourceListNotice.set(true)
+                }
             }
         }
     }
@@ -145,8 +145,9 @@ class BrowseViewController: BaseTableViewController {
         super.viewDidLoad()
         dataSource.onReorder = { [weak self] snapshot in
             guard let self = self else { return }
+            guard snapshot.indexOfSection(.pinned) != nil else { return }
             let sourceList = snapshot.itemIdentifiers(inSection: .pinned).map { $0.info.sourceId }
-            AppSettings.browse.pinnedList.set(sourceList)
+            self.viewModel.reorderPinnedSources(sourceList)
 
             if sourceList.isEmpty { self.stopEditing() }
             Task { @MainActor in
@@ -189,7 +190,8 @@ extension BrowseViewController {
         func commit() {
             Task {
                 for key in sourceKeys {
-                    await SourceManager.shared.remove(sourceKey: key, skipUpdateNotification: true)
+                    // Removal also publishes SourceStore and notifies global search.
+                    await SourceManager.shared.remove(sourceKey: key)
                 }
                 await self.viewModel.loadInstalledSources()
                 await self.viewModel.loadPinnedSources()
@@ -345,6 +347,18 @@ extension BrowseViewController {
         tableView.deselectRow(at: indexPath, animated: true)
     }
 
+    func tableView(
+        _ tableView: UITableView,
+        targetIndexPathForMoveFromRowAt sourceIndexPath: IndexPath,
+        toProposedIndexPath proposedDestinationIndexPath: IndexPath
+    ) -> IndexPath {
+        guard dataSource.sectionIdentifier(for: sourceIndexPath.section) == .pinned,
+              dataSource.sectionIdentifier(for: proposedDestinationIndexPath.section) == .pinned else {
+            return sourceIndexPath
+        }
+        return proposedDestinationIndexPath
+    }
+
     func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
         if isEditing {
             updateToolbar()
@@ -485,16 +499,18 @@ extension BrowseViewController {
         // Move a selected source row from pinned section to a destination index.
         override func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
             guard
+                sectionIdentifier(for: sourceIndexPath.section) == .pinned,
+                sectionIdentifier(for: destinationIndexPath.section) == .pinned,
                 let sourceItem = itemIdentifier(for: sourceIndexPath),
+                sourceItem.section == .pinned,
+                let destinationItem = itemIdentifier(for: destinationIndexPath),
+                destinationItem.section == .pinned,
                 sourceIndexPath != destinationIndexPath
             else { return }
-
-            let destinationItem = itemIdentifier(for: destinationIndexPath)
 
             var snapshot = self.snapshot()
 
             if
-                let destinationItem = destinationItem,
                 let sourceIndex = snapshot.indexOfItem(sourceItem),
                 let destinationIndex = snapshot.indexOfItem(destinationItem)
             {
@@ -598,7 +614,8 @@ extension BrowseViewController {
     func updateExternalSources() {
         var snapshot = dataSource.snapshot()
 
-        snapshot.deleteSections([.updates, .external])
+        let sectionsToDelete = [Section.updates, .external].filter { snapshot.indexOfSection($0) != nil }
+        snapshot.deleteSections(sectionsToDelete)
         if !viewModel.updatesSources.isEmpty {
             if snapshot.indexOfSection(.pinned) != nil {
                 snapshot.insertSections([.updates], beforeSection: .pinned)
@@ -712,16 +729,20 @@ extension BrowseViewController {
 
 extension BrowseViewController: @MainActor SourceCellDelegate {
     func getButtonPressed(cell: SourceTableViewCell) {
+        guard cell.getButton.buttonState != .downloading else { return }
         guard
-            let externalInfo = cell.info?.externalInfo,
+            let info = cell.info,
+            let externalInfo = info.externalInfo,
             let url = externalInfo.fileURL
         else {
             cell.getButton.buttonState = .fail
             return
         }
+        let sourceID = info.sourceId
         cell.getButton.buttonState = .downloading
         Task {
             let installedSource = await SourceManager.shared.importSource(from: url)
+            guard cell.info?.sourceId == sourceID else { return }
             cell.getButton.buttonState = installedSource == nil ? .fail : .get
         }
     }
