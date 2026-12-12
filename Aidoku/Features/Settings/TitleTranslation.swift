@@ -606,16 +606,8 @@ final class SystemTranslationBridge: ObservableObject {
     /// pick a language whenever detection fails, so a pinned language
     /// is what stops the repeated prompts.
     static func configuredSourceLanguage() -> Locale.Language? {
-        switch UserDefaults.standard.string(forKey: TitleTranslationKeys.sourceLanguage) ?? "auto" {
-            case "ja":
-                return Locale.Language(identifier: "ja")
-            case "en":
-                return Locale.Language(identifier: "en")
-            case "ko":
-                return Locale.Language(identifier: "ko")
-            default:
-                return nil
-        }
+        guard let code = AutoTitleTranslator.configuredSourceCode() else { return nil }
+        return Locale.Language(identifier: code)
     }
 
     /// The source language the live configuration was created with.
@@ -956,7 +948,8 @@ enum SystemTitleTranslator {
     static func translate(_ text: String, id: String, allowSharedFallback: Bool) async -> String? {
         let body = AutoTitleTranslator.titleBody(for: text)
         if
-            let code = AutoTitleTranslator.classifyLanguage(for: text),
+            let code = AutoTitleTranslator.configuredSourceCode()
+                ?? AutoTitleTranslator.classifyLanguage(for: text),
             let bridge = SystemBatchTranslation.bridge(for: code)
         {
             let translatedBody = await bridge.translate(id: id, text: body)
@@ -1336,17 +1329,35 @@ enum AutoTitleTranslator {
         return title.replacingCharacters(in: range, with: translatedBody)
     }
 
-    /// The language a title should be translated from: the title
-    /// body's script first (kana / hangul / latin settle it), then
-    /// the system language recognizer for what the script cannot
-    /// settle — a kanji-only body can be Japanese or Chinese, and
-    /// the recognizer tells them apart far more often than not.
+    /// An explicitly selected source language is a stronger signal than
+    /// character-based detection. This matters for romanized Japanese:
+    /// Latin characters describe the writing system, not the language.
+    static func configuredSourceCode() -> String? {
+        guard let code = UserDefaults.standard.string(forKey: TitleTranslationKeys.sourceLanguage) else {
+            return nil
+        }
+        switch code {
+            case "ja", "en", "ko":
+                return code
+            default:
+                return nil
+        }
+    }
+
+    /// The language a title should be translated from: decisive scripts
+    /// first (kana / hangul), then the system language recognizer for
+    /// titles without Latin text. Latin-only titles are deliberately left
+    /// unresolved in automatic mode: romanized Japanese and English use the
+    /// same writing system, so guessing would send them to the wrong session.
+    /// An explicit source-language setting (or the manual framework picker)
+    /// handles those titles without losing context.
     /// nil when neither can tell.
     static func classifyLanguage(for title: String) -> String? {
         let body = titleBody(for: title)
         if let code = scriptLanguage(for: body) {
             return code
         }
+        guard !containsLatinText(body) else { return nil }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(body)
         let dominant = recognizer.dominantLanguage
@@ -1362,23 +1373,31 @@ enum AutoTitleTranslator {
         return nil
     }
 
-    /// The language a title's own characters point to, or nil when
-    /// the script gives nothing away (pure kanji / symbols / digits).
+    static func containsLatinText(_ title: String) -> Bool {
+        title.unicodeScalars.contains { scalar in
+            switch scalar.value {
+                case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F:
+                    return true
+                default:
+                    return false
+            }
+        }
+    }
+
+    /// The language a title's own characters point to, or nil when the
+    /// script gives nothing away (Latin, pure kanji / symbols / digits).
     static func scriptLanguage(for title: String) -> String? {
-        var hasLatin = false
         for scalar in title.unicodeScalars {
             switch scalar.value {
                 case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
                     return "ja" // hiragana / katakana settle it
                 case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
                     return "ko" // hangul settles it
-                case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F:
-                    hasLatin = true
                 default:
                     break
             }
         }
-        return hasLatin ? "en" : nil
+        return nil
     }
 }
 

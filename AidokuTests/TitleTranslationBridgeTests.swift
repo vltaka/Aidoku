@@ -6,6 +6,15 @@ import Testing
 @MainActor
 struct TitleTranslationBridgeTests {
     @Test
+    func latinCharactersDoNotProveEnglish() {
+        #expect(AutoTitleTranslator.scriptLanguage(for: "Boku no Hero") == nil)
+        #expect(AutoTitleTranslator.classifyLanguage(for: "Boku no Hero") == nil)
+        #expect(AutoTitleTranslator.containsLatinText("Boku no Hero"))
+        #expect(AutoTitleTranslator.scriptLanguage(for: "こんにちは") == "ja")
+        #expect(AutoTitleTranslator.scriptLanguage(for: "안녕하세요") == "ko")
+    }
+
+    @Test
     func sharedBridgeQueuesConcurrentRequestsAndResumesEachResult() async {
         let bridge = SystemTranslationBridge()
         let probe = SerialTranslationProbe()

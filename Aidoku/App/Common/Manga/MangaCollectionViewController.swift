@@ -424,9 +424,7 @@ extension MangaCollectionViewController {
     func refreshTranslatedTitles(changedKeys: Set<String>?) {
         guard let changedKeys, !changedKeys.isEmpty else {
             collectionView.reloadData()
-            if collectionView.collectionViewLayout is MangaWaterfallLayout {
-                collectionView.collectionViewLayout.invalidateLayout()
-            }
+            scheduleWaterfallRelayout()
             return
         }
         let inSnapshot = Set(dataSource.snapshot().itemIdentifiers)
@@ -438,9 +436,7 @@ extension MangaCollectionViewController {
         var snapshot = dataSource.snapshot()
         snapshot.reloadItems(affected)
         dataSource.apply(snapshot, animatingDifferences: false)
-        if collectionView.collectionViewLayout is MangaWaterfallLayout {
-            collectionView.collectionViewLayout.invalidateLayout()
-        }
+        scheduleWaterfallRelayout()
     }
 
     func clearEntries() {
