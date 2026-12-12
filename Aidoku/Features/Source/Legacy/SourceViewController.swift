@@ -122,6 +122,7 @@ class SourceViewController: OldMangaCollectionViewController {
     }
 
     override func observe() {
+        super.observe()
         // refresh when languages change
         addObserver(forName: "\(source.id).languages") { [weak self] _ in
             guard let self = self else { return }

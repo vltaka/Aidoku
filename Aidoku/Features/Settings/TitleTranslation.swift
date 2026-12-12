@@ -10,6 +10,7 @@
 //
 
 import AidokuRunner
+import Foundation
 import NaturalLanguage
 import SwiftUI
 import Translation
@@ -21,7 +22,7 @@ enum TitleTranslationKeys {
     static let customBaseUrl = "Translation.customBaseUrl"
     static let customApiKey = "Translation.customApiKey"
     static let customModel = "Translation.customModel"
-    static let sourceLanguage = "Translation.sourceLanguage" // auto | ja | en | ko
+    static let sourceLanguage = "Translation.sourceLanguage" // auto | ja | en | ko | zh-Hant
     static let autoTranslate = "Translation.autoTranslate" // bool
     /// Per-source auto-translate overrides, set from a source page's
     /// own menu: sourceKey -> bool. A source with an override follows
@@ -544,7 +545,7 @@ enum TitleTranslator {
             "messages": [
                 [
                     "role": "system",
-                    "content": "你是一名翻译。把用户给出的漫画标题翻译成简体中文。只输出译文本身，不要解释，不要加引号。"
+                    "content": "你是一名漫画标题翻译。标题可能混有日语、韩语、英语和繁体中文；逐段判断并翻译这些语言，统一译成简体中文。保留标题中的其他语言、专有名词、数字、标点和原有顺序。只输出译文，不要解释或加引号。"
                 ],
                 ["role": "user", "content": text]
             ]
@@ -564,8 +565,17 @@ enum TitleTranslator {
             return nil
         }
         let result = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let refusalMarkers = ["抱歉", "无法翻译", "不能翻译", "I cannot", "I can't", "I'm sorry", "As an AI"]
-        guard !result.isEmpty, !refusalMarkers.contains(where: { result.contains($0) }) else {
+        let refusalPrefixes = [
+            "抱歉，我无法翻译",
+            "抱歉，我不能翻译",
+            "无法翻译该标题",
+            "I cannot translate",
+            "I can't translate",
+            "As an AI"
+        ]
+        guard !result.isEmpty, !refusalPrefixes.contains(where: {
+            result.range(of: $0, options: [.anchored, .caseInsensitive]) != nil
+        }) else {
             return nil
         }
         return result
@@ -921,6 +931,7 @@ enum SystemBatchTranslation {
     static let japanese = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ja"))
     static let english = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "en"))
     static let korean = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ko"))
+    static let traditionalChinese = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "zh-Hant"))
 
     static func bridge(for code: String) -> SystemBatchTranslationBridge? {
         switch code {
@@ -930,34 +941,65 @@ enum SystemBatchTranslation {
                 return english
             case "ko":
                 return korean
+            case "zh-Hant":
+                return traditionalChinese
             default:
                 return nil
         }
     }
 }
 
-/// Translation of one title through the pinned per-language batch
-/// sessions, shared by the manual path and the auto pump. The
-/// session receives the title BODY (bracketed tags stripped): a
-/// session pinned to one language hands a mixed-language string
-/// straight back, while the body alone translates — and the
-/// translated body is spliced back between the untouched tags, so
-/// the result is still the complete title.
+/// System translation splits the title body into recognized language runs
+/// and sends each run through its matching session; Traditional Chinese is
+/// converted locally when possible. Leading and trailing credits in brackets
+/// stay outside the translated body.
 @available(iOS 18.0, *)
 enum SystemTitleTranslator {
     static func translate(_ text: String, id: String, allowSharedFallback: Bool) async -> String? {
         let body = AutoTitleTranslator.titleBody(for: text)
-        if
-            let code = AutoTitleTranslator.configuredSourceCode()
-                ?? AutoTitleTranslator.classifyLanguage(for: text),
-            let bridge = SystemBatchTranslation.bridge(for: code)
-        {
-            let translatedBody = await bridge.translate(id: id, text: body)
-            if let translatedBody, translatedBody != body {
-                let spliced = AutoTitleTranslator.replacingBody(in: text, with: translatedBody)
-                if spliced != text {
-                    return spliced
+        let segments: [AutoTitleTranslator.LanguageSegment]
+        if let override = AutoTitleTranslator.configuredSourceCode() {
+            segments = [AutoTitleTranslator.LanguageSegment(language: override, text: body)]
+        } else {
+            segments = AutoTitleTranslator.languageSegments(for: body)
+        }
+
+        var translatedBody = ""
+        var changed = false
+        for (index, segment) in segments.enumerated() {
+            guard let code = segment.language else {
+                translatedBody += segment.text
+                continue
+            }
+            let translated: String?
+            if code == "zh-Hant" {
+                let converted = segment.text.applyingTransform(
+                    StringTransform("Traditional-Simplified"),
+                    reverse: false
+                )
+                if let converted, converted != segment.text {
+                    translated = converted
+                } else if let bridge = SystemBatchTranslation.bridge(for: code) {
+                    translated = await bridge.translate(id: "\(id)-segment-\(index)", text: segment.text)
+                } else {
+                    translated = converted
                 }
+            } else if let bridge = SystemBatchTranslation.bridge(for: code) {
+                translated = await bridge.translate(id: "\(id)-segment-\(index)", text: segment.text)
+            } else {
+                translated = nil
+            }
+            if let translated, translated != segment.text {
+                translatedBody += translated
+                changed = true
+            } else {
+                translatedBody += segment.text
+            }
+        }
+        if changed {
+            let spliced = AutoTitleTranslator.replacingBody(in: text, with: translatedBody)
+            if spliced != text {
+                return spliced
             }
         }
         // The pinned session could not place the text (or was never
@@ -987,7 +1029,7 @@ struct SystemBatchTranslationHost: View {
     }
 }
 
-/// The three batch hosts, mounted once at the app root next to the
+/// The four batch hosts, mounted once at the app root next to the
 /// manual host so auto-translation works from anywhere.
 @available(iOS 18.0, *)
 struct SystemBatchTranslationHosts: View {
@@ -996,6 +1038,7 @@ struct SystemBatchTranslationHosts: View {
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.japanese)
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.english)
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.korean)
+            SystemBatchTranslationHost(bridge: SystemBatchTranslation.traditionalChinese)
         }
     }
 }
@@ -1069,6 +1112,7 @@ enum LanguageDownloads {
     static let japanese = LanguageDownloadBridge(sourceCode: "ja")
     static let english = LanguageDownloadBridge(sourceCode: "en")
     static let korean = LanguageDownloadBridge(sourceCode: "ko")
+    static let traditionalChinese = LanguageDownloadBridge(sourceCode: "zh-Hant")
 
     static func bridge(for code: String) -> LanguageDownloadBridge? {
         switch code {
@@ -1078,6 +1122,8 @@ enum LanguageDownloads {
                 return english
             case "ko":
                 return korean
+            case "zh-Hant":
+                return traditionalChinese
             default:
                 return nil
         }
@@ -1104,21 +1150,16 @@ struct LanguageDownloadHosts: View {
             LanguageDownloadHost(bridge: LanguageDownloads.japanese)
             LanguageDownloadHost(bridge: LanguageDownloads.english)
             LanguageDownloadHost(bridge: LanguageDownloads.korean)
+            LanguageDownloadHost(bridge: LanguageDownloads.traditionalChinese)
         }
     }
 }
 
 /// Automatic title translation, fed by the home components when the
 /// setting is on. Titles are classified by their body (see
-/// `classifyLanguage`) and routed to that language's session — the
-/// same classification the manual path uses, so anything a badge tap
-/// can translate is fair game here too. Only a title neither the
-/// script nor the language recognizer can place is left alone (the
-/// batch sessions need a fixed language, and guessing could prompt
-/// the user mid-scroll). Nothing here can stall: the system path
-/// batches with a per-batch timeout, the API path runs at most
-/// three requests at a time, and a title that fails is not retried
-/// until the next launch.
+/// `classifyLanguage`) and routed to that language's session. Unsupported
+/// or ambiguous titles are left unchanged, while failed attempts become
+/// eligible for retry when their page is enqueued again.
 enum AutoTitleTranslator {
     /// The queued generation lets a fresh request replace a stale queued
     /// entry after clear-all without letting the old entry become eligible
@@ -1192,10 +1233,27 @@ enum AutoTitleTranslator {
             guard !wave.isEmpty else { break }
             let engine = UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
             if engine == "system" {
-                guard #available(iOS 18.0, *) else { break }
+                guard #available(iOS 18.0, *) else {
+                    for item in wave {
+                        let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
+                        if queued[key] == generation {
+                            queued.removeValue(forKey: key)
+                        }
+                    }
+                    break
+                }
                 await translateSystemWave(wave, store: store, generation: generation)
             } else {
                 await translateApiWave(wave, generation: generation)
+            }
+            // Do not poison the session's queue after a failed attempt.
+            // Successful keys are already protected by the stored result;
+            // failed keys become eligible when the page enqueues them again.
+            for item in wave {
+                let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
+                if store.translations[key] == nil, queued[key] == generation {
+                    queued.removeValue(forKey: key)
+                }
             }
         }
         pumpRunning = false
@@ -1286,91 +1344,243 @@ enum AutoTitleTranslator {
         }
     }
 
-    /// The title with its bracketed tags removed. The tags (square
-    /// brackets, half- or full-width) are group / translator credits
-    /// that frame the actual title, often in a different language
-    /// than the title itself — a Chinese credit tag in front of an
-    /// English title must not sway language detection, so detection
-    /// judges this body alone. The system sessions receive the body
-    /// alone too (see SystemTitleTranslator); the API engines
-    /// receive the full title.
+    /// The title body without leading or trailing bracketed credits.
+    /// Brackets inside the actual title remain part of the body so the
+    /// original range can be replaced exactly after translation.
     static func titleBody(for title: String) -> String {
-        var body = ""
-        var depth = 0
-        for character in title {
-            if character == "[" || character == "【" {
-                depth += 1
-            } else if character == "]" || character == "】" {
-                if depth > 0 {
-                    depth -= 1
-                }
-            } else if depth == 0 {
-                body.append(character)
-            }
-        }
-        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? title : trimmed
+        let range = titleBodyRange(in: title)
+        return String(title[range])
     }
 
-    /// The full title with its body replaced by the translated
-    /// body, tags untouched. In the shapes these titles come in,
-    /// the body is one contiguous run and is found verbatim in the
-    /// original; when it cannot be located (tags interleaved
-    /// through the title), the original is returned unchanged and
-    /// the caller treats the translation as not done.
+    private static func titleBodyRange(in title: String) -> Range<String.Index> {
+        var start = title.startIndex
+        var end = title.endIndex
+
+        while start < end {
+            while start < end, title[start].isWhitespace {
+                start = title.index(after: start)
+            }
+            guard start < end, let close = matchingClose(in: title, openingAt: start), close < end else { break }
+            start = title.index(after: close)
+        }
+
+        while start < end {
+            while end > start, title[title.index(before: end)].isWhitespace {
+                end = title.index(before: end)
+            }
+            guard end > start, let open = matchingOpen(in: title, closingBefore: end), open >= start else { break }
+            end = open
+        }
+
+        while start < end, title[start].isWhitespace {
+            start = title.index(after: start)
+        }
+        while end > start, title[title.index(before: end)].isWhitespace {
+            end = title.index(before: end)
+        }
+        return start < end ? start..<end : title.startIndex..<title.endIndex
+    }
+
+    private static func matchingClose(in title: String, openingAt opening: String.Index) -> String.Index? {
+        let first = title[opening]
+        guard first == "[" || first == "【" else { return nil }
+        var stack: [Character] = []
+        var index = opening
+        while index < title.endIndex {
+            let character = title[index]
+            if character == "[" {
+                stack.append("]")
+            } else if character == "【" {
+                stack.append("】")
+            } else if character == "]" || character == "】" {
+                guard stack.last == character else { return nil }
+                stack.removeLast()
+                if stack.isEmpty { return index }
+            }
+            index = title.index(after: index)
+        }
+        return nil
+    }
+
+    private static func matchingOpen(in title: String, closingBefore end: String.Index) -> String.Index? {
+        guard end > title.startIndex else { return nil }
+        let closing = title[title.index(before: end)]
+        guard closing == "]" || closing == "】" else { return nil }
+        let expectedOpening: Character = closing == "]" ? "[" : "【"
+        var depth = 0
+        var index = end
+        while index > title.startIndex {
+            index = title.index(before: index)
+            let character = title[index]
+            if character == closing {
+                depth += 1
+            } else if character == expectedOpening {
+                depth -= 1
+                if depth == 0 { return index }
+            }
+        }
+        return nil
+    }
+
+    /// Replace the saved body range directly; searching for a body after
+    /// deleting interior tags could fail even when translation succeeded.
     static func replacingBody(in title: String, with translatedBody: String) -> String {
-        let body = titleBody(for: title)
-        if body == title {
-            return translatedBody
-        }
-        guard let range = title.range(of: body) else {
-            return title
-        }
+        let range = titleBodyRange(in: title)
         return title.replacingCharacters(in: range, with: translatedBody)
     }
 
-    /// An explicitly selected source language is a stronger signal than
-    /// character-based detection. This matters for romanized Japanese:
-    /// Latin characters describe the writing system, not the language.
+    /// A manually selected source language is an override. Language
+    /// recognition is used when the source-language setting is automatic.
     static func configuredSourceCode() -> String? {
         guard let code = UserDefaults.standard.string(forKey: TitleTranslationKeys.sourceLanguage) else {
             return nil
         }
         switch code {
-            case "ja", "en", "ko":
+            case "ja", "en", "ko", "zh-Hant":
                 return code
             default:
                 return nil
         }
     }
 
-    /// The language a title should be translated from: decisive scripts
-    /// first (kana / hangul), then the system language recognizer for
-    /// titles without Latin text. Latin-only titles are deliberately left
-    /// unresolved in automatic mode: romanized Japanese and English use the
-    /// same writing system, so guessing would send them to the wrong session.
-    /// An explicit source-language setting (or the manual framework picker)
-    /// handles those titles without losing context.
-    /// nil when neither can tell.
+    struct LanguageSegment {
+        let language: String?
+        var text: String
+    }
+
+    private enum CharacterScript: Equatable {
+        case japanese
+        case korean
+        case han
+        case latin
+        case other
+        case neutral
+    }
+
+    /// Split mixed titles into script runs, then classify Latin words and
+    /// Han characters using the whole-title language as context.
+    static func languageSegments(for title: String) -> [LanguageSegment] {
+        let wholeLanguage = classifyLanguage(for: title)
+        let characters = Array(title)
+        var runs: [(script: CharacterScript, text: String)] = []
+        for character in characters {
+            let script = characterScript(character)
+            if script == .neutral, let last = runs.indices.last {
+                runs[last].text.append(character)
+            } else if let last = runs.indices.last, runs[last].script == script {
+                runs[last].text.append(character)
+            } else {
+                runs.append((script, String(character)))
+            }
+        }
+
+        var result: [LanguageSegment] = []
+        var leadingNeutral = ""
+        for run in runs {
+            let language: String?
+            switch run.script {
+                case .japanese:
+                    language = "ja"
+                case .korean:
+                    language = "ko"
+                case .han:
+                    if wholeLanguage == "ja" || wholeLanguage == "ko" {
+                        language = wholeLanguage
+                    } else if wholeLanguage == "zh-Hant" {
+                        language = "zh-Hant"
+                    } else if
+                        let converted = run.text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false),
+                        converted != run.text
+                    {
+                        language = "zh-Hant"
+                    } else {
+                        language = nil
+                    }
+                case .latin:
+                    let detected = classifyLanguage(for: run.text)
+                    language = detected == "en" ? "en" : nil
+                case .other, .neutral:
+                    language = nil
+            }
+
+            guard let language else {
+                if run.script == .neutral {
+                    if result.isEmpty {
+                        leadingNeutral += run.text
+                    } else {
+                        result[result.count - 1].text += run.text
+                    }
+                } else {
+                    if !leadingNeutral.isEmpty {
+                        result.append(LanguageSegment(language: nil, text: leadingNeutral))
+                        leadingNeutral = ""
+                    }
+                    result.append(LanguageSegment(language: nil, text: run.text))
+                }
+                continue
+            }
+
+            if result.isEmpty, !leadingNeutral.isEmpty {
+                result.append(LanguageSegment(language: language, text: leadingNeutral + run.text))
+                leadingNeutral = ""
+            } else if let last = result.indices.last, result[last].language == language {
+                result[last].text += run.text
+            } else {
+                result.append(LanguageSegment(language: language, text: run.text))
+            }
+        }
+
+        if !leadingNeutral.isEmpty {
+            result.append(LanguageSegment(language: nil, text: leadingNeutral))
+        }
+        return result.isEmpty ? [LanguageSegment(language: nil, text: title)] : result
+    }
+
+    private static func characterScript(_ character: Character) -> CharacterScript {
+        for scalar in character.unicodeScalars {
+            switch scalar.value {
+                case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
+                    return .japanese
+                case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
+                    return .korean
+                case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x2EBEF:
+                    return .han
+                case 0x0041...0x005A, 0x0061...0x007A, 0x00C0...0x024F:
+                    return .latin
+                default:
+                    continue
+            }
+        }
+        return character.isLetter || character.isNumber ? .other : .neutral
+    }
+
+    /// Kana and Hangul are decisive script clues. Latin and Han-only titles
+    /// use NaturalLanguage only when it is confident enough; uncertain
+    /// romanized titles remain unresolved unless the user chose a source
+    /// language explicitly.
     static func classifyLanguage(for title: String) -> String? {
         let body = titleBody(for: title)
         if let code = scriptLanguage(for: body) {
             return code
         }
-        guard !containsLatinText(body) else { return nil }
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(body)
-        let dominant = recognizer.dominantLanguage
-        if dominant == .japanese {
-            return "ja"
+        guard let language = recognizer.dominantLanguage else { return nil }
+        let confidence = recognizer.languageHypotheses(withMaximum: 2)[language] ?? 0
+        let minimumConfidence = language == .english ? 0.7 : 0.6
+        guard confidence >= minimumConfidence else { return nil }
+        switch language {
+            case .japanese:
+                return "ja"
+            case .english:
+                return "en"
+            case .korean:
+                return "ko"
+            case .traditionalChinese:
+                return "zh-Hant"
+            default:
+                return nil
         }
-        if dominant == .english {
-            return "en"
-        }
-        if dominant == .korean {
-            return "ko"
-        }
-        return nil
     }
 
     static func containsLatinText(_ title: String) -> Bool {
@@ -1387,17 +1597,23 @@ enum AutoTitleTranslator {
     /// The language a title's own characters point to, or nil when the
     /// script gives nothing away (Latin, pure kanji / symbols / digits).
     static func scriptLanguage(for title: String) -> String? {
+        var japaneseMarks = 0
+        var koreanMarks = 0
         for scalar in title.unicodeScalars {
             switch scalar.value {
                 case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
-                    return "ja" // hiragana / katakana settle it
+                    japaneseMarks += 1 // hiragana / katakana
                 case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
-                    return "ko" // hangul settles it
+                    koreanMarks += 1 // hangul
                 default:
                     break
             }
         }
-        return nil
+        guard japaneseMarks > 0 || koreanMarks > 0 else { return nil }
+        if japaneseMarks == koreanMarks {
+            return nil // let the language model resolve a mixed-script tie
+        }
+        return japaneseMarks > koreanMarks ? "ja" : "ko"
     }
 }
 
@@ -1670,14 +1886,17 @@ struct TitleTranslationSettingsView: View {
     private static let downloadableLanguages: [DownloadableLanguage] = [
         DownloadableLanguage(code: "ja", name: "日语"),
         DownloadableLanguage(code: "en", name: "英语"),
-        DownloadableLanguage(code: "ko", name: "韩语")
+        DownloadableLanguage(code: "ko", name: "韩语"),
+        DownloadableLanguage(code: "zh-Hant", name: "繁体中文")
     ]
 
     var body: some View {
         List {
             Section {
                 Picker("翻译引擎", selection: $engine) {
-                    Text("系统自带").tag("system")
+                    if #available(iOS 18.0, *) {
+                        Text("系统自带").tag("system")
+                    }
                     Text("不用 key").tag("keyless")
                     Text("自己填 API").tag("custom")
                 }
@@ -1696,6 +1915,7 @@ struct TitleTranslationSettingsView: View {
                         Text("日语").tag("ja")
                         Text("英语").tag("en")
                         Text("韩语").tag("ko")
+                        Text("繁体中文").tag("zh-Hant")
                     }
                 }
             } footer: {
@@ -1748,7 +1968,7 @@ struct TitleTranslationSettingsView: View {
                         TitleTranslationStore.shared.autoTranslateSettingChanged(isOn: newValue)
                     }
             } footer: {
-                Text("打开后，列表里的标题会自动翻译：按标题主体判断语言（方括号里的标签不算），带假名按日语、带韩文按韩语、英文字母按英语，纯汉字等看不出文字的再用系统识别判断。翻不动的保留原文，不会卡住。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
+                Text("打开后，列表里的标题会自动翻译：自动识别日语、韩语、英语和繁体中文；汉字等无法单独判断的内容会结合标题文字识别。需要系统翻译时，请先下载对应语言包。无法识别或引擎失败的标题会保留原文，可重新进入列表后再试。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
             }
 
             if engine == "custom" {
@@ -1788,6 +2008,9 @@ struct TitleTranslationSettingsView: View {
             await loadLanguageStatuses()
         }
         .onAppear {
+            if #unavailable(iOS 18.0), engine == "system" {
+                engine = "keyless"
+            }
             // coming back to this page (the download may have finished
             // while the user was elsewhere in settings, or the app was
             // relaunched mid-download) re-checks the real statuses
