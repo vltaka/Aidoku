@@ -811,6 +811,7 @@ extension NewSourceViewController {
 // MARK: UISearchBarDelegate
 extension NewSourceViewController: UISearchBarDelegate {
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        guard searchBar.searchTextField.markedTextRange == nil else { return }
         searchViewController.searchBar(searchBar, textDidChange: searchText)
         self.searchText = searchText
     }

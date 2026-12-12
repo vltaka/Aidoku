@@ -170,6 +170,7 @@ extension SourceSearchViewController {
 // MARK: UISearchBarDelegate
 extension SourceSearchViewController {
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        guard searchBar.searchTextField.markedTextRange == nil else { return }
         self.searchText = searchText
         viewModel.loadManga(
             searchText: searchText,
@@ -179,6 +180,7 @@ extension SourceSearchViewController {
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        guard searchBar.searchTextField.markedTextRange == nil else { return }
         viewModel.loadManga(
             searchText: searchText,
             filters: enabledFilters,

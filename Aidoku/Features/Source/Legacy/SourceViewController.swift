@@ -454,6 +454,7 @@ extension SourceViewController {
 extension SourceViewController: UISearchResultsUpdating {
 
     func updateSearchResults(for searchController: UISearchController) {
+        guard searchController.searchBar.searchTextField.markedTextRange == nil else { return }
         var query = searchController.searchBar.text
         if query?.isEmpty ?? false {
             query = nil
