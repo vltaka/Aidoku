@@ -65,16 +65,25 @@ private struct CustomSearchBar: UIViewControllerRepresentable {
         }
 
         func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
-            parent.searchText = searchText
+            if parent.searchText != searchText {
+                parent.searchText = searchText
+            }
         }
 
         func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+            searchBar.searchTextField.unmarkText()
+            let searchText = searchBar.text ?? ""
+            if parent.searchText != searchText {
+                parent.searchText = searchText
+            }
             if let onSubmit = parent.onSubmit {
                 onSubmit()
             }
         }
 
         func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
+            // Cancellation intentionally discards any uncommitted composition as well.
+            searchBar.text = ""
             parent.searchText = ""
             if let onCancel = parent.onCancel {
                 onCancel()
@@ -118,8 +127,15 @@ private struct CustomSearchBar: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: NavSearchBarWrapper, context: Context) {
         context.coordinator.parent = self
-        controller.searchController.searchBar.text = searchText
-        controller.searchController.searchBar.autocorrectionType = autocorrectionDisabled ? .no : .yes
+        let searchBar = controller.searchController.searchBar
+        // Reassigning text can end input-method composition, even when the text is unchanged.
+        if searchBar.searchTextField.markedTextRange == nil, searchBar.text != searchText {
+            searchBar.text = searchText
+        }
+        let autocorrectionType: UITextAutocorrectionType = autocorrectionDisabled ? .no : .yes
+        if searchBar.autocorrectionType != autocorrectionType {
+            searchBar.autocorrectionType = autocorrectionType
+        }
         if controller.shouldShow != enabled {
             controller.setShow(enabled)
         }
