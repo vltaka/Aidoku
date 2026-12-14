@@ -124,9 +124,7 @@ class BrowseViewController: BaseTableViewController {
                 await self.viewModel.loadInstalledSources()
                 await self.viewModel.loadPinnedSources()
                 self.viewModel.loadUpdates()
-                if let query = self.navigationItem.searchController?.searchBar.text, !query.isEmpty {
-                    self.viewModel.search(query: query)
-                }
+                // Reloads already reapply the last committed query in the view model.
                 self.updateDataSource()
             }
         }

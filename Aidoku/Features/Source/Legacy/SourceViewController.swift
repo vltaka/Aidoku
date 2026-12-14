@@ -51,7 +51,12 @@ class SourceViewController: OldMangaCollectionViewController {
             searchController.searchResultsUpdater = self
             searchController.obscuresBackgroundDuringPresentation = false
             Task {
-                searchController.searchBar.text = await viewModel.titleQuery
+                let query = await viewModel.titleQuery
+                let bar = searchController.searchBar
+                guard !searchController.isActive, !bar.searchTextField.isFirstResponder,
+                      bar.searchTextField.markedTextRange == nil, (bar.text ?? "").isEmpty,
+                      bar.text != query else { return }
+                bar.text = query
             }
             navigationItem.searchController = searchController
         }
