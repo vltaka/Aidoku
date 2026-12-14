@@ -817,6 +817,12 @@ extension NewSourceViewController: UISearchBarDelegate {
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        guard searchBar.searchTextField.markedTextRange == nil else { return }
+        let committed = searchBar.text ?? ""
+        if searchText != committed {
+            searchText = committed
+        }
+        searchViewController.searchText = committed
         searchViewController.searchBarSearchButtonClicked(searchBar)
     }
 

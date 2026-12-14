@@ -65,13 +65,14 @@ private struct CustomSearchBar: UIViewControllerRepresentable {
         }
 
         func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+            guard searchBar.searchTextField.markedTextRange == nil else { return }
             if parent.searchText != searchText {
                 parent.searchText = searchText
             }
         }
 
         func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
-            searchBar.searchTextField.unmarkText()
+            guard searchBar.searchTextField.markedTextRange == nil else { return }
             let searchText = searchBar.text ?? ""
             if parent.searchText != searchText {
                 parent.searchText = searchText
