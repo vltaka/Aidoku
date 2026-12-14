@@ -58,17 +58,53 @@ extension MangaWaterfallLayoutDelegate {
 }
 
 final class MangaWaterfallLayout: UICollectionViewLayout {
-    weak var delegate: MangaWaterfallLayoutDelegate?
+    weak var delegate: MangaWaterfallLayoutDelegate? {
+        didSet {
+            if oldValue !== delegate { invalidateLayout() }
+        }
+    }
 
-    var itemSpacing: CGFloat = OldMangaCollectionViewController.itemSpacing
-    var sectionInset: UIEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-    var headerHeight: CGFloat = 0
+    var itemSpacing: CGFloat = OldMangaCollectionViewController.itemSpacing {
+        didSet {
+            if oldValue != itemSpacing { invalidateLayout() }
+        }
+    }
+    var sectionInset: UIEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16) {
+        didSet {
+            if oldValue != sectionInset { invalidateLayout() }
+        }
+    }
+    var headerHeight: CGFloat = 0 {
+        didSet {
+            if oldValue != headerHeight { invalidateLayout() }
+        }
+    }
 
     /// Column counts supplied by the owning controller. Nil follows the
     /// global custom rows; the library sets its own counts so its
     /// waterfall sizes independently of the global setting.
-    var rowsOverride: (portrait: Int, landscape: Int)?
+    var rowsOverride: (portrait: Int, landscape: Int)? {
+        didSet {
+            if oldValue?.portrait != rowsOverride?.portrait || oldValue?.landscape != rowsOverride?.landscape {
+                invalidateLayout()
+            }
+        }
+    }
 
+    private struct Geometry: Equatable {
+        let collectionViewID: ObjectIdentifier
+        let boundsSize: CGSize
+        let columns: Int
+        let itemSpacing: CGFloat
+        let sectionInset: UIEdgeInsets
+        let headerHeight: CGFloat
+        let portraitRows: Int?
+        let landscapeRows: Int?
+        let itemCounts: [Int]
+    }
+
+    private var needsRebuild = true
+    private var preparedGeometry: Geometry?
     private var cellAttributes: [IndexPath: UICollectionViewLayoutAttributes] = [:]
     private var columnAttributes: [[UICollectionViewLayoutAttributes]] = []
     private var headerAttributes: UICollectionViewLayoutAttributes?
@@ -88,8 +124,6 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
     override func prepare() {
         super.prepare()
         guard let collectionView else { return }
-        cellAttributes.removeAll()
-        headerAttributes = nil
 
         let width = collectionView.bounds.width
         let isLandscape = width > collectionView.bounds.height
@@ -103,6 +137,27 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
             )
         }
         let columns = OldMangaCollectionViewController.normalizedGridItemsPerRow(unclampedColumns)
+        let itemCounts = (0..<collectionView.numberOfSections).map {
+            collectionView.numberOfItems(inSection: $0)
+        }
+        let geometry = Geometry(
+            collectionViewID: ObjectIdentifier(collectionView),
+            boundsSize: collectionView.bounds.size,
+            columns: columns,
+            itemSpacing: itemSpacing,
+            sectionInset: sectionInset,
+            headerHeight: headerHeight,
+            portraitRows: rowsOverride?.portrait,
+            landscapeRows: rowsOverride?.landscape,
+            itemCounts: itemCounts
+        )
+        guard needsRebuild || preparedGeometry != geometry else { return }
+        // Clear before delegate calls so an invalidation during measurement
+        // remains pending for the next pass.
+        needsRebuild = false
+        cellAttributes.removeAll()
+        headerAttributes = nil
+
         let contentWidth = width - sectionInset.left - sectionInset.right
         let columnWidth = max(1, (contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns))
         columnAttributes = Array(repeating: [], count: columns)
@@ -119,12 +174,12 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
             columnHeights = [CGFloat](repeating: headerHeight, count: columns)
         }
 
-        for section in 0..<collectionView.numberOfSections {
+        for section in itemCounts.indices {
             if section > 0 {
                 let start = (columnHeights.max() ?? sectionInset.top) + itemSpacing
                 columnHeights = [CGFloat](repeating: start, count: columns)
             }
-            for item in 0..<collectionView.numberOfItems(inSection: section) {
+            for item in 0..<itemCounts[section] {
                 let indexPath = IndexPath(item: item, section: section)
                 let pinKey = delegate?.waterfallLayout(self, itemIdentifierAt: indexPath)
                     .map { AnyHashable("\($0)|\(Int(columnWidth.rounded()))") }
@@ -178,6 +233,26 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
         } else {
             maxHeight - itemSpacing + sectionInset.bottom
         }
+        preparedGeometry = geometry
+    }
+
+    override func invalidateLayout() {
+        needsRebuild = true
+        super.invalidateLayout()
+    }
+
+    override func invalidateLayout(with context: UICollectionViewLayoutInvalidationContext) {
+        // Even a targeted invalidation can change a title or cover height,
+        // which affects every subsequent placement in its column.
+        needsRebuild = true
+        super.invalidateLayout(with: context)
+    }
+
+    override func prepare(forCollectionViewUpdates updateItems: [UICollectionViewUpdateItem]) {
+        // Moves and reloads can change item identity or height without
+        // changing section counts (including diffable snapshot updates).
+        needsRebuild = true
+        super.prepare(forCollectionViewUpdates: updateItems)
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {

@@ -7,6 +7,7 @@
 
 import AidokuRunner
 import SwiftUI
+import UIKit
 
 @MainActor
 class SourceSearchViewModel: ObservableObject {
@@ -18,6 +19,9 @@ class SourceSearchViewModel: ObservableObject {
     @Published var shouldScrollToTop = false
     @Published var bookmarkedItems: Set<String> = .init()
     @Published private(set) var canContinueLoading = false
+    var waterfallContainerWidth: CGFloat = 0
+    var waterfallContainerHeight: CGFloat = 0
+    private(set) var preparedWaterfallCovers: PreparedWaterfallCovers?
     private var bookmarkOverrides: [String: Bool] = [:]
 
     private(set) var hasAppeared = false
@@ -54,6 +58,7 @@ class SourceSearchViewModel: ObservableObject {
         loadingInitial = true
         error = nil
         canContinueLoading = false
+        preparedWaterfallCovers = AppSettings.appearance.layout.get() == .waterfall ? PreparedWaterfallCovers() : nil
         entries = []
         bookmarkedItems = []
         nextPage = 1
@@ -83,10 +88,14 @@ class SourceSearchViewModel: ObservableObject {
                     guard !Task.isCancelled, searchGeneration == generation else { return }
                     let bookmarks = await loadBookmarks(entries: result.entries)
                     guard !Task.isCancelled, searchGeneration == generation else { return }
+                    var keys = Set<String>()
+                    let firstPageEntries = result.entries.filter { keys.insert($0.key).inserted }
+                    let prepared = await prepareWaterfallCovers(firstPageEntries)
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
                     bookmarkedItems = mergingBookmarks(bookmarkedItems.union(bookmarks))
                     hasMore = result.hasNextPage
-                    var keys = Set<String>()
-                    entries = result.entries.filter { keys.insert($0.key).inserted }
+                    preparedWaterfallCovers = prepared
+                    entries = firstPageEntries
                     nextPage = page + 1
                     if !entries.isEmpty || !hasMore { break }
                 }
@@ -135,11 +144,16 @@ class SourceSearchViewModel: ObservableObject {
                     guard !Task.isCancelled, searchGeneration == generation else { return }
                     let bookmarks = await loadBookmarks(entries: result.entries)
                     guard !Task.isCancelled, searchGeneration == generation else { return }
-                    bookmarkedItems = mergingBookmarks(bookmarkedItems.union(bookmarks))
-                    hasMore = result.hasNextPage
-
                     var entryKeys = Set(entries.map(\.key))
                     let newEntries = result.entries.filter { entryKeys.insert($0.key).inserted }
+                    let prepared = await prepareWaterfallCovers(newEntries)
+                    guard !Task.isCancelled, searchGeneration == generation else { return }
+                    bookmarkedItems = mergingBookmarks(bookmarkedItems.union(bookmarks))
+                    hasMore = result.hasNextPage
+                    if let prepared {
+                        if preparedWaterfallCovers == nil { preparedWaterfallCovers = PreparedWaterfallCovers() }
+                        preparedWaterfallCovers?.merge(prepared)
+                    }
                     entries += newEntries
                     nextPage += 1
                     if !newEntries.isEmpty || !hasMore { break }
@@ -161,6 +175,31 @@ class SourceSearchViewModel: ObservableObject {
         } else {
             bookmarkedItems.remove(id.mangaKey)
         }
+    }
+
+    func cancelLoading() {
+        searchGeneration = UUID()
+        searchTask?.cancel()
+        searchTask = nil
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
+    }
+
+    private func prepareWaterfallCovers(_ entries: [AidokuRunner.Manga]) async -> PreparedWaterfallCovers? {
+        guard AppSettings.appearance.layout.get() == .waterfall else { return nil }
+        let unpreparedEntries = entries.filter {
+            preparedWaterfallCovers?.aspectRatio(sourceKey: source.key, url: $0.cover) == nil
+        }
+        let width = CoverAspectPreloader.itemWidth(
+            containerWidth: waterfallContainerWidth > 0 ? waterfallContainerWidth : UIScreen.main.bounds.width,
+            isLandscape: waterfallContainerHeight > 0
+                ? waterfallContainerWidth > waterfallContainerHeight : CoverAspectPreloader.isLandscape
+        )
+        return await CoverAspectPreloader.prepare(
+            urls: unpreparedEntries.map(\.cover),
+            source: source,
+            downsampleWidth: width
+        )
     }
 
     private func mergingBookmarks(_ keys: Set<String>) -> Set<String> {

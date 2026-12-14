@@ -206,6 +206,8 @@ class MangaListViewController: MangaCollectionViewController {
         errorView.hide()
         entries = []
         entryKeys = []
+        preparedWaterfallCovers = !usesListLayout && AppSettings.appearance.layout.get() == .waterfall
+            ? PreparedWaterfallCovers() : nil
         nextPage = 1
         hasMore = true
         updateDataSource()
@@ -228,6 +230,24 @@ class MangaListViewController: MangaCollectionViewController {
             collectionView.contentInset.top = height
             collectionView.verticalScrollIndicatorInsets.top = height
         }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true else { return }
+        if let coordinator = transitionCoordinator, coordinator.isInteractive {
+            coordinator.notifyWhenInteractionChanges { [weak self] context in
+                if !context.isCancelled { self?.cancelListLoading() }
+            }
+        } else {
+            cancelListLoading()
+        }
+    }
+
+    private func cancelListLoading() {
+        loadGeneration = UUID()
+        loadTask?.cancel()
+        loadTask = nil
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -283,9 +303,35 @@ extension MangaListViewController {
                         return items
                     }
                     guard !Task.isCancelled, loadGeneration == generation else { return }
+                    var updatedEntryKeys = entryKeys
+                    let newEntries = result.entries.filter { updatedEntryKeys.insert($0.key).inserted }
+                    if !usesListLayout, AppSettings.appearance.layout.get() == .waterfall {
+                        let containerWidth = collectionView.bounds.width > 0
+                            ? collectionView.bounds.width : UIScreen.main.bounds.width
+                        let itemWidth = CoverAspectPreloader.itemWidth(
+                            containerWidth: containerWidth,
+                            isLandscape: collectionView.bounds.width > collectionView.bounds.height
+                        )
+                        let unpreparedEntries = newEntries.filter {
+                            preparedWaterfallCovers?.aspectRatio(sourceKey: source.key, url: $0.cover) == nil
+                        }
+                        let prepared = await CoverAspectPreloader.prepare(
+                            urls: unpreparedEntries.map(\.cover),
+                            source: source,
+                            downsampleWidth: itemWidth
+                        )
+                        guard !Task.isCancelled, loadGeneration == generation else { return }
+                        if entries.isEmpty {
+                            preparedWaterfallCovers = prepared
+                        } else {
+                            if preparedWaterfallCovers == nil { preparedWaterfallCovers = PreparedWaterfallCovers() }
+                            preparedWaterfallCovers?.merge(prepared)
+                        }
+                    }
+                    guard !Task.isCancelled, loadGeneration == generation else { return }
                     bookmarkedItems = mergingBookmarks(bookmarkedItems.union(newBookmarks), for: result.entries)
                     hasMore = result.hasNextPage
-                    let newEntries = result.entries.filter { entryKeys.insert($0.key).inserted }
+                    entryKeys = updatedEntryKeys
                     entries += newEntries
                     nextPage = page + 1
                     updateDataSource()

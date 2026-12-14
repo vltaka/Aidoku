@@ -398,7 +398,7 @@ extension MangaWaterfallCell {
         let cacheWidth = bounds.width
         // Recreated cells can appear during an iPad foreground relayout.
         // Show the last displayed cover before any asynchronous source work.
-        let displayedImage = CoverImageMemoryCache.shared.image(for: coverUrlString, downsampleWidth: cacheWidth)
+        let displayedImage = CoverImageMemoryCache.shared.image(for: coverUrlString, downsampleWidth: cacheWidth, sourceKey: expectedIdentifier?.sourceKey)
         if let displayedImage {
             imageView.image = displayedImage
         }
@@ -416,33 +416,16 @@ extension MangaWaterfallCell {
         }
         guard identifier == expectedIdentifier else { return }
 
-        var urlRequest = URLRequest(url: url)
-        var cached = ImagePipeline.shared.cache.containsCachedImage(for: .init(urlRequest: urlRequest))
-
-        if !cached {
-            if let fileUrl = url.toAidokuFileUrl() {
-                urlRequest = URLRequest(url: fileUrl)
-            } else if let source {
-                urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
-            }
-        }
-
+        let built = await CoverImageRequestFactory.make(
+            url: url,
+            source: source,
+            downsampleWidth: bounds.width
+        )
         guard identifier == expectedIdentifier else { return }
 
-        self.url = (urlRequest.url ?? url).absoluteString
-
-        var processors: [ImageProcessing] = [DownsampleProcessor(width: bounds.width)]
-        if let source, source.features.processesCovers {
-            processors.append(CoverInterceptorProcessor(source: source))
-        }
-
-        let request = ImageRequest(
-            urlRequest: urlRequest,
-            processors: processors,
-            userInfo: [.processesKey: source?.features.processesCovers ?? false]
-        )
-
-        cached = cached || ImagePipeline.shared.cache.containsCachedImage(for: request)
+        self.url = (built.request.urlRequest?.url ?? url).absoluteString
+        let request = built.request
+        let cached = built.isCached
 
         imageTask = ImagePipeline.shared.loadImage(with: request) { [weak self] result in
             guard let self else { return }
@@ -451,10 +434,18 @@ extension MangaWaterfallCell {
                     if response.request.imageID != self.url {
                         return
                     }
-                    CoverAspectCache.shared.record(url: coverUrlString, size: response.image.size)
+                    CoverAspectCache.shared.record(
+                        url: coverUrlString,
+                        size: response.image.size
+                    )
                     Task { @MainActor in
                         guard self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
-                        CoverImageMemoryCache.shared.store(response.image, for: coverUrlString, downsampleWidth: cacheWidth)
+                        CoverImageMemoryCache.shared.store(
+                            response.image,
+                            for: coverUrlString,
+                            downsampleWidth: cacheWidth,
+                            sourceKey: expectedIdentifier?.sourceKey
+                        )
                         if cached || displayedImage != nil {
                             self.imageView.image = response.image
                         } else {

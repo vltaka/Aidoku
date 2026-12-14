@@ -12,6 +12,20 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
     static let sectionSpacing: CGFloat = 6 // extra spacing betweeen sections
 
     var usesListLayout = false
+    var preparedWaterfallCovers: PreparedWaterfallCovers?
+
+    private var pendingWaterfallRelayout = false
+    private var pendingCoverURLs = Set<String>()
+    private var pendingGlobalTitleRefresh = false
+    private var pendingTitleKeys = Set<String>()
+    private var pendingCollectionUpdate: (() -> Void)?
+
+    private func waterfallAspectRatio(sourceKey: String?, url: String?) -> CGFloat {
+        if let preparedWaterfallCovers {
+            return preparedWaterfallCovers.aspectRatio(sourceKey: sourceKey, url: url) ?? (2.0 / 3.0)
+        }
+        return CoverAspectCache.shared.aspectRatio(for: url) ?? (2.0 / 3.0)
+    }
 
     lazy var dataSource = makeDataSource()
 
@@ -98,9 +112,15 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
                 }
             }
         }
-        addObserver(forName: CoverAspectCache.didUpdateNotification) { [weak self] _ in
+        addObserver(forName: CoverAspectCache.didUpdateNotification) { [weak self] notification in
+            guard let url = notification.object as? String else { return }
             Task { @MainActor in
-                self?.scheduleWaterfallRelayout()
+                guard let self, self.preparedWaterfallCovers == nil,
+                      self.collectionView.collectionViewLayout is MangaWaterfallLayout,
+                      self.dataSource.snapshot().itemIdentifiers.contains(where: { $0.coverUrl?.absoluteString == url })
+                else { return }
+                self.pendingCoverURLs.insert(url)
+                self.scheduleWaterfallRelayout()
             }
         }
         // reload only when a stored translation actually changes (a
@@ -119,21 +139,29 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
         }
     }
 
+    /// Keep collection updates until momentum scrolling has settled.
+    func performWhenCollectionIsIdle(_ update: @escaping () -> Void) {
+        if collectionView.isTracking || collectionView.isDragging || collectionView.isDecelerating {
+            pendingCollectionUpdate = update
+        } else {
+            // A newer idle update supersedes any callback left from the last scroll.
+            pendingCollectionUpdate = nil
+            update()
+            flushPendingCollectionUpdates()
+        }
+    }
+
     private var waterfallRelayoutWorkItem: DispatchWorkItem?
 
-    /// Coalesce cover aspect ratio updates into a single waterfall relayout,
-    /// so a page of covers loading at once doesn't cause repeated layout passes.
+    /// Coalesce cover updates while idle; scroll-end callbacks drain pending work.
     func scheduleWaterfallRelayout() {
         guard collectionView.collectionViewLayout is MangaWaterfallLayout else { return }
+        pendingWaterfallRelayout = true
         waterfallRelayoutWorkItem?.cancel()
+        waterfallRelayoutWorkItem = nil
+        guard !collectionView.isTracking, !collectionView.isDragging, !collectionView.isDecelerating else { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.collectionView.collectionViewLayout is MangaWaterfallLayout else { return }
-            if self.collectionView.isDragging || self.collectionView.isDecelerating {
-                // don't reshuffle cells mid-scroll; retry once scrolling settles
-                self.scheduleWaterfallRelayout()
-                return
-            }
-            self.collectionView.collectionViewLayout.invalidateLayout()
+            self?.flushPendingCollectionUpdates()
         }
         waterfallRelayoutWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
@@ -182,7 +210,7 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
             ) ?? info.title,
             tags: info.tags ?? [],
             language: CoverLanguageBadge.text(for: cellSource),
-            aspectRatio: CoverAspectCache.shared.aspectRatio(for: info.coverUrl?.absoluteString) ?? (2.0 / 3.0),
+            aspectRatio: waterfallAspectRatio(sourceKey: info.id.sourceKey, url: info.coverUrl?.absoluteString),
             bookmarked: false,
             sourceName: waterfallCellsShowSourceBadge ? cellSource?.name : nil,
             translation: (info.id.sourceKey, info.id.mangaKey, info.title ?? "")
@@ -328,6 +356,16 @@ extension OldMangaCollectionViewController {
     // the dark overlay over the cover (see setCellHighlight above). The
     // context menu's targeted preview is the only press feedback now.
 
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard scrollView == collectionView, !decelerate else { return }
+        DispatchQueue.main.async { [weak self] in self?.flushPendingCollectionUpdates() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard scrollView == collectionView else { return }
+        DispatchQueue.main.async { [weak self] in self?.flushPendingCollectionUpdates() }
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard let info = dataSource.itemIdentifier(for: indexPath) else { return }
         openInfoView(info: info)
@@ -412,23 +450,47 @@ extension OldMangaCollectionViewController {
     /// with no keys is global (auto-translate switch, clear all),
     /// where any displayed title can differ, so reload everything.
     func refreshTranslatedTitles(changedKeys: Set<String>?) {
-        guard let changedKeys, !changedKeys.isEmpty else {
-            collectionView.reloadData()
-            if collectionView.collectionViewLayout is MangaWaterfallLayout {
-                collectionView.collectionViewLayout.invalidateLayout()
+        if let changedKeys, !changedKeys.isEmpty {
+            if !pendingGlobalTitleRefresh {
+                pendingTitleKeys.formUnion(changedKeys)
             }
-            return
+        } else {
+            pendingGlobalTitleRefresh = true
+            pendingTitleKeys.removeAll()
         }
-        let affected = dataSource.snapshot().itemIdentifiers.filter {
-            changedKeys.contains(
-                TitleTranslationStore.key(sourceKey: $0.id.sourceKey, mangaKey: $0.id.mangaKey)
-            )
-        }
-        guard !affected.isEmpty else { return }
+        flushPendingCollectionUpdates()
+    }
+
+    private func flushPendingCollectionUpdates() {
+        guard !collectionView.isTracking, !collectionView.isDragging, !collectionView.isDecelerating else { return }
+        waterfallRelayoutWorkItem?.cancel()
+        waterfallRelayoutWorkItem = nil
+        let collectionUpdate = pendingCollectionUpdate
+        pendingCollectionUpdate = nil
+        // Apply the latest page before deciding which current identifiers need a refresh.
+        collectionUpdate?()
+        let refreshAll = pendingGlobalTitleRefresh
+        let changedKeys = pendingTitleKeys
+        let coverURLs = preparedWaterfallCovers == nil ? pendingCoverURLs : []
+        pendingGlobalTitleRefresh = false
+        pendingTitleKeys.removeAll()
+        pendingCoverURLs.removeAll()
+        var needsRelayout = pendingWaterfallRelayout || collectionUpdate != nil
+        pendingWaterfallRelayout = false
         var snapshot = dataSource.snapshot()
-        snapshot.reloadItems(affected)
-        dataSource.apply(snapshot, animatingDifferences: false)
-        if collectionView.collectionViewLayout is MangaWaterfallLayout {
+        let affected = snapshot.itemIdentifiers.filter {
+            refreshAll
+                || changedKeys.contains(
+                    TitleTranslationStore.key(sourceKey: $0.id.sourceKey, mangaKey: $0.id.mangaKey)
+                )
+                || $0.coverUrl.map { coverURLs.contains($0.absoluteString) } == true
+        }
+        if !affected.isEmpty {
+            snapshot.reloadItems(affected)
+            dataSource.apply(snapshot, animatingDifferences: false)
+            needsRelayout = true
+        }
+        if needsRelayout, collectionView.collectionViewLayout is MangaWaterfallLayout {
             collectionView.collectionViewLayout.invalidateLayout()
         }
     }
@@ -593,8 +655,8 @@ extension OldMangaCollectionViewController: MangaWaterfallLayoutDelegate {
         _ layout: MangaWaterfallLayout,
         aspectRatioForItemAt indexPath: IndexPath
     ) -> CGFloat {
-        let coverUrl = dataSource.itemIdentifier(for: indexPath)?.coverUrl?.absoluteString
-        return CoverAspectCache.shared.aspectRatio(for: coverUrl) ?? (2.0 / 3.0)
+        let info = dataSource.itemIdentifier(for: indexPath)
+        return waterfallAspectRatio(sourceKey: info?.id.sourceKey, url: info?.coverUrl?.absoluteString)
     }
 
     func waterfallLayout(

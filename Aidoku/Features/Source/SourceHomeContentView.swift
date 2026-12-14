@@ -17,6 +17,7 @@ struct SourceHomeContentView: View {
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
     @State private var entries: [AidokuRunner.Manga] = []
+    @State private var preparedWaterfallCovers = PreparedWaterfallCovers()
     @State private var containerWidth: CGFloat = 0
 
     @State private var hasLoaded = false
@@ -110,6 +111,7 @@ struct SourceHomeContentView: View {
                 .onChange(of: headerListingSelection) { value in
                     let switchGeneration = UUID()
                     listingGeneration = switchGeneration
+                    preparedWaterfallCovers = PreparedWaterfallCovers()
                     listingSwitchInFlight = true
                     loadListingTask?.cancel()
                     loadListingTask = Task {
@@ -237,6 +239,7 @@ struct SourceHomeContentView: View {
                                 source: source,
                                 entries: entries,
                                 containerWidth: containerWidth,
+                                preparedCovers: preparedWaterfallCovers,
                                 bookmarkedItems: $bookmarkedItems,
                                 loadMore: {
                                     if hasMore && listingLoadState != .loading {
@@ -510,26 +513,35 @@ extension SourceHomeContentView {
                     return keys
                 }
                 guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
-                bookmarkedItems.formUnion(bookmarkedKeys)
-                // Notifications received while the database query was in
-                // flight take precedence over its older snapshot.
-                for (key, inLibrary) in bookmarkOverrides {
-                    if inLibrary {
-                        bookmarkedItems.insert(key)
-                    } else {
-                        bookmarkedItems.remove(key)
-                    }
-                }
-                hasMore = result.hasNextPage
-                page = requestedPage + 1
-
                 var keys = initial && attempt == 0 ? Set<String>() : Set(entries.map(\.key))
                 let newEntries = result.entries.filter { keys.insert($0.key).inserted }
+                var prepared = PreparedWaterfallCovers()
+                if listing.kind == .default, AppSettings.appearance.layout.get() == .waterfall {
+                    prepared = await CoverAspectPreloader.prepare(
+                        urls: newEntries.map(\.cover),
+                        source: source,
+                        downsampleWidth: 400
+                    )
+                }
+                guard !Task.isCancelled, listingGeneration == generation, listingSelection == selection else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
+                    bookmarkedItems.formUnion(bookmarkedKeys)
+                    // A bookmark notification during preloading wins over the database snapshot.
+                    for (key, inLibrary) in bookmarkOverrides {
+                        if inLibrary {
+                            bookmarkedItems.insert(key)
+                        } else {
+                            bookmarkedItems.remove(key)
+                        }
+                    }
+                    hasMore = result.hasNextPage
+                    page = requestedPage + 1
                     if initial && attempt == 0 {
                         listingHome = nil
+                        preparedWaterfallCovers = prepared
                         entries = newEntries
                     } else {
+                        preparedWaterfallCovers.merge(prepared)
                         entries += newEntries
                     }
                 }

@@ -7,18 +7,23 @@
 
 import AidokuRunner
 import SwiftUI
+import UIKit
 
 struct HomeGridView: View {
     let source: AidokuRunner.Source
     let entries: [AidokuRunner.Manga]
     let containerWidth: CGFloat
+    let preparedCovers: PreparedWaterfallCovers?
     @Binding var bookmarkedItems: Set<String>
     var loadMore: (() async -> Void)?
     var onSelect: ((AidokuRunner.Manga) -> Void)?
 
     @State private var gridTitleSize: CGFloat = 15
 
+    // Badge busy state remains live; placement and text use displayedTitles.
     @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @State private var displayedTitles: [String: String]
+    @State private var isScrolling = false
     // the width the layout is actually computed from. it only follows
     // containerWidth while the app is active: in the app switcher the
     // system reports a transient size/orientation for this window, and
@@ -38,6 +43,7 @@ struct HomeGridView: View {
         source: AidokuRunner.Source,
         entries: [AidokuRunner.Manga],
         containerWidth: CGFloat,
+        preparedCovers: PreparedWaterfallCovers? = nil,
         bookmarkedItems: Binding<Set<String>> = .constant([]),
         loadMore: (() async -> Void)? = nil,
         onSelect: ((AidokuRunner.Manga) -> Void)? = nil
@@ -45,6 +51,12 @@ struct HomeGridView: View {
         self.source = source
         self.entries = entries
         self.containerWidth = containerWidth
+        self.preparedCovers = preparedCovers
+        var initialTitles: [String: String] = [:]
+        for entry in entries {
+            initialTitles[entry.key] = TitleTranslationStore.shared.displayTitle(sourceKey: source.key, manga: entry)
+        }
+        self._displayedTitles = State(initialValue: initialTitles)
         self._layoutWidth = State(initialValue: containerWidth)
         self._bookmarkedItems = bookmarkedItems
         self.loadMore = loadMore
@@ -86,8 +98,16 @@ struct HomeGridView: View {
         }
         .onAppear {
             updateItemsPerRow()
+            refreshDisplayedTitles(keepingExisting: isScrolling)
+        }
+        .background {
+            WaterfallScrollActivityObserver { scrolling in
+                isScrolling = scrolling
+                if !scrolling { refreshDisplayedTitles() }
+            }
         }
         .onChange(of: entries) { _ in
+            refreshDisplayedTitles(keepingExisting: isScrolling)
             // pages appended by scrolling never re-run the .task
             // below, so enqueue again here; already-translated and
             // already-attempted entries are skipped inside
@@ -138,6 +158,7 @@ struct HomeGridView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { _ in
+            if !isScrolling { refreshDisplayedTitles() }
             // the auto-translate switch being flipped on (from the
             // settings page or the navbar menu) starts translating
             // what is already on screen, without leaving the page
@@ -148,6 +169,20 @@ struct HomeGridView: View {
         }
     }
 
+    private func displayedTitle(for entry: AidokuRunner.Manga) -> String {
+        displayedTitles[entry.key] ?? entry.title
+    }
+
+    private func refreshDisplayedTitles(keepingExisting: Bool = false) {
+        var titles: [String: String] = [:]
+        for entry in entries {
+            titles[entry.key] = keepingExisting
+                ? (displayedTitles[entry.key] ?? titleStore.displayTitle(sourceKey: source.key, manga: entry))
+                : titleStore.displayTitle(sourceKey: source.key, manga: entry)
+        }
+        if titles != displayedTitles { displayedTitles = titles }
+    }
+
     private var waterfallBody: some View {
         let columnCount = max(1, itemsPerRow)
         let horizontalPadding: CGFloat = 16
@@ -155,31 +190,37 @@ struct HomeGridView: View {
             0,
             (layoutWidth - horizontalPadding * 2 - CGFloat(columnCount - 1) * Self.spacing) / CGFloat(columnCount)
         )
-        // freeze the distribution (and the ratios it assumed) for a given
-        // set of entries, so covers never change places once shown. the
-        // signature covers every entry key plus the exact item width, and
-        // the cache is shared, so a transient state (a refresh passing
-        // through, the view being rebuilt) can never reshuffle items
-        // that are already on screen
+        // Placement and cells share the same page ratios and displayed-title
+        // snapshot. Unrelated store updates cannot redistribute this page.
         var signatureHasher = Hasher()
-        for entry in entries { signatureHasher.combine(entry.key) }
+        for entry in entries {
+            signatureHasher.combine(entry.key)
+            signatureHasher.combine(entry.cover)
+            signatureHasher.combine(entry.tags)
+        }
         // the heights depend on the displayed titles, so the signature
         // keys on those titles themselves: a translation landing
         // anywhere else (another source, another page) no longer
         // redistributes this page, while one landing here still does
         var titlesHasher = Hasher()
         for entry in entries {
-            titlesHasher.combine(titleStore.displayTitle(sourceKey: source.key, manga: entry))
+            titlesHasher.combine(displayedTitle(for: entry))
         }
-        let signature = "\(entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(gridTitleSize)|\(titlesHasher.finalize())|\(signatureHasher.finalize())"
+        let coverRevision = preparedCovers.map { $0.revision.uuidString } ?? "unprepared"
+        let signature = "\(entries.count)|\(columnCount)|\(itemWidth)|\(gridTitleSize)|\(coverRevision)|\(titlesHasher.finalize())|\(signatureHasher.finalize())"
         let distribution = distributionCache.distribution(key: "home-\(source.key)", signature: signature) {
             var ratios: [String: CGFloat] = [:]
             let result = WaterfallDistributor.distribute(count: entries.count, columns: columnCount) { index in
                 let entry = entries[index]
-                let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
+                let ratio: CGFloat
+                if let preparedCovers {
+                    ratio = preparedCovers.aspectRatio(sourceKey: source.key, url: entry.cover) ?? (2.0 / 3.0)
+                } else {
+                    ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
+                }
                 ratios[entry.key] = ratio
                 return itemWidth / ratio + WaterfallItemMetrics.textHeight(
-                    title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
+                    title: displayedTitle(for: entry),
                     tags: entry.tags ?? [],
                     width: itemWidth,
                     scale: gridTitleSize / 15
@@ -220,7 +261,7 @@ struct HomeGridView: View {
         } label: {
             MangaWaterfallGridItem(
                 source: source,
-                title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
+                title: displayedTitle(for: entry),
                 coverImage: entry.cover ?? "",
                 bookmarked: inLibrary,
                 aspectRatio: aspectRatio,
@@ -291,7 +332,7 @@ struct HomeGridView: View {
         } label: {
             MangaGridItem(
                 source: source,
-                title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
+                title: displayedTitle(for: entry),
                 coverImage: entry.cover ?? "",
                 bookmarked: inLibrary,
                 titleFontSize: gridTitleSize
@@ -428,6 +469,133 @@ struct HomeGridView: View {
             }
             .shimmering()
             .padding([.horizontal, .bottom])
+        }
+    }
+}
+
+/// Observes the enclosing SwiftUI scroll view without taking over its delegate.
+private struct WaterfallScrollActivityObserver: UIViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange) }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isUserInteractionEnabled = false
+        view.hierarchyChanged = { [weak coordinator = context.coordinator, weak view] in
+            guard let view else { return }
+            coordinator?.attach(from: view)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.onChange = onChange
+        // UIKit can finish embedding the representable after this update.
+        DispatchQueue.main.async { [weak coordinator = context.coordinator, weak uiView] in
+            guard let uiView else { return }
+            coordinator?.attach(from: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
+        uiView.hierarchyChanged = nil
+        coordinator.detach()
+    }
+
+    final class ProbeView: UIView {
+        var hierarchyChanged: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            hierarchyChanged?()
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            hierarchyChanged?()
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onChange: (Bool) -> Void
+        private weak var scrollView: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var settleWorkItem: DispatchWorkItem?
+        private var attachment = UUID()
+        private var active = false
+        private var stopped = false
+
+        init(onChange: @escaping (Bool) -> Void) {
+            self.onChange = onChange
+        }
+
+        func attach(from view: UIView) {
+            guard !stopped, view.window != nil else { return }
+            var ancestor = view.superview
+            while let current = ancestor, !(current is UIScrollView) {
+                ancestor = current.superview
+            }
+            guard let found = ancestor as? UIScrollView, found !== scrollView else { return }
+            detachScrollView()
+            scrollView = found
+            found.panGestureRecognizer.addTarget(self, action: #selector(panChanged))
+            offsetObservation = found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                self?.scheduleActivityUpdate(offsetChanged: true)
+            }
+            scheduleActivityUpdate()
+        }
+
+        func detach() {
+            stopped = true
+            detachScrollView()
+        }
+
+        private func detachScrollView() {
+            attachment = UUID()
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            offsetObservation?.invalidate()
+            offsetObservation = nil
+            scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(panChanged))
+            scrollView = nil
+        }
+
+        @objc private func panChanged() {
+            scheduleActivityUpdate()
+        }
+
+        private func scheduleActivityUpdate(offsetChanged: Bool = false) {
+            let expectedAttachment = attachment
+            // Publish outside UIKit's layout/update callbacks.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.attachment == expectedAttachment, let scrollView = self.scrollView else { return }
+                self.settleWorkItem?.cancel()
+                if offsetChanged || scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating {
+                    self.setActive(true)
+                }
+                self.scheduleSettledCheck()
+            }
+        }
+
+        private func scheduleSettledCheck() {
+            let expectedAttachment = attachment
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.attachment == expectedAttachment, let scrollView = self.scrollView else { return }
+                if scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating {
+                    self.scheduleSettledCheck()
+                } else {
+                    self.setActive(false)
+                }
+            }
+            settleWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+        }
+
+        private func setActive(_ value: Bool) {
+            guard active != value else { return }
+            active = value
+            onChange(value)
         }
     }
 }

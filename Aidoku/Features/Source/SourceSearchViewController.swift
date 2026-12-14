@@ -93,6 +93,7 @@ class SourceSearchViewController: MangaCollectionViewController {
                 guard let self else { return }
                 Task { @MainActor in
                     if self.viewModel.error == nil {
+                        self.preparedWaterfallCovers = self.viewModel.preparedWaterfallCovers
                         self.updateDataSource()
                     }
                 }
@@ -132,7 +133,27 @@ class SourceSearchViewController: MangaCollectionViewController {
 }
 
 extension SourceSearchViewController {
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true else { return }
+        if let coordinator = transitionCoordinator, coordinator.isInteractive {
+            coordinator.notifyWhenInteractionChanges { [weak self] context in
+                if !context.isCancelled { self?.viewModel.cancelLoading() }
+            }
+        } else {
+            viewModel.cancelLoading()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        viewModel.waterfallContainerWidth = collectionView.bounds.width
+        viewModel.waterfallContainerHeight = collectionView.bounds.height
+    }
+
     func onAppear() {
+        viewModel.waterfallContainerWidth = collectionView.bounds.width
+        viewModel.waterfallContainerHeight = collectionView.bounds.height
         viewModel.onAppear(searchText: searchText, filters: enabledFilters)
     }
 

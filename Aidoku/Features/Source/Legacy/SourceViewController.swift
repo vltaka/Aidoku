@@ -17,7 +17,19 @@ class SourceViewController: OldMangaCollectionViewController {
 
     private var ignoreOptionChange = false
     private var dataSourceUpdateGeneration = UUID()
+    private var contentGeneration = UUID()
+    private var coverPreparationTask: Task<PreparedWaterfallCovers, Never>?
+    private var replacesPreparedCovers = true
+    private var requestedSearchQuery: String?
     private var storedTabBarAppearance: UITabBarAppearance?
+
+    private struct PreparedContentUpdate {
+        let generation: UUID
+        let snapshot: NSDiffableDataSourceSnapshot<Section, MangaInfo>
+        let covers: PreparedWaterfallCovers?
+        let hasMore: Bool
+    }
+    private var pendingPreparedContentUpdate: PreparedContentUpdate?
 
     private lazy var refreshControl = UIRefreshControl()
 
@@ -98,9 +110,12 @@ class SourceViewController: OldMangaCollectionViewController {
         updateNavbarItems(showFilterButton: false) // don't show filter button before filters/listings load
 
         // load initial data
+        let generation = contentGeneration
         Task {
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             if !hidesListings {
                 await viewModel.loadListings()
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 self.collectionView.collectionViewLayout = self.makeCollectionViewLayout(
                     showHeader: await !viewModel.listings.isEmpty
                 )
@@ -112,7 +127,9 @@ class SourceViewController: OldMangaCollectionViewController {
                     updateNavbarItems(listingsHidden: true) // add filter button to navbar
                 }
             }
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await viewModel.loadNextMangaPage()
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await updateDataSource()
         }
     }
@@ -132,6 +149,27 @@ class SourceViewController: OldMangaCollectionViewController {
         addObserver(forName: "\(source.id).languages") { [weak self] _ in
             guard let self = self else { return }
             self.refresh()
+        }
+    }
+
+    private func invalidatePreparedContent(replacing: Bool = true) {
+        contentGeneration = UUID()
+        dataSourceUpdateGeneration = UUID()
+        coverPreparationTask?.cancel()
+        coverPreparationTask = nil
+        pendingPreparedContentUpdate = nil
+        if replacing { replacesPreparedCovers = true }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true else { return }
+        if let coordinator = transitionCoordinator, coordinator.isInteractive {
+            coordinator.notifyWhenInteractionChanges { [weak self] context in
+                if !context.isCancelled { self?.invalidatePreparedContent(replacing: false) }
+            }
+        } else {
+            invalidatePreparedContent(replacing: false)
         }
     }
 
@@ -257,10 +295,16 @@ class SourceViewController: OldMangaCollectionViewController {
     }
 
     @objc func refresh(_ refreshControl: UIRefreshControl? = nil) {
+        invalidatePreparedContent()
+        let generation = contentGeneration
         Task {
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await viewModel.setCurrentPage(nil)
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await viewModel.loadNextMangaPage()
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await updateDataSource()
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             refreshControl?.endRefreshing()
             for cell in collectionView.visibleCells {
                 if let indexPath = collectionView.indexPath(for: cell) {
@@ -316,11 +360,14 @@ extension SourceViewController {
         willDisplay cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
+        let generation = contentGeneration
         Task {
             let mangaCount = await viewModel.manga.count
             let hasMore = await viewModel.hasMore
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             if indexPath.row == mangaCount - 1 && hasMore {
                 await viewModel.loadNextMangaPage()
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 await updateDataSource()
             }
         }
@@ -418,15 +465,100 @@ extension SourceViewController {
 extension SourceViewController {
 
     func updateDataSource() async {
+        guard !Task.isCancelled else { return }
         let generation = UUID()
         dataSourceUpdateGeneration = generation
+        coverPreparationTask?.cancel()
+        coverPreparationTask = nil
         let manga = await viewModel.uniqueManga() // ensure unique elements for data source
-        guard dataSourceUpdateGeneration == generation else { return }
+        guard !Task.isCancelled, dataSourceUpdateGeneration == generation else { return }
         let hasMore = await viewModel.hasMore
-        guard dataSourceUpdateGeneration == generation else { return }
+        guard !Task.isCancelled, dataSourceUpdateGeneration == generation else { return }
+        var prepared: PreparedWaterfallCovers?
+        if let pendingPreparedContentUpdate {
+            prepared = pendingPreparedContentUpdate.covers
+        } else {
+            prepared = replacesPreparedCovers ? nil : preparedWaterfallCovers
+        }
 
-        // show/hide loading indicator
-        if manga.isEmpty && hasMore {
+        if collectionView.collectionViewLayout is MangaWaterfallLayout,
+           AppSettings.appearance.layout.get() == .waterfall {
+            let runnerSource = await SourceManager.shared.source(for: source.key)
+            let currentManga = await viewModel.uniqueManga()
+            guard !Task.isCancelled, dataSourceUpdateGeneration == generation, currentManga == manga else { return }
+            let width = CoverAspectPreloader.itemWidth(
+                containerWidth: collectionView.bounds.width > 0 ? collectionView.bounds.width : UIScreen.main.bounds.width,
+                isLandscape: collectionView.bounds.width > collectionView.bounds.height
+            )
+            let unpreparedManga = manga.filter {
+                prepared?.aspectRatio(sourceKey: $0.id.sourceKey, url: $0.coverUrl?.absoluteString) == nil
+            }
+            let task = Task {
+                await CoverAspectPreloader.prepare(
+                    urls: unpreparedManga.map { $0.coverUrl?.absoluteString },
+                    source: runnerSource,
+                    downsampleWidth: width
+                )
+            }
+            coverPreparationTask = task
+            let batch = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            let currentMangaAfterPreparation = await viewModel.uniqueManga()
+            guard !Task.isCancelled, !task.isCancelled,
+                  dataSourceUpdateGeneration == generation, currentMangaAfterPreparation == manga
+            else { return }
+            coverPreparationTask = nil
+            var normalizedBatch = PreparedWaterfallCovers()
+            for info in unpreparedManga {
+                guard let url = info.coverUrl?.absoluteString else { continue }
+                let ratio = batch.aspectRatio(sourceKey: runnerSource?.key, url: url) ?? (2.0 / 3.0)
+                normalizedBatch.ratios[PreparedWaterfallCovers.key(sourceKey: info.id.sourceKey, url: url)] = ratio
+            }
+            if prepared == nil { prepared = PreparedWaterfallCovers() }
+            prepared?.merge(normalizedBatch)
+        }
+        let currentManga = await viewModel.uniqueManga()
+        guard !Task.isCancelled, dataSourceUpdateGeneration == generation, currentManga == manga else { return }
+        var snapshot = NSDiffableDataSourceSnapshot<Section, MangaInfo>()
+        snapshot.appendSections([.regular])
+        snapshot.appendItems(manga)
+        pendingPreparedContentUpdate = PreparedContentUpdate(
+            generation: generation,
+            snapshot: snapshot,
+            covers: prepared,
+            hasMore: hasMore
+        )
+        performWhenCollectionIsIdle { [weak self] in
+            self?.flushPreparedContentUpdate()
+        }
+    }
+
+    private func flushPreparedContentUpdate() {
+        guard !collectionView.isTracking, !collectionView.isDragging, !collectionView.isDecelerating,
+              let update = pendingPreparedContentUpdate,
+              dataSourceUpdateGeneration == update.generation
+        else { return }
+        pendingPreparedContentUpdate = nil
+        var snapshot = update.snapshot
+        if let covers = update.covers, replacesPreparedCovers {
+            let current = dataSource.snapshot()
+            let existing = current.itemIdentifiers
+            let changed = snapshot.itemIdentifiers.filter { item in
+                guard let index = current.indexOfItem(item) else { return false }
+                let old = existing[index]
+                let before = preparedWaterfallCovers?.aspectRatio(sourceKey: old.id.sourceKey, url: old.coverUrl?.absoluteString)
+                let after = covers.aspectRatio(sourceKey: item.id.sourceKey, url: item.coverUrl?.absoluteString)
+                return before != after || old.coverUrl != item.coverUrl
+            }
+            if !changed.isEmpty { snapshot.reloadItems(changed) }
+        }
+        preparedWaterfallCovers = update.covers
+        replacesPreparedCovers = false
+
+        if update.snapshot.numberOfItems == 0 && update.hasMore {
             activityIndicator.startAnimating()
             UIView.animate(withDuration: 0.3) {
                 self.activityIndicator.alpha = 1
@@ -438,11 +570,10 @@ extension SourceViewController {
                 self.activityIndicator.stopAnimating()
             }
         }
-
-        var snapshot = NSDiffableDataSourceSnapshot<Section, MangaInfo>()
-        snapshot.appendSections([.regular])
-        snapshot.appendItems(manga)
-        await dataSource.apply(snapshot)
+        dataSource.apply(snapshot, animatingDifferences: false)
+        if !snapshot.reloadedItemIdentifiers.isEmpty {
+            collectionView.collectionViewLayout.invalidateLayout()
+        }
     }
 
     func refreshCells(for mangaInfo: [MangaInfo]) {
@@ -464,14 +595,19 @@ extension SourceViewController: UISearchResultsUpdating {
         if query?.isEmpty ?? false {
             query = nil
         }
+        guard query != requestedSearchQuery else { return }
+        requestedSearchQuery = query
+        invalidatePreparedContent()
+        let generation = contentGeneration
         Task {
-            if await query != viewModel.titleQuery {
-                await viewModel.setCurrentListing(nil)
-                updateHeaderListing()
-                let success = await viewModel.search(titleQuery: searchController.searchBar.text)
-                if success {
-                    await updateDataSource()
-                }
+            guard !Task.isCancelled, contentGeneration == generation else { return }
+            await viewModel.setCurrentListing(nil)
+            guard !Task.isCancelled, contentGeneration == generation else { return }
+            updateHeaderListing()
+            let success = await viewModel.search(titleQuery: query)
+            guard !Task.isCancelled, contentGeneration == generation else { return }
+            if success {
+                await updateDataSource()
             }
         }
     }
@@ -484,7 +620,10 @@ extension SourceViewController: MangaListSelectionHeaderDelegate {
             ignoreOptionChange = false
             return
         }
+        invalidatePreparedContent()
+        let generation = contentGeneration
         Task {
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             if await index == viewModel.listings.count { // "all" listing
                 await viewModel.setCurrentListing(nil)
                 Task {
@@ -492,15 +631,20 @@ extension SourceViewController: MangaListSelectionHeaderDelegate {
                 }
             } else {
                 // remove search query when switching to listing
+                requestedSearchQuery = nil
                 navigationItem.searchController?.searchBar.text = nil
                 await viewModel.setTitleQuery(nil)
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 await viewModel.setCurrentListing(index)
                 Task {
                     await CoreDataManager.shared.setListing(sourceKey: source.id, listing: index + 1)
                 }
             }
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await viewModel.setCurrentPage(nil)
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await viewModel.loadNextMangaPage()
+            guard !Task.isCancelled, contentGeneration == generation else { return }
             await updateDataSource()
         }
     }
@@ -513,10 +657,15 @@ extension SourceViewController: MiniModalDelegate {
             let shouldRefresh = viewModel.savedFiltersDiffer()
             viewModel.clearSavedFilters()
             if shouldRefresh {
+                invalidatePreparedContent()
+                let generation = contentGeneration
                 await viewModel.setCurrentPage(nil)
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 await viewModel.setCurrentListing(nil)
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 updateHeaderListing()
                 await viewModel.loadNextMangaPage()
+                guard !Task.isCancelled, contentGeneration == generation else { return }
                 await updateDataSource()
             }
         }

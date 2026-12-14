@@ -93,7 +93,7 @@ struct SourceImageView: View {
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
                 .frame(width: width, height: height)
-        } else if let cachedImage = CoverImageMemoryCache.shared.image(for: imageUrl, downsampleWidth: downsampleWidth) {
+        } else if let cachedImage = CoverImageMemoryCache.shared.image(for: imageUrl, downsampleWidth: downsampleWidth, sourceKey: source?.key) {
             Image(uiImage: cachedImage)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
@@ -188,9 +188,13 @@ struct SourceImageView: View {
             CoverImageMemoryCache.shared.store(
                 response.image,
                 for: imageUrl,
-                downsampleWidth: downsampleWidth
+                downsampleWidth: downsampleWidth,
+                sourceKey: source?.key
             )
-            CoverAspectCache.shared.record(url: imageUrl, size: response.image.size)
+            CoverAspectCache.shared.record(
+                url: imageUrl,
+                size: response.image.size
+            )
         }
         .onAppear {
             // a request left over from a previous url this view was
@@ -230,6 +234,17 @@ struct SourceImageView: View {
 
     func loadImageRequest(url: String) async {
         let urlObject = URL(string: url)
+        if let downsampleWidth, let urlObject {
+            let built = await CoverImageRequestFactory.make(
+                url: urlObject,
+                source: source,
+                downsampleWidth: downsampleWidth
+            )
+            guard imageUrl == url else { return }
+            imageRequest = built.request
+            imageRequestUrl = url
+            return
+        }
         if let fileUrl = urlObject?.toAidokuFileUrl() {
             let request = ImageRequest(url: fileUrl)
             imageRequest = request
