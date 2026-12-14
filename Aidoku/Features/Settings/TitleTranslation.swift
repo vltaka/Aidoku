@@ -793,6 +793,28 @@ final class SystemBatchTranslationBridge: ObservableObject {
         self.sourceLanguage = sourceLanguage
     }
 
+    private var summonGeneration: UInt64 = 0
+
+    // The batch timeout only starts after SwiftUI supplies a session.
+    // Release waiting callers if the host never starts that session.
+    private func watchSessionStart(_ generation: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.summoned, !self.running, self.summonGeneration == generation else {
+                self.lock.unlock()
+                return
+            }
+            let waiting = self.pending
+            self.pending.removeAll()
+            self.summoned = false
+            self.lock.unlock()
+            for request in waiting {
+                request.continuation.resume(returning: nil)
+            }
+        }
+    }
+
     func translate(id: String, text: String) async -> String? {
         await withCheckedContinuation { continuation in
             lock.lock()
@@ -814,6 +836,10 @@ final class SystemBatchTranslationBridge: ObservableObject {
                 action = "summon"
             } else {
                 action = "queue"
+            }
+            if action != "queue" {
+                summonGeneration &+= 1
+                watchSessionStart(summonGeneration)
             }
             lock.unlock()
             if action == "set" {
@@ -863,6 +889,8 @@ final class SystemBatchTranslationBridge: ObservableObject {
         let needsSession = !pending.isEmpty && !summoned
         if needsSession {
             summoned = true
+            summonGeneration &+= 1
+            watchSessionStart(summonGeneration)
         }
         lock.unlock()
         if needsSession {
@@ -1457,10 +1485,9 @@ enum AutoTitleTranslator {
         case neutral
     }
 
-    /// Split mixed titles into script runs, then classify Latin words and
-    /// Han characters using the whole-title language as context.
+    /// Only directly adjoining kana or Hangul provide context for a Han run.
+    /// A separate subtitle may use a different language from the main title.
     static func languageSegments(for title: String) -> [LanguageSegment] {
-        let wholeLanguage = classifyLanguage(for: title)
         let characters = Array(title)
         var runs: [(script: CharacterScript, text: String)] = []
         for character in characters {
@@ -1476,7 +1503,7 @@ enum AutoTitleTranslator {
 
         var result: [LanguageSegment] = []
         var leadingNeutral = ""
-        for run in runs {
+        for (index, run) in runs.enumerated() {
             let language: String?
             switch run.script {
                 case .japanese:
@@ -1484,10 +1511,16 @@ enum AutoTitleTranslator {
                 case .korean:
                     language = "ko"
                 case .han:
-                    if wholeLanguage == "ja" || wholeLanguage == "ko" {
-                        language = wholeLanguage
-                    } else if wholeLanguage == "zh-Hant" {
-                        language = "zh-Hant"
+                    let previous = index > 0 ? runs[index - 1] : nil
+                    let next = index + 1 < runs.count ? runs[index + 1] : nil
+                    let left = previous?.text.last.map { characterScript($0) }
+                    let right = run.text.last.map { characterScript($0) } == .han ? next?.script : nil
+                    if left == .japanese || right == .japanese {
+                        language = "ja"
+                    } else if left == .korean || right == .korean {
+                        language = "ko"
+                    } else if let detected = classifyLanguage(for: run.text), detected != "en" {
+                        language = detected
                     } else if
                         let converted = run.text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false),
                         converted != run.text
