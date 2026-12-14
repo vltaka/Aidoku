@@ -56,7 +56,12 @@ struct HomeListView: View {
     @State private var coverFit: Bool = false
     @State private var titleCellSize: CGFloat = 19
 
-    @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @State private var titleScroll = HomeTitleScrollState()
+    @State private var titleRefresh = 0
+    private var titleStore: TitleTranslationStore {
+        _ = titleRefresh
+        return .shared
+    }
 
     // the lines under the title (image count and tag chips) scale
     // along with the title size, anchored so the default 19
@@ -290,6 +295,18 @@ struct HomeListView: View {
         }
         .onChange(of: entries) { _ in
             enqueueAutoTranslations()
+        }
+        .background {
+            WaterfallScrollActivityObserver { scrolling in
+                titleScroll.active = scrolling
+                if !scrolling, titleScroll.pending {
+                    titleScroll.pending = false
+                    titleRefresh &+= 1
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.didChangeNotification)) { _ in
+            if titleScroll.active { titleScroll.pending = true } else { titleRefresh &+= 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { notification in
             guard notification.userInfo?["changedKeys"] == nil else { return }

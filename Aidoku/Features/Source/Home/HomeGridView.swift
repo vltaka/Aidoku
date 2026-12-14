@@ -21,12 +21,16 @@ struct HomeGridView: View {
     @State private var gridTitleSize: CGFloat = 15
 
     // Badge busy state remains live; placement and text use displayedTitles.
-    @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @State private var titleRefresh = 0
+    private var titleStore: TitleTranslationStore {
+        _ = titleRefresh
+        return .shared
+    }
     @State private var displayedTitles: [String: String]
     @State private var isScrolling = false
     // Track lazy cells without invalidating the grid on every appearance.
     private final class VisibleTitles {
-        var keys = Set<String>()
+        var titles: [String: String] = [:]
     }
     @State private var visibleTitles = VisibleTitles()
     // the width the layout is actually computed from. it only follows
@@ -115,6 +119,11 @@ struct HomeGridView: View {
             }
         }
         .onChange(of: entries) { _ in
+            var current: [String: String] = [:]
+            for entry in entries where visibleTitles.titles[entry.key] != nil {
+                current[entry.key] = entry.title
+            }
+            visibleTitles.titles = current
             refreshDisplayedTitles(keepingExisting: isScrolling)
             // pages appended by scrolling never re-run the .task
             // below, so enqueue again here; already-translated and
@@ -165,6 +174,9 @@ struct HomeGridView: View {
                 entries: entries.map { (mangaKey: $0.key, title: $0.title) }
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.didChangeNotification)) { _ in
+            if !isScrolling { titleRefresh &+= 1 }
+        }
         .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { notification in
             if !isScrolling { refreshDisplayedTitles() }
             guard notification.userInfo?["changedKeys"] == nil else { return }
@@ -177,7 +189,7 @@ struct HomeGridView: View {
     }
 
     private func titleAppeared(_ entry: AidokuRunner.Manga) {
-        guard visibleTitles.keys.insert(entry.key).inserted, !isScrolling else { return }
+        guard visibleTitles.titles.updateValue(entry.title, forKey: entry.key) != entry.title, !isScrolling else { return }
         AutoTitleTranslator.enqueue(
             sourceKey: source.key,
             entries: [(mangaKey: entry.key, title: entry.title)],
@@ -186,11 +198,11 @@ struct HomeGridView: View {
     }
 
     private func prioritizeVisibleTitles() {
-        let visible = entries.filter { visibleTitles.keys.contains($0.key) }
+        let visible = visibleTitles.titles
         guard !visible.isEmpty else { return }
         AutoTitleTranslator.enqueue(
             sourceKey: source.key,
-            entries: visible.map { (mangaKey: $0.key, title: $0.title) },
+            entries: visible.map { (mangaKey: $0.key, title: $0.value) },
             prioritize: true
         )
     }
@@ -345,7 +357,7 @@ struct HomeGridView: View {
             }
         }
         .onAppear { titleAppeared(entry) }
-        .onDisappear { visibleTitles.keys.remove(entry.key) }
+        .onDisappear { visibleTitles.titles.removeValue(forKey: entry.key) }
         .id(entry.key)
     }
 
@@ -422,7 +434,7 @@ struct HomeGridView: View {
             }
         }
         .onAppear { titleAppeared(entry) }
-        .onDisappear { visibleTitles.keys.remove(entry.key) }
+        .onDisappear { visibleTitles.titles.removeValue(forKey: entry.key) }
         .id(entry.key)
     }
 
@@ -504,7 +516,12 @@ struct HomeGridView: View {
 }
 
 /// Observes the enclosing SwiftUI scroll view without taking over its delegate.
-private struct WaterfallScrollActivityObserver: UIViewRepresentable {
+final class HomeTitleScrollState {
+    var active = false
+    var pending = false
+}
+
+struct WaterfallScrollActivityObserver: UIViewRepresentable {
     var onChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange) }

@@ -24,7 +24,12 @@ struct HomeChapterListView: View {
     // chapter list rows share the manga list cover height slider
     @State private var coverHeight: CGFloat = 100
 
-    @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @State private var titleScroll = HomeTitleScrollState()
+    @State private var titleRefresh = 0
+    private var titleStore: TitleTranslationStore {
+        _ = titleRefresh
+        return .shared
+    }
 
     init(
         source: AidokuRunner.Source,
@@ -138,6 +143,18 @@ struct HomeChapterListView: View {
                 }
                 .task {
                     enqueueAutoTranslations()
+                }
+                .background {
+                    WaterfallScrollActivityObserver { scrolling in
+                        titleScroll.active = scrolling
+                        if !scrolling, titleScroll.pending {
+                            titleScroll.pending = false
+                            titleRefresh &+= 1
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.didChangeNotification)) { _ in
+                    if titleScroll.active { titleScroll.pending = true } else { titleRefresh &+= 1 }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { notification in
                     guard notification.userInfo?["changedKeys"] == nil else { return }
