@@ -647,6 +647,7 @@ extension BrowseViewController {
 // MARK: - Search Results
 extension BrowseViewController: UISearchResultsUpdating {
     func updateSearchResults(for searchController: UISearchController) {
+        guard searchController.searchBar.searchTextField.markedTextRange == nil else { return }
         viewModel.search(query: searchController.searchBar.text)
         if hasAppliedInitialSnapshot {
             // only refresh if sources have already loaded
