@@ -596,6 +596,35 @@ enum TitleTranslator {
 /// inside a SwiftUI translation task. Requests queue up here; a
 /// `SystemTranslationHost` view mounted on the page drains the queue
 /// with the session the framework hands it.
+// A timed-out Apple call may ignore cancellation. Allow one replacement,
+// then fail fast until one of the two outstanding calls actually exits.
+@MainActor
+private final class TranslationRunnerGate {
+    private var current: UUID?
+    private var retired = Set<UUID>()
+    var running: Bool { current != nil }
+    var blocked: Bool { retired.count >= 2 }
+
+    func start() -> UUID? {
+        guard !running, !blocked else { return nil }
+        let token = UUID()
+        current = token
+        return token
+    }
+
+    func retire() {
+        if let current { retired.insert(current) }
+        current = nil
+    }
+
+    func finish(_ token: UUID) -> Bool {
+        if retired.remove(token) != nil { return false }
+        guard current == token else { return false }
+        current = nil
+        return true
+    }
+}
+
 @available(iOS 18.0, *)
 @MainActor
 final class SystemTranslationBridge: ObservableObject {
@@ -618,7 +647,8 @@ final class SystemTranslationBridge: ObservableObject {
     private var pending: [QueuedRequest] = []
     private var continuations: [UUID: CheckedContinuation<String?, Never>] = [:]
     private var pendingRequestWaiters: [(minimumCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
-    private var running = false
+    private let runners = TranslationRunnerGate()
+    private var activeID: UUID?
     private var configurationGeneration: UInt64 = 0
 
     /// The source language picked on the translation settings page.
@@ -653,6 +683,7 @@ final class SystemTranslationBridge: ObservableObject {
     }
 
     func translate(_ text: String) async -> String? {
+        guard !runners.blocked, continuations.count < 12 else { return nil }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -675,7 +706,7 @@ final class SystemTranslationBridge: ObservableObject {
                         source: wantedSource,
                         target: Locale.Language(identifier: "zh-Hans")
                     )
-                } else if !running {
+                } else if !runners.running {
                     // Wake the idle session so it picks the item up. While
                     // a session is active, its loop consumes new requests.
                     configuration?.invalidate()
@@ -705,10 +736,10 @@ final class SystemTranslationBridge: ObservableObject {
         translate: @escaping (String) async throws -> String
     ) async {
         // A host's closure may reach the actor after its configuration was replaced.
-        guard generation == configurationGeneration, !running else { return }
-        running = true
-        defer {
-            running = false
+        guard generation == configurationGeneration, let token = runners.start() else { return }
+        defer { finishRun(token, generation: generation) }
+        func finishRun(_ token: UUID, generation: UInt64) {
+            guard runners.finish(token) else { return }
             if generation != configurationGeneration {
                 // A replacement-language host may have arrived while the
                 // old runner was unwinding. Re-wake it after releasing the
@@ -726,12 +757,15 @@ final class SystemTranslationBridge: ObservableObject {
             generation == configurationGeneration
         {
             let request = pending.removeFirst()
+            activeID = request.id
             let result: String?
             do {
                 result = try await translate(request.text)
             } catch {
                 result = nil
             }
+            guard activeID == request.id else { return }
+            activeID = nil
             continuations.removeValue(forKey: request.id)?.resume(
                 returning: Task.isCancelled || generation != configurationGeneration ? nil : result
             )
@@ -753,6 +787,12 @@ final class SystemTranslationBridge: ObservableObject {
     private func cancelRequest(id: UUID) {
         pending.removeAll { $0.id == id }
         continuations.removeValue(forKey: id)?.resume(returning: nil)
+        guard activeID == id else { return }
+        activeID = nil
+        runners.retire()
+        configurationGeneration &+= 1
+        if runners.blocked { failPendingRequests() }
+        configuration?.invalidate()
     }
 
     private func failPendingRequests() {
@@ -803,21 +843,21 @@ final class SystemBatchTranslationBridge: ObservableObject {
     @Published var configuration: TranslationSession.Configuration?
     private var pending: [Request] = []
     private var active: [String: Request] = [:]
-    private var running = false
-    private var stalled = false
+    private let runners = TranslationRunnerGate()
+    private var epoch: UInt64 = 0
 
     init(sourceLanguage: Locale.Language) {
         self.sourceLanguage = sourceLanguage
     }
 
     func translate(id: String, text: String, deadline: DispatchTime) async -> String? {
-        guard !Task.isCancelled, !stalled, pending.count + active.count < 12,
+        guard !Task.isCancelled, !runners.blocked, pending.count + active.count < 12,
               deadline > DispatchTime.now() else { return nil }
         let token = id + UUID().uuidString
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 pending.append(Request(id: token, text: text, continuation: continuation))
-                if !running, pending.count == 1 { wake() }
+                if !runners.running, pending.count == 1 { wake() }
                 DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
                     self?.expire(token)
                 }
@@ -838,34 +878,37 @@ final class SystemBatchTranslationBridge: ObservableObject {
     }
 
     // Resume callers independently of the framework's cancellation behavior.
-    // Never spawn another runner over a stuck call for the same language.
+    // Retire the entire batch only when its last live caller expires.
     private func expire(_ token: String) {
         if let index = pending.firstIndex(where: { $0.id == token }) {
             pending.remove(at: index).continuation.resume(returning: nil)
         } else if let request = active.removeValue(forKey: token) {
             request.continuation.resume(returning: nil)
             if active.isEmpty {
-                stalled = true
+                epoch &+= 1
+                runners.retire()
+                if runners.blocked {
+                    for item in pending { item.continuation.resume(returning: nil) }
+                    pending.removeAll()
+                }
                 configuration?.invalidate()
-                for item in pending { item.continuation.resume(returning: nil) }
-                pending.removeAll()
             }
         }
     }
 
     func run(session: TranslationSession) async {
-        guard !running else { return }
-        running = true
+        guard let token = runners.start() else { return }
+        let generation = epoch
         defer {
-            running = false
-            stalled = false
-            if !pending.isEmpty { wake() }
+            if runners.finish(token), !pending.isEmpty { wake() }
         }
-        while !pending.isEmpty, !Task.isCancelled, !stalled {
+        while !pending.isEmpty, !Task.isCancelled {
             let requests = pending.map { TranslationSession.Request(sourceText: $0.text, clientIdentifier: $0.id) }
             for item in pending { active[item.id] = item }
             pending.removeAll()
-            if let responses = try? await session.translations(from: requests), !Task.isCancelled {
+            let responses = try? await session.translations(from: requests)
+            guard generation == epoch else { return }
+            if let responses, !Task.isCancelled {
                 for response in responses {
                     guard let token = response.clientIdentifier else { continue }
                     active.removeValue(forKey: token)?.continuation.resume(returning: response.targetText)
