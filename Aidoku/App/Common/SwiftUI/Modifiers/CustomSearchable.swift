@@ -129,7 +129,8 @@ private struct CustomSearchBar: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: NavSearchBarWrapper, context: Context) {
         context.coordinator.parent = self
         let searchBar = controller.searchController.searchBar
-        // Reassigning text can end input-method composition, even when the text is unchanged.
+        // Leave UIKit in control of text, keyboard traits and focus while composing.
+        guard !enabled || searchBar.searchTextField.markedTextRange == nil else { return }
         if searchBar.searchTextField.markedTextRange == nil, searchBar.text != searchText {
             searchBar.text = searchText
         }
@@ -146,7 +147,10 @@ private struct CustomSearchBar: UIViewControllerRepresentable {
         controller.searchController.hidesNavigationBarDuringPresentation = hidesNavigationBarDuringPresentation
         if let focused {
             // putting this in a task slightly delays it, allowing the search bar to show before we focus it
-            Task {
+            Task { @MainActor [weak controller] in
+                guard let controller, self.focused == focused,
+                      controller.searchController.searchBar.searchTextField.markedTextRange == nil
+                else { return }
                 if focused {
                     if !controller.searchController.isActive {
                         controller.searchController.isActive = true
