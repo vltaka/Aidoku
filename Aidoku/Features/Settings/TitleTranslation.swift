@@ -76,6 +76,9 @@ final class TitleTranslationStore: ObservableObject {
 
     private let defaults: UserDefaults?
     private let defaultsKey = "TitleTranslation.translations"
+    // Visibility is reset by the switch. Provenance lasts until removal.
+    private(set) var manualTranslationKeys: Set<String> = []
+    private let manualTranslationKeysKey = "TitleTranslation.manualTranslationKeys"
     private let manualKeysKey = "TitleTranslation.manualKeys"
 
     /// Change notifications are coalesced: an auto-translate wave
@@ -174,6 +177,7 @@ final class TitleTranslationStore: ObservableObject {
             guard let self else { return }
             self.persistScheduled = false
             self.defaults?.set(self.translations, forKey: self.defaultsKey)
+            self.defaults?.set(Array(self.manualTranslationKeys), forKey: self.manualTranslationKeysKey)
             self.defaults?.set(Array(self.manualKeys), forKey: self.manualKeysKey)
         }
     }
@@ -182,6 +186,7 @@ final class TitleTranslationStore: ObservableObject {
         self.defaults = defaults
         translations = defaults?.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
         manualKeys = Set(defaults?.stringArray(forKey: manualKeysKey) ?? [])
+        manualTranslationKeys = Set(defaults?.stringArray(forKey: manualTranslationKeysKey) ?? []).union(manualKeys)
     }
 
     static func key(sourceKey: String, mangaKey: String) -> String {
@@ -247,6 +252,7 @@ final class TitleTranslationStore: ObservableObject {
         let key = Self.key(sourceKey: sourceKey, mangaKey: mangaKey)
         guard !manualKeys.contains(key) else { return }
         manualKeys.insert(key)
+        manualTranslationKeys.insert(key)
         persistSoon()
         bumpRevision()
         postContentChange(changedKey: key)
@@ -284,6 +290,7 @@ final class TitleTranslationStore: ObservableObject {
         let key = Self.key(sourceKey: sourceKey, mangaKey: mangaKey)
         translations.removeValue(forKey: key)
         manualKeys.remove(key)
+        manualTranslationKeys.remove(key)
         bumpRevision()
         persistSoon()
         postContentChange(changedKey: key)
@@ -293,6 +300,8 @@ final class TitleTranslationStore: ObservableObject {
         generation &+= 1
         translations = [:]
         manualKeys = []
+        manualTranslationKeys = []
+        defaults?.removeObject(forKey: manualTranslationKeysKey)
         inFlight = []
         bumpRevision()
         defaults?.removeObject(forKey: defaultsKey)
@@ -328,7 +337,7 @@ final class TitleTranslationStore: ObservableObject {
 
         let key = Self.key(sourceKey: sourceKey, mangaKey: mangaKey)
         endTranslating(key)
-        guard let result, result != originalTitle else { return }
+        guard manual || !manualTranslationKeys.contains(key), let result, result != originalTitle else { return }
         setTranslation(result, sourceKey: sourceKey, mangaKey: mangaKey)
         if manual {
             markManual(sourceKey: sourceKey, mangaKey: mangaKey)
@@ -476,7 +485,7 @@ enum TitleTranslator {
 
     fileprivate static func translateText(_ text: String) async -> String? {
         let defaults = UserDefaults.standard
-        let engine = defaults.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
+        let engine = defaults.string(forKey: TitleTranslationKeys.engine) ?? "system"
         switch engine {
             case "system":
                 if #available(iOS 18.0, *) {
@@ -494,6 +503,7 @@ enum TitleTranslator {
                 guard !url.isEmpty, !model.isEmpty else { return nil }
                 return await chatCompletion(url: url, apiKey: apiKey.isEmpty ? nil : apiKey, model: model, text: text)
             default: // keyless
+                guard engine == "keyless" else { return nil }
                 let service = defaults.string(forKey: TitleTranslationKeys.keylessService) ?? "index"
                 switch service {
                     case "kilo":
@@ -650,6 +660,9 @@ final class SystemTranslationBridge: ObservableObject {
                     continuation.resume(returning: nil)
                     return
                 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+                    self?.cancelRequest(id: id)
+                }
                 pending.append(QueuedRequest(id: id, text: text))
                 continuations[id] = continuation
                 resumePendingRequestWaiters()
@@ -778,183 +791,94 @@ struct SystemTranslationHost: View {
 /// queued titles are submitted to the framework as one batch instead
 /// of one at a time.
 @available(iOS 18.0, *)
+@MainActor
 final class SystemBatchTranslationBridge: ObservableObject {
+    private struct Request {
+        let id: String
+        let text: String
+        let continuation: CheckedContinuation<String?, Never>
+    }
+
     let sourceLanguage: Locale.Language
-
     @Published var configuration: TranslationSession.Configuration?
-
-    private let lock = NSLock()
-    private var pending: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)] = []
+    private var pending: [Request] = []
+    private var active: [String: Request] = [:]
     private var running = false
-    private var summoned = false
-    private var configurationCreated = false
+    private var stalled = false
 
     init(sourceLanguage: Locale.Language) {
         self.sourceLanguage = sourceLanguage
     }
 
-    private var summonGeneration: UInt64 = 0
-
-    // The batch timeout only starts after SwiftUI supplies a session.
-    // Release waiting callers if the host never starts that session.
-    private func watchSessionStart(_ generation: UInt64) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            guard self.summoned, !self.running, self.summonGeneration == generation else {
-                self.lock.unlock()
-                return
+    func translate(id: String, text: String, deadline: DispatchTime) async -> String? {
+        guard !Task.isCancelled, !stalled, pending.count + active.count < 12,
+              deadline > DispatchTime.now() else { return nil }
+        let token = id + UUID().uuidString
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pending.append(Request(id: token, text: text, continuation: continuation))
+                if !running, pending.count == 1 { wake() }
+                DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+                    self?.expire(token)
+                }
             }
-            let waiting = self.pending
-            self.pending.removeAll()
-            self.summoned = false
-            self.lock.unlock()
-            for request in waiting {
-                request.continuation.resume(returning: nil)
-            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.expire(token) }
         }
     }
 
-    func translate(id: String, text: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            pending.append((id: id, text: text, continuation: continuation))
-            // Summon a session at most once per burst: the first call
-            // creates the configuration, and a later call only prods
-            // the framework when no session is alive or on its way.
-            // Invalidating on every call (the manual bridge's habit,
-            // harmless at human tapping pace) churned the session
-            // dozens of times per page here, so no batch ever
-            // survived long enough to run.
-            let action: String
-            if !configurationCreated && !summoned {
-                configurationCreated = true
-                summoned = true
-                action = "set"
-            } else if configurationCreated && !running && !summoned {
-                summoned = true
-                action = "summon"
-            } else {
-                action = "queue"
-            }
-            if action != "queue" {
-                summonGeneration &+= 1
-                watchSessionStart(summonGeneration)
-            }
-            lock.unlock()
-            if action == "set" {
-                DispatchQueue.main.async {
-                    self.configuration = TranslationSession.Configuration(
-                        source: self.sourceLanguage,
-                        target: Locale.Language(identifier: "zh-Hans")
-                    )
-                }
-            } else if action == "summon" {
-                DispatchQueue.main.async {
-                    self.configuration?.invalidate()
-                }
+    private func wake() {
+        if configuration == nil {
+            configuration = TranslationSession.Configuration(
+                source: sourceLanguage, target: Locale.Language(identifier: "zh-Hans")
+            )
+        } else {
+            configuration?.invalidate()
+        }
+    }
+
+    // Resume callers independently of the framework's cancellation behavior.
+    // Never spawn another runner over a stuck call for the same language.
+    private func expire(_ token: String) {
+        if let index = pending.firstIndex(where: { $0.id == token }) {
+            pending.remove(at: index).continuation.resume(returning: nil)
+        } else if let request = active.removeValue(forKey: token) {
+            request.continuation.resume(returning: nil)
+            if active.isEmpty {
+                stalled = true
+                configuration?.invalidate()
+                for item in pending { item.continuation.resume(returning: nil) }
+                pending.removeAll()
             }
         }
     }
 
     func run(session: TranslationSession) async {
-        lock.lock()
-        summoned = false
-        guard !running else {
-            lock.unlock()
-            return
-        }
+        guard !running else { return }
         running = true
-        lock.unlock()
-        defer { finishRun() }
-        while true {
-            lock.lock()
-            let batch = Array(pending.prefix(24))
-            if !batch.isEmpty {
-                pending.removeFirst(batch.count)
-            }
-            lock.unlock()
-            guard !batch.isEmpty else { break }
-            // a timed-out batch invalidated its session (see runBatch);
-            // stop here and let the fresh session's run pick up the rest
-            if await runBatch(session: session, batch: batch) {
-                break
-            }
+        defer {
+            running = false
+            stalled = false
+            if !pending.isEmpty { wake() }
         }
-    }
-
-    private func finishRun() {
-        lock.lock()
-        running = false
-        let needsSession = !pending.isEmpty && !summoned
-        if needsSession {
-            summoned = true
-            summonGeneration &+= 1
-            watchSessionStart(summonGeneration)
-        }
-        lock.unlock()
-        if needsSession {
-            DispatchQueue.main.async {
-                self.configuration?.invalidate()
-            }
-        }
-    }
-
-    /// One batch with a cooperative time limit. Task groups still wait
-    /// for the framework call to finish after requesting cancellation.
-    private func runBatch(
-        session: TranslationSession,
-        batch: [(id: String, text: String, continuation: CheckedContinuation<String?, Never>)]
-    ) async -> Bool {
-        actor Collector {
-            var results: [String: String] = [:]
-            func add(id: String, text: String) {
-                results[id] = text
-            }
-            func snapshot() -> [String: String] {
-                results
-            }
-        }
-        let collector = Collector()
-        let timedOut = await withTaskGroup(of: Bool.self) { group -> Bool in
-            group.addTask {
-                do {
-                    let requests = batch.map {
-                        TranslationSession.Request(sourceText: $0.text, clientIdentifier: $0.id)
-                    }
-                    let responses = try await session.translations(from: requests)
-                    for response in responses {
-                        if let id = response.clientIdentifier {
-                            await collector.add(id: id, text: response.targetText)
-                        }
-                    }
-                } catch {
-                    // partial results stay in the collector
-                }
-                return false
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 45_000_000_000)
-                return true
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            if first {
-                await MainActor.run {
-                    self.configuration?.invalidate()
+        while !pending.isEmpty, !Task.isCancelled, !stalled {
+            let requests = pending.map { TranslationSession.Request(sourceText: $0.text, clientIdentifier: $0.id) }
+            for item in pending { active[item.id] = item }
+            pending.removeAll()
+            if let responses = try? await session.translations(from: requests), !Task.isCancelled {
+                for response in responses {
+                    guard let token = response.clientIdentifier else { continue }
+                    active.removeValue(forKey: token)?.continuation.resume(returning: response.targetText)
                 }
             }
-            return first
+            for request in active.values { request.continuation.resume(returning: nil) }
+            active.removeAll()
         }
-        let results = await collector.snapshot()
-        for item in batch {
-            item.continuation.resume(returning: results[item.id])
-        }
-        return timedOut
     }
 }
 
 @available(iOS 18.0, *)
+@MainActor
 enum SystemBatchTranslation {
     static let japanese = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ja"))
     static let english = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "en"))
@@ -992,55 +916,63 @@ enum SystemTitleTranslator {
             segments = AutoTitleTranslator.languageSegments(for: body)
         }
 
-        var translatedBody = ""
+        let deadline = DispatchTime.now() + 45
+        var output = ""
+        var retried = false
         var changed = false
         for (index, segment) in segments.enumerated() {
+            guard !Task.isCancelled, DispatchTime.now() < deadline else { return nil }
             guard let code = segment.language else {
-                translatedBody += segment.text
+                output += segment.text
                 continue
             }
-            let translated: String?
             if code == "zh-Hant" {
-                let converted = segment.text.applyingTransform(
-                    StringTransform("Traditional-Simplified"),
-                    reverse: false
-                )
-                if let converted, converted != segment.text {
-                    translated = converted
-                } else if let bridge = SystemBatchTranslation.bridge(for: code) {
-                    translated = await bridge.translate(id: "\(id)-segment-\(index)", text: segment.text)
-                } else {
-                    translated = converted
-                }
-            } else if let bridge = SystemBatchTranslation.bridge(for: code) {
-                translated = await bridge.translate(id: "\(id)-segment-\(index)", text: segment.text)
-            } else {
-                translated = nil
+                let simplified = simplify(segment.text)
+                output += simplified
+                changed = changed || simplified != segment.text
+                continue
             }
-            if let translated, translated != segment.text {
-                translatedBody += translated
-                changed = true
-            } else {
-                translatedBody += segment.text
+            let original = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !original.isEmpty, let range = segment.text.range(of: original),
+                  let bridge = await SystemBatchTranslation.bridge(for: code) else { return nil }
+            let requestID = "\(id)-\(index)"
+            var result = await bridge.translate(id: requestID, text: original, deadline: deadline)
+            if !valid(result, for: original), !retried, !Task.isCancelled, DispatchTime.now() < deadline {
+                retried = true
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, DispatchTime.now() < deadline else { return nil }
+                result = await bridge.translate(id: requestID, text: original, deadline: deadline)
             }
+            guard let result, valid(result, for: original) else { return nil }
+            let simplified = simplify(result.trimmingCharacters(in: .whitespacesAndNewlines))
+            output += segment.text.replacingCharacters(in: range, with: simplified)
+            changed = changed || simplified != original
         }
-        if changed {
-            let spliced = AutoTitleTranslator.replacingBody(in: text, with: translatedBody)
-            if spliced != text {
-                return spliced
-            }
+        if changed, !Task.isCancelled, DispatchTime.now() < deadline, valid(output, for: body) {
+            return AutoTitleTranslator.replacingBody(in: text, with: output)
         }
-        // The pinned session could not place the text (or was never
-        // reached): the shared session, whose source follows the
-        // settings page, is the last resort — manual path only, so
-        // auto-translation can never surface its language picker.
-        if allowSharedFallback {
-            let whole = await SystemTranslationBridge.shared.translate(text)
-            if let whole, whole != text {
-                return whole
-            }
+        // Only an explicit manual request may open the system language picker.
+        if allowSharedFallback, !retried, !Task.isCancelled,
+           let whole = await SystemTranslationBridge.shared.translate(body), valid(whole, for: body) {
+            return AutoTitleTranslator.replacingBody(in: text, with: simplify(whole))
         }
         return nil
+    }
+
+    private static func simplify(_ text: String) -> String {
+        text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+    }
+
+    static func valid(_ result: String?, for original: String) -> Bool {
+        guard let text = result?.trimmingCharacters(in: .whitespacesAndNewlines),
+              AutoTitleTranslator.containsHan(text), !AutoTitleTranslator.containsKanaOrHangul(text)
+        else { return false }
+        guard !AutoTitleTranslator.hasEnglishPhrase(text) else { return false }
+        func normalized(_ value: String) -> String {
+            value.folding(options: [.widthInsensitive, .caseInsensitive], locale: nil)
+                .filter { $0.isLetter || $0.isNumber }
+        }
+        return normalized(text) != normalized(original)
     }
 }
 
@@ -1189,102 +1121,95 @@ struct LanguageDownloadHosts: View {
 /// or ambiguous titles are left unchanged, while failed attempts become
 /// eligible for retry when their page is enqueued again.
 enum AutoTitleTranslator {
-    /// The queued generation lets a fresh request replace a stale queued
-    /// entry after clear-all without letting the old entry become eligible
-    /// again when the pump resumes.
-    private static var queued: [String: UInt64] = [:]
-    private static var pending: [(sourceKey: String, mangaKey: String, title: String, generation: UInt64)] = []
-    private static var pumpRunning = false
-    private static let waveSize = 6
-
-    static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)]) {
-        guard TitleTranslationStore.shared.isAutoTranslateEnabled(sourceKey: sourceKey) else { return }
-        let store = TitleTranslationStore.shared
-        let generation = store.generation
-        for entry in entries {
-            let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
-            guard
-                !entry.title.isEmpty,
-                store.translations[key] == nil,
-                !store.inFlight.contains(key),
-                queued[key] != generation
-            else {
-                continue
-            }
-            queued[key] = generation
-            pending.append((sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title, generation: generation))
-        }
-        // start the pump whenever anything is waiting, not only when
-        // this call added a new title: after the switch was turned off
-        // mid-queue, the remaining titles are still in `pending` with
-        // their keys already in `queued`, so re-enabling — which only
-        // re-enqueues the visible page — adds nothing new, and gating
-        // on that left the rest of the queue untranslated until the
-        // app relaunched
-        guard !pending.isEmpty, !pumpRunning else { return }
-        pumpRunning = true
-        Task { @MainActor in
-            await runPump()
-        }
+    private struct Item {
+        let sourceKey: String
+        let mangaKey: String
+        let title: String
+        let generation: UInt64
+        let system: Bool
+        var key: String { TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: mangaKey) }
     }
 
-    /// Works the queue one small wave at a time: a wave is
-    /// translated together, then the next one starts. The top of
-    /// the page finishes first instead of the whole page racing at
-    /// once — a first-open burst no longer lands as dozens of
-    /// translations (and the list reloads they cause) in the same
-    /// few seconds the user starts scrolling. A wave is drawn from
-    /// the titles whose source currently has auto-translate on
-    /// (the global switch or that source's own); titles from a
-    /// source that is off stay queued, and the pump stops when
-    /// nothing queued is currently enabled — re-enabling a source
-    /// re-enqueues its visible page, which restarts the pump and
-    /// picks the waiting titles back up.
+    @MainActor private static var pending: [Item] = []
+    @MainActor private static var running = 0
+    @MainActor private static var cooldownGeneration: UInt64 = 0
+    @MainActor private static var cooldown: [String: Date] = [:]
+    private static let maxPending = 96
+
     @MainActor
-    private static func runPump() async {
+    static func enqueue(sourceKey: String, entries: [(mangaKey: String, title: String)], prioritize: Bool = false) {
         let store = TitleTranslationStore.shared
-        while !pending.isEmpty {
-            let generation = store.generation
-            var wave: [(sourceKey: String, mangaKey: String, title: String)] = []
-            var remaining: [(sourceKey: String, mangaKey: String, title: String, generation: UInt64)] = []
-            for item in pending {
-                // Entries from before clear-all are discarded, not promoted
-                // into fresh work merely because the pump resumed afterwards.
-                guard item.generation == generation else { continue }
-                if wave.count < waveSize, store.isAutoTranslateEnabled(sourceKey: item.sourceKey) {
-                    wave.append((sourceKey: item.sourceKey, mangaKey: item.mangaKey, title: item.title))
+        guard store.isAutoTranslateEnabled(sourceKey: sourceKey) else { return }
+        let system = (UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "system") == "system"
+        if cooldownGeneration != store.generation {
+            cooldown.removeAll()
+            cooldownGeneration = store.generation
+        }
+        let now = Date()
+        pending.removeAll { $0.generation != store.generation || $0.system != system }
+        var keys = Set(pending.map(\.key))
+        var promoted: [Item] = []
+        for entry in entries {
+            if (prioritize ? promoted.count : pending.count) >= maxPending { break }
+            let key = TitleTranslationStore.key(sourceKey: sourceKey, mangaKey: entry.mangaKey)
+            guard !entry.title.isEmpty, !store.inFlight.contains(key),
+                  (cooldown[key] ?? .distantPast) <= now else { continue }
+            if let saved = store.translations[key] {
+                guard system, !store.manualTranslationKeys.contains(key) else { continue }
+                let body = titleBody(for: saved)
+                guard !containsHan(body) || containsKanaOrHangul(body) || hasEnglishPhrase(body) else { continue }
+            }
+            if !keys.insert(key).inserted {
+                guard prioritize, let index = pending.firstIndex(where: { $0.key == key }) else { continue }
+                pending.remove(at: index)
+            }
+            let item = Item(sourceKey: sourceKey, mangaKey: entry.mangaKey, title: entry.title,
+                            generation: store.generation, system: system)
+            if prioritize { promoted.append(item) } else { pending.append(item) }
+        }
+        if !promoted.isEmpty {
+            pending = Array((promoted + pending).prefix(maxPending))
+        }
+        pump()
+    }
+
+    @MainActor
+    private static func pump() {
+        let store = TitleTranslationStore.shared
+        while running < 3, !pending.isEmpty {
+            let item = pending.removeFirst()
+            let key = item.key
+            guard item.generation == store.generation, !store.inFlight.contains(key),
+                  store.translations[key] == nil || !store.manualTranslationKeys.contains(key),
+                  store.isAutoTranslateEnabled(sourceKey: item.sourceKey),
+                  item.system == ((UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "system") == "system")
+            else { continue }
+            running += 1
+            store.beginTranslating(key)
+            Task { @MainActor in
+                let result: String?
+                if item.system {
+                    if #available(iOS 18.0, *) {
+                        result = await SystemTitleTranslator.translate(item.title, id: key, allowSharedFallback: false)
+                    } else { result = nil }
                 } else {
-                    remaining.append(item)
+                    result = await TitleTranslator.translateText(item.title)
                 }
-            }
-            pending = remaining
-            guard !wave.isEmpty else { break }
-            let engine = UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "keyless"
-            if engine == "system" {
-                guard #available(iOS 18.0, *) else {
-                    for item in wave {
-                        let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
-                        if queued[key] == generation {
-                            queued.removeValue(forKey: key)
-                        }
+                if item.generation == store.generation {
+                    if result == nil || result == item.title {
+                        if cooldown.count >= 512 { cooldown.removeAll() }
+                        cooldown[key] = Date().addingTimeInterval(120)
                     }
-                    break
+                    let enabled = store.isAutoTranslateEnabled(sourceKey: item.sourceKey)
+                        && item.system == ((UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "system") == "system")
+                    store.completeTranslation(enabled ? result : nil, originalTitle: item.title,
+                                              sourceKey: item.sourceKey, mangaKey: item.mangaKey,
+                                              generation: item.generation, manual: false)
                 }
-                await translateSystemWave(wave, store: store, generation: generation)
-            } else {
-                await translateApiWave(wave, generation: generation)
-            }
-            // Do not poison the session's queue after a failed attempt.
-            // Successful keys are already protected by the stored result;
-            // failed keys become eligible when the page enqueues them again.
-            for item in wave {
-                let key = TitleTranslationStore.key(sourceKey: item.sourceKey, mangaKey: item.mangaKey)
-                if store.translations[key] == nil, queued[key] == generation {
-                    queued.removeValue(forKey: key)
-                }
+                running -= 1
+                pump()
             }
         }
-        pumpRunning = false
     }
 
     @available(iOS 18.0, *)
@@ -1330,51 +1255,6 @@ enum AutoTitleTranslator {
         }
     }
 
-    /// The API engines keep their three-at-a-time limit, applied
-    /// as a sliding window inside the wave.
-    private static func translateApiWave(
-        _ wave: [(sourceKey: String, mangaKey: String, title: String)],
-        generation: UInt64
-    ) async {
-        await withTaskGroup(of: Void.self) { group in
-            var index = 0
-            while index < min(3, wave.count) {
-                let item = wave[index]
-                index += 1
-                group.addTask {
-                    await TitleTranslator.translateTitleAwaiting(
-                        sourceKey: item.sourceKey,
-                        mangaKey: item.mangaKey,
-                        title: item.title,
-                        expectedGeneration: generation,
-                        store: .shared
-                    ) { text in
-                        await TitleTranslator.translateText(text)
-                    }
-                }
-            }
-            while index < wave.count {
-                await group.next()
-                let item = wave[index]
-                index += 1
-                group.addTask {
-                    await TitleTranslator.translateTitleAwaiting(
-                        sourceKey: item.sourceKey,
-                        mangaKey: item.mangaKey,
-                        title: item.title,
-                        expectedGeneration: generation,
-                        store: .shared
-                    ) { text in
-                        await TitleTranslator.translateText(text)
-                    }
-                }
-            }
-        }
-    }
-
-    /// The title body without leading or trailing bracketed credits.
-    /// Brackets inside the actual title remain part of the body so the
-    /// original range can be replaced exactly after translation.
     static func titleBody(for title: String) -> String {
         let range = titleBodyRange(in: title)
         return String(title[range])
@@ -1531,7 +1411,7 @@ enum AutoTitleTranslator {
                     }
                 case .latin:
                     let detected = classifyLanguage(for: run.text)
-                    language = detected == "en" ? "en" : nil
+                    language = detected == "en" || hasEnglishPhrase(run.text) ? "en" : nil
                 case .other, .neutral:
                     language = nil
             }
@@ -1572,7 +1452,7 @@ enum AutoTitleTranslator {
     private static func characterScript(_ character: Character) -> CharacterScript {
         for scalar in character.unicodeScalars {
             switch scalar.value {
-                case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
+                case 0x3041...0x3096, 0x30A1...0x30FA, 0x30FC...0x30FF, 0xFF66...0xFF9D:
                     return .japanese
                 case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
                     return .korean
@@ -1616,6 +1496,29 @@ enum AutoTitleTranslator {
         }
     }
 
+    static func containsHan(_ text: String) -> Bool {
+        text.contains { characterScript($0) == .han }
+    }
+
+    static func containsKanaOrHangul(_ text: String) -> Bool {
+        text.contains {
+            let script = characterScript($0)
+            return script == .japanese || script == .korean
+        }
+    }
+
+    // A second signal for short English subtitles. Keep acronyms and
+    // romanized names out of the English session without stronger evidence.
+    private static let englishMarkers: Set<String> = [
+        "the", "this", "that", "with", "from", "your", "my", "our", "and", "for", "of", "is", "are"
+    ]
+
+    static func hasEnglishPhrase(_ text: String) -> Bool {
+        guard containsLatinText(text) else { return false }
+        let words = text.lowercased().split { !$0.isASCII || !$0.isLetter }
+        return words.count >= 2 && words.contains { englishMarkers.contains(String($0)) }
+    }
+
     static func containsLatinText(_ title: String) -> Bool {
         title.unicodeScalars.contains { scalar in
             switch scalar.value {
@@ -1634,7 +1537,7 @@ enum AutoTitleTranslator {
         var koreanMarks = 0
         for scalar in title.unicodeScalars {
             switch scalar.value {
-                case 0x3040...0x309F, 0x30A0...0x30FF, 0xFF66...0xFF9D:
+                case 0x3041...0x3096, 0x30A1...0x30FA, 0x30FC...0x30FF, 0xFF66...0xFF9D:
                     japaneseMarks += 1 // hiragana / katakana
                 case 0xAC00...0xD7AF, 0x1100...0x11FF, 0x3130...0x318F:
                     koreanMarks += 1 // hangul
@@ -1889,7 +1792,7 @@ final class TitleTranslateBadgeButton: UIButton {
 /// self-filled API), the keyless service picker, the custom API
 /// fields, and clearing every remembered translation.
 struct TitleTranslationSettingsView: View {
-    @AppStorage(TitleTranslationKeys.engine) private var engine = "keyless"
+    @AppStorage(TitleTranslationKeys.engine) private var engine = "system"
     @AppStorage(TitleTranslationKeys.keylessService) private var keylessService = "index"
     @AppStorage(TitleTranslationKeys.customBaseUrl) private var customBaseUrl = ""
     @AppStorage(TitleTranslationKeys.customApiKey) private var customApiKey = ""
@@ -1929,6 +1832,8 @@ struct TitleTranslationSettingsView: View {
                 Picker("翻译引擎", selection: $engine) {
                     if #available(iOS 18.0, *) {
                         Text("系统自带").tag("system")
+                    } else {
+                        Text("系统翻译需要 iOS 18").tag("system")
                     }
                     Text("不用 key").tag("keyless")
                     Text("自己填 API").tag("custom")
@@ -2001,7 +1906,7 @@ struct TitleTranslationSettingsView: View {
                         TitleTranslationStore.shared.autoTranslateSettingChanged(isOn: newValue)
                     }
             } footer: {
-                Text("打开后，列表里的标题会自动翻译：自动识别日语、韩语、英语和繁体中文；汉字等无法单独判断的内容会结合标题文字识别。需要系统翻译时，请先下载对应语言包。无法识别或引擎失败的标题会保留原文，可重新进入列表后再试。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
+                Text("打开后，列表里的标题会自动翻译：自动识别日语、韩语、英语和繁体中文；汉字等无法单独判断的内容会结合标题文字识别。需要系统翻译时，请先下载对应语言包。系统翻译失败不会改用联网服务，保留原文或已有译名。可手动重试，或两分钟后重新进入列表。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
             }
 
             if engine == "custom" {
@@ -2041,9 +1946,6 @@ struct TitleTranslationSettingsView: View {
             await loadLanguageStatuses()
         }
         .onAppear {
-            if #unavailable(iOS 18.0), engine == "system" {
-                engine = "keyless"
-            }
             // coming back to this page (the download may have finished
             // while the user was elsewhere in settings, or the app was
             // relaunched mid-download) re-checks the real statuses

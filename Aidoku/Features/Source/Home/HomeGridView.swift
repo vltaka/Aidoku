@@ -24,6 +24,11 @@ struct HomeGridView: View {
     @ObservedObject private var titleStore = TitleTranslationStore.shared
     @State private var displayedTitles: [String: String]
     @State private var isScrolling = false
+    // Track lazy cells without invalidating the grid on every appearance.
+    private final class VisibleTitles {
+        var keys = Set<String>()
+    }
+    @State private var visibleTitles = VisibleTitles()
     // the width the layout is actually computed from. it only follows
     // containerWidth while the app is active: in the app switcher the
     // system reports a transient size/orientation for this window, and
@@ -103,7 +108,10 @@ struct HomeGridView: View {
         .background {
             WaterfallScrollActivityObserver { scrolling in
                 isScrolling = scrolling
-                if !scrolling { refreshDisplayedTitles() }
+                if !scrolling {
+                    refreshDisplayedTitles()
+                    prioritizeVisibleTitles()
+                }
             }
         }
         .onChange(of: entries) { _ in
@@ -157,16 +165,34 @@ struct HomeGridView: View {
                 entries: entries.map { (mangaKey: $0.key, title: $0.title) }
             )
         }
-        .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { notification in
             if !isScrolling { refreshDisplayedTitles() }
-            // the auto-translate switch being flipped on (from the
-            // settings page or the navbar menu) starts translating
-            // what is already on screen, without leaving the page
+            guard notification.userInfo?["changedKeys"] == nil else { return }
+            prioritizeVisibleTitles()
             AutoTitleTranslator.enqueue(
                 sourceKey: source.key,
                 entries: entries.map { (mangaKey: $0.key, title: $0.title) }
             )
         }
+    }
+
+    private func titleAppeared(_ entry: AidokuRunner.Manga) {
+        guard visibleTitles.keys.insert(entry.key).inserted, !isScrolling else { return }
+        AutoTitleTranslator.enqueue(
+            sourceKey: source.key,
+            entries: [(mangaKey: entry.key, title: entry.title)],
+            prioritize: true
+        )
+    }
+
+    private func prioritizeVisibleTitles() {
+        let visible = entries.filter { visibleTitles.keys.contains($0.key) }
+        guard !visible.isEmpty else { return }
+        AutoTitleTranslator.enqueue(
+            sourceKey: source.key,
+            entries: visible.map { (mangaKey: $0.key, title: $0.title) },
+            prioritize: true
+        )
     }
 
     private func displayedTitle(for entry: AidokuRunner.Manga) -> String {
@@ -318,6 +344,8 @@ struct HomeGridView: View {
                 }
             }
         }
+        .onAppear { titleAppeared(entry) }
+        .onDisappear { visibleTitles.keys.remove(entry.key) }
         .id(entry.key)
     }
 
@@ -393,6 +421,8 @@ struct HomeGridView: View {
                 }
             }
         }
+        .onAppear { titleAppeared(entry) }
+        .onDisappear { visibleTitles.keys.remove(entry.key) }
         .id(entry.key)
     }
 

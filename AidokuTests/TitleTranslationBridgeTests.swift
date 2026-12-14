@@ -6,6 +6,38 @@ import Testing
 @MainActor
 struct TitleTranslationBridgeTests {
     @Test
+    func validatesTranslatedBody() {
+        #expect(!SystemTitleTranslator.valid("「東京」", for: "東京"))
+        #expect(!SystemTitleTranslator.valid("爱の物语", for: "愛の物語"))
+        #expect(!SystemTitleTranslator.valid("故事 The Last Day", for: "物語 The Last Day"))
+        #expect(SystemTitleTranslator.valid("爱与梦想", for: "愛與夢想"))
+        #expect(SystemTitleTranslator.valid("AI 的故事", for: "AIの物語"))
+        #expect(!AutoTitleTranslator.hasEnglishPhrase("Boku no Hero"))
+    }
+
+    @Test
+    func manualTitleSurvivesAutomaticRefresh() {
+        let store = TitleTranslationStore(defaults: nil)
+        let key = TitleTranslationStore.key(sourceKey: "s", mangaKey: "m")
+        store.setTranslation("手动译名", sourceKey: "s", mangaKey: "m")
+        store.markManual(sourceKey: "s", mangaKey: "m")
+        store.autoTranslateSettingChanged(isOn: false)
+        store.autoTranslateSettingChanged(isOn: true)
+        let generation = store.beginTranslating(key)
+        store.completeTranslation("自动译名", originalTitle: "My Story", sourceKey: "s", mangaKey: "m",
+                                  generation: generation, manual: false)
+        #expect(store.translations[key] == "手动译名")
+        #expect(!store.inFlight.contains(key))
+    }
+
+    @Test
+    func expiresWithoutSession() async {
+        let bridge = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "en"))
+        let result = await bridge.translate(id: "timeout", text: "My story", deadline: .now() + 0.05)
+        #expect(result == nil)
+    }
+
+    @Test
     func latinCharactersDoNotProveEnglish() {
         #expect(AutoTitleTranslator.scriptLanguage(for: "Boku no Hero") == nil)
         #expect(AutoTitleTranslator.classifyLanguage(for: "Boku no Hero") == nil)

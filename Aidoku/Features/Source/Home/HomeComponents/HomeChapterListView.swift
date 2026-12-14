@@ -139,7 +139,8 @@ struct HomeChapterListView: View {
                 .task {
                     enqueueAutoTranslations()
                 }
-                .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { _ in
+                .onReceive(NotificationCenter.default.publisher(for: TitleTranslationStore.contentDidChangeNotification)) { notification in
+                    guard notification.userInfo?["changedKeys"] == nil else { return }
                     // the auto-translate switch being flipped on (from
                     // the settings page or the navbar menu) starts
                     // translating what is already on screen

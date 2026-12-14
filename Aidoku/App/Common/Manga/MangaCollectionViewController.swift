@@ -96,6 +96,11 @@ class MangaCollectionViewController: BaseCollectionViewController {
         return hostingController
     }()
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        prioritizeVisibleTitles()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
 
@@ -426,18 +431,24 @@ extension MangaCollectionViewController {
             flushPendingCollectionUpdates()
         }
 
-        // auto-translate reaches the pages built on this controller
-        // (the source search page, the author/tag result pages) the
-        // same way it reaches the home components: whatever entries
-        // land here are offered to the pump, grouped by their source;
-        // the pump itself decides per source whether it is on, and
-        // titles it already attempted this session are skipped (glak)
+        enqueueTitles(entries)
+    }
+
+    private func prioritizeVisibleTitles() {
+        guard viewIfLoaded?.window != nil else { return }
+        let visible = collectionView.indexPathsForVisibleItems.sorted().compactMap {
+            dataSource.itemIdentifier(for: $0)
+        }
+        enqueueTitles(visible, prioritize: true)
+    }
+
+    private func enqueueTitles(_ entries: [AidokuRunner.Manga], prioritize: Bool = false) {
         var entriesBySource: [String: [(mangaKey: String, title: String)]] = [:]
         for entry in entries {
             entriesBySource[entry.sourceKey, default: []].append((mangaKey: entry.key, title: entry.title))
         }
         for (sourceKey, sourceEntries) in entriesBySource {
-            AutoTitleTranslator.enqueue(sourceKey: sourceKey, entries: sourceEntries)
+            AutoTitleTranslator.enqueue(sourceKey: sourceKey, entries: sourceEntries, prioritize: prioritize)
         }
     }
 
@@ -457,6 +468,8 @@ extension MangaCollectionViewController {
         } else {
             pendingGlobalTitleRefresh = true
             pendingTitleKeys.removeAll()
+            prioritizeVisibleTitles()
+            enqueueTitles(entries)
         }
         flushPendingCollectionUpdates()
     }
@@ -489,7 +502,9 @@ extension MangaCollectionViewController {
             snapshot.reloadItems(reloadItems)
         }
         if hasDataSourceUpdate || !reloadItems.isEmpty {
-            dataSource.apply(snapshot, animatingDifferences: false)
+            dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
+                if hasDataSourceUpdate { self?.prioritizeVisibleTitles() }
+            }
             needsRelayout = true
         }
         if needsRelayout, collectionView.collectionViewLayout is MangaWaterfallLayout {
@@ -672,12 +687,18 @@ extension MangaCollectionViewController {
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard scrollView == collectionView, !decelerate else { return }
-        DispatchQueue.main.async { [weak self] in self?.flushPendingCollectionUpdates() }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingCollectionUpdates()
+            self?.prioritizeVisibleTitles()
+        }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard scrollView == collectionView else { return }
-        DispatchQueue.main.async { [weak self] in self?.flushPendingCollectionUpdates() }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingCollectionUpdates()
+            self?.prioritizeVisibleTitles()
+        }
     }
 
     /// Put the scroll position back where the recorded anchor says
