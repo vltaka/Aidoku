@@ -483,7 +483,7 @@ extension SourceViewController {
 
         if collectionView.collectionViewLayout is MangaWaterfallLayout,
            AppSettings.appearance.layout.get() == .waterfall {
-            let runnerSource = await SourceManager.shared.source(for: source.key)
+            let runnerSource = await SourceManager.shared.source(for: source.id)
             let currentManga = await viewModel.uniqueManga()
             guard !Task.isCancelled, dataSourceUpdateGeneration == generation, currentManga == manga else { return }
             let width = CoverAspectPreloader.itemWidth(
