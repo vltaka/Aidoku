@@ -16,6 +16,82 @@ struct TitleTranslationBridgeTests {
     }
 
     @Test
+    func preferredChineseBodyUsesChineseAlternativeAndSimplifiesTraditional() {
+        let title = "[Artist] Watashi no Tenshi na Musume | 我的小天使女兒 [Chinese]"
+        #expect(AutoTitleTranslator.preferredChineseBody(in: title) == "我的小天使女儿")
+    }
+
+    @Test
+    func preferredChineseBodyPreservesParentheticalMetadata() {
+        let title = "Watashi no Tenshi na Musume | 我的故事（Blue Archive）"
+        #expect(AutoTitleTranslator.preferredChineseBody(in: title) == "我的故事（Blue Archive）")
+    }
+
+    @Test
+    func preferredChineseBodyRejectsChineseCandidateContainingKana() {
+        let title = "Watashi no Tenshi na Musume | 我的かな故事 [Chinese]"
+        #expect(AutoTitleTranslator.preferredChineseBody(in: title) == nil)
+    }
+
+    @Test
+    func romanizedJapaneseExamplesAreRecognizedIndependentlyOfNLanguage() {
+        #expect(AutoTitleTranslator.looksLikeRomanizedJapanese("Watashi no Tenshi na Musume"))
+        #expect(AutoTitleTranslator.looksLikeRomanizedJapanese("Bokukko Osananajimi no Mahiro to Watashi"))
+        #expect(AutoTitleTranslator.looksLikeRomanizedJapanese("Boku no Hero"))
+    }
+
+    @Test
+    func ordinaryEnglishIsNotClassifiedAsRomanizedJapanese() {
+        #expect(!AutoTitleTranslator.looksLikeRomanizedJapanese("This is my story"))
+        #expect(!AutoTitleTranslator.looksLikeRomanizedJapanese("Blue Archive"))
+    }
+
+    @Test
+    func uppercaseShortMetadataIsNotUntranslatedLatin() {
+        #expect(!AutoTitleTranslator.hasUntranslatedLatin("AI 的故事"))
+        #expect(!AutoTitleTranslator.hasUntranslatedLatin("VR 与 AI 的故事"))
+        #expect(!AutoTitleTranslator.hasUntranslatedLatin("AI/VR 的故事 (OVA)"))
+    }
+
+    @Test
+    func proseLatinRemainsUntranslated() {
+        #expect(AutoTitleTranslator.hasUntranslatedLatin("Watashi 的故事"))
+        #expect(AutoTitleTranslator.hasUntranslatedLatin("Blue Archive 的故事"))
+    }
+
+    @Test
+    func validRejectsPartialRomanizedTranslationButAcceptsChineseResult() {
+        #expect(!SystemTitleTranslator.valid(
+            "Watashi no Tenshi na Musume 我的女儿",
+            for: "Watashi no Tenshi na Musume"
+        ))
+        #expect(SystemTitleTranslator.valid("我的女儿", for: "Watashi no Tenshi na Musume"))
+    }
+
+    @Test
+    func chineseAlternativePreservesEventAndCredits() async {
+        let title = "(FF46) [Artist] Watashi no Tenshi na Musume | 我的小天使女兒 (Blue Archive) [Chinese]"
+        let result = await SystemTitleTranslator.translate(title, id: "existing-chinese", allowSharedFallback: false)
+        #expect(result == "(FF46) [Artist] 我的小天使女儿 (Blue Archive) [Chinese]")
+    }
+
+    @Test
+    func romanizedJapaneseRoutesToJapaneseWithoutTreatingLatinAsEnglish() {
+        let segments = AutoTitleTranslator.languageSegments(for: "Bokukko Osananajimi no Mahiro to Watashi")
+        #expect(segments.contains { $0.language == "ja" })
+        #expect(!segments.contains { $0.language == "en" })
+        #expect(!AutoTitleTranslator.looksLikeRomanizedJapanese("There is no time to go"))
+    }
+
+    @Test
+    func manualBridgeDoesNotQueueExpiredRequests() async {
+        let bridge = SystemTranslationBridge()
+        let result = await bridge.translate("My story", deadline: DispatchTime(uptimeNanoseconds: 0))
+        #expect(result == nil)
+        #expect(bridge.pendingRequestCount == 0)
+    }
+
+    @Test
     func manualTitleSurvivesAutomaticRefresh() {
         let store = TitleTranslationStore(defaults: nil)
         let key = TitleTranslationStore.key(sourceKey: "s", mangaKey: "m")

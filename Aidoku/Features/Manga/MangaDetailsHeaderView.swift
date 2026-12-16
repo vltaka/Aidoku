@@ -436,6 +436,23 @@ struct MangaDetailsHeaderView: View {
         }
     }
 
+    private func matchingGenreFilter(for tag: String, source: AidokuRunner.Source) async -> AidokuRunner.FilterValue? {
+        guard let filters = try? await source.getSearchFilters() else { return nil }
+        for filter in filters {
+            if case let .multiselect(value) = filter.value, value.isGenre,
+               let index = value.options.firstIndex(of: tag) {
+                let id = (value.ids ?? value.options)[index]
+                return .multiselect(id: filter.id, included: [id], excluded: [])
+            }
+            if case let .select(value) = filter.value, value.isGenre,
+               let index = value.options.firstIndex(of: tag) {
+                let id = (value.ids ?? value.options)[index]
+                return .select(id: filter.id, value: id)
+            }
+        }
+        return nil
+    }
+
     @ContentBuilder
     var tagsView: some View {
         if let tags = manga.tags, !tags.isEmpty {
@@ -454,14 +471,19 @@ struct MangaDetailsHeaderView: View {
                             name: tag
                         )
                         .fixedSize()
-                        if let source, let filter = source.matchingGenreFilter(for: tag) {
+                        if let source {
                             Button {
-                                let viewController = MangaListViewController(source: source, title: tag)
-                                viewController.baseFilters = [filter]
-                                viewController.getFilteredEntries = { page, filters in
-                                    try await source.getSearchMangaList(query: nil, page: page, filters: filters)
+                                Task { @MainActor in
+                                    let filter = await matchingGenreFilter(for: tag, source: source)
+                                        ?? source.matchingGenreFilter(for: tag)
+                                    guard let filter else { return }
+                                    let viewController = MangaListViewController(source: source, title: tag)
+                                    viewController.baseFilters = [filter]
+                                    viewController.getFilteredEntries = { page, filters in
+                                        try await source.getSearchMangaList(query: nil, page: page, filters: filters)
+                                    }
+                                    path.push(viewController)
                                 }
-                                path.push(viewController)
                             } label: {
                                 label
                             }

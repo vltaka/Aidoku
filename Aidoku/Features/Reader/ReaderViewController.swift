@@ -1455,7 +1455,11 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     }
 
     func setCompleted() {
-        guard !AppSettings.general.incognitoMode.get() else { return }
+        guard !AppSettings.general.incognitoMode.get(),
+              let totalPages = toolbarView.totalPages,
+              totalPages > 0,
+              currentPage >= max(1, totalPages - 2)
+        else { return }
 
         Task { [chaptersToMark] in
             await HistoryManager.shared.addHistory(

@@ -402,7 +402,18 @@ enum TitleTranslator {
                 generation: generation,
                 manual: true
             ) { text in
-                await translateText(text)
+                let result = await translateText(text)
+                if result == nil, !Task.isCancelled,
+                   (UserDefaults.standard.string(forKey: TitleTranslationKeys.engine) ?? "system") == "system" {
+                    await MainActor.run {
+                        guard store.generation == generation else { return }
+                        let message = AutoTitleTranslator.looksLikeRomanizedJapanese(text)
+                            ? "这个标题使用罗马字日语，苹果系统翻译未能生成完整中文。已有中文副标题会优先使用；否则保留原文，不会转用联网翻译。"
+                            : "苹果系统翻译未能生成完整中文。请检查所选原文语言与语言包后重试，本次保留原文。"
+                        UIApplication.shared.appDelegate?.presentAlert(title: "标题未能翻译", message: message)
+                    }
+                }
+                return result
             }
         }
     }
@@ -682,8 +693,9 @@ final class SystemTranslationBridge: ObservableObject {
         }
     }
 
-    func translate(_ text: String) async -> String? {
-        guard !runners.blocked, continuations.count < 12 else { return nil }
+    func translate(_ text: String, deadline: DispatchTime = .now() + 45) async -> String? {
+        guard !Task.isCancelled, DispatchTime.now() < deadline,
+              !runners.blocked, continuations.count < 12 else { return nil }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -691,7 +703,7 @@ final class SystemTranslationBridge: ObservableObject {
                     continuation.resume(returning: nil)
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
                     self?.cancelRequest(id: id)
                 }
                 pending.append(QueuedRequest(id: id, text: text))
@@ -951,52 +963,65 @@ enum SystemBatchTranslation {
 @available(iOS 18.0, *)
 enum SystemTitleTranslator {
     static func translate(_ text: String, id: String, allowSharedFallback: Bool) async -> String? {
-        let body = AutoTitleTranslator.titleBody(for: text)
-        let segments: [AutoTitleTranslator.LanguageSegment]
-        if let override = AutoTitleTranslator.configuredSourceCode() {
-            segments = [AutoTitleTranslator.LanguageSegment(language: override, text: body)]
-        } else {
-            segments = AutoTitleTranslator.languageSegments(for: body)
+        guard !Task.isCancelled else { return nil }
+        // A supplied Chinese alternative is a title, not another sentence to
+        // translate. Prefer it before asking the system to identify romaji.
+        if let chinese = AutoTitleTranslator.preferredChineseBody(in: text) {
+            return AutoTitleTranslator.replacingBody(in: text, with: chinese)
         }
-
+        let body = AutoTitleTranslator.titleBody(for: text)
         let deadline = DispatchTime.now() + 45
+        let detectedSegments = AutoTitleTranslator.languageSegments(for: body)
+        let segments = detectedSegments.map { segment in
+            guard segment.language == nil,
+                  AutoTitleTranslator.containsLatinLetters(segment.text),
+                  let override = AutoTitleTranslator.configuredSourceCode() else { return segment }
+            return AutoTitleTranslator.LanguageSegment(language: override, text: segment.text)
+        }
         var output = ""
         var retried = false
         var changed = false
-        for (index, segment) in segments.enumerated() {
-            guard !Task.isCancelled, DispatchTime.now() < deadline else { return nil }
-            guard let code = segment.language else {
-                output += segment.text
-                continue
-            }
-            if code == "zh-Hant" {
-                let simplified = simplify(segment.text)
-                output += simplified
-                changed = changed || simplified != segment.text
-                continue
-            }
-            let original = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !original.isEmpty, let range = segment.text.range(of: original),
-                  let bridge = await SystemBatchTranslation.bridge(for: code) else { return nil }
-            let requestID = "\(id)-\(index)"
-            var result = await bridge.translate(id: requestID, text: original, deadline: deadline)
-            if !valid(result, for: original), !retried, !Task.isCancelled, DispatchTime.now() < deadline {
-                retried = true
-                try? await Task.sleep(nanoseconds: 350_000_000)
+        func translatedBody() async -> String? {
+            for (index, segment) in segments.enumerated() {
                 guard !Task.isCancelled, DispatchTime.now() < deadline else { return nil }
-                result = await bridge.translate(id: requestID, text: original, deadline: deadline)
+                guard let code = segment.language else {
+                    output += segment.text
+                    continue
+                }
+                if code == "zh-Hant" {
+                    let simplified = simplify(segment.text)
+                    output += simplified
+                    changed = changed || simplified != segment.text
+                    continue
+                }
+                let original = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !original.isEmpty, let range = segment.text.range(of: original),
+                      let bridge = await SystemBatchTranslation.bridge(for: code) else { return nil }
+                let requestID = "\(id)-\(index)"
+                var result = await bridge.translate(id: requestID, text: original, deadline: deadline)
+                if !valid(result, for: original), !retried, !Task.isCancelled, DispatchTime.now() < deadline {
+                    retried = true
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled, DispatchTime.now() < deadline else { return nil }
+                    result = await bridge.translate(id: requestID, text: original, deadline: deadline)
+                }
+                guard let result, valid(result, for: original) else { return nil }
+                let simplified = simplify(result.trimmingCharacters(in: .whitespacesAndNewlines))
+                output += segment.text.replacingCharacters(in: range, with: simplified)
+                changed = changed || simplified != original
             }
-            guard let result, valid(result, for: original) else { return nil }
-            let simplified = simplify(result.trimmingCharacters(in: .whitespacesAndNewlines))
-            output += segment.text.replacingCharacters(in: range, with: simplified)
-            changed = changed || simplified != original
+            if changed, !Task.isCancelled, DispatchTime.now() < deadline, valid(output, for: body) {
+                return output
+            }
+            return nil
         }
-        if changed, !Task.isCancelled, DispatchTime.now() < deadline, valid(output, for: body) {
-            return AutoTitleTranslator.replacingBody(in: text, with: output)
+        if let translated = await translatedBody() {
+            return AutoTitleTranslator.replacingBody(in: text, with: translated)
         }
         // Only an explicit manual request may open the system language picker.
-        if allowSharedFallback, !retried, !Task.isCancelled,
-           let whole = await SystemTranslationBridge.shared.translate(body), valid(whole, for: body) {
+        if allowSharedFallback, !Task.isCancelled, DispatchTime.now() < deadline,
+           !AutoTitleTranslator.looksLikeRomanizedJapanese(body),
+           let whole = await SystemTranslationBridge.shared.translate(body, deadline: deadline), valid(whole, for: body) {
             return AutoTitleTranslator.replacingBody(in: text, with: simplify(whole))
         }
         return nil
@@ -1010,7 +1035,7 @@ enum SystemTitleTranslator {
         guard let text = result?.trimmingCharacters(in: .whitespacesAndNewlines),
               AutoTitleTranslator.containsHan(text), !AutoTitleTranslator.containsKanaOrHangul(text)
         else { return false }
-        guard !AutoTitleTranslator.hasEnglishPhrase(text) else { return false }
+        guard !AutoTitleTranslator.hasUntranslatedLatin(text) else { return false }
         func normalized(_ value: String) -> String {
             value.folding(options: [.widthInsensitive, .caseInsensitive], locale: nil)
                 .filter { $0.isLetter || $0.isNumber }
@@ -1200,7 +1225,8 @@ enum AutoTitleTranslator {
             if let saved = store.translations[key] {
                 guard system, !store.manualTranslationKeys.contains(key) else { continue }
                 let body = titleBody(for: saved)
-                guard !containsHan(body) || containsKanaOrHangul(body) || hasEnglishPhrase(body) else { continue }
+                guard !containsHan(body) || containsKanaOrHangul(body) || hasUntranslatedLatin(body)
+                        || preferredChineseBody(in: saved) != nil else { continue }
             }
             if !keys.insert(key).inserted {
                 guard prioritize, let index = pending.firstIndex(where: { $0.key == key }) else { continue }
@@ -1303,6 +1329,61 @@ enum AutoTitleTranslator {
         return String(title[range])
     }
 
+    /// Recognize a supplied Chinese alternative without treating a [Chinese]
+    /// edition tag as evidence that the preceding romanized title is Chinese.
+    static func preferredChineseBody(in title: String) -> String? {
+        let body = titleBody(for: title)
+        let alternatives = body.split(whereSeparator: { $0 == "|" || $0 == "｜" })
+        guard alternatives.count > 1 else { return nil }
+        for alternative in alternatives.dropFirst().reversed() {
+            let candidate = alternative.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prose = withoutTitleAnnotations(candidate)
+            guard prose.filter({ containsHan(String($0)) }).count >= 2,
+                  !containsKanaOrHangul(prose), !hasUntranslatedLatin(prose) else { continue }
+            return candidate.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? candidate
+        }
+        return nil
+    }
+
+    private static func withoutTitleAnnotations(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\([^()]*\)|（[^（）]*）|\[[^\[\]]*\]|【[^【】]*】"#,
+                                  with: " ", options: .regularExpression)
+    }
+
+    /// These particles distinguish romaji from English. Do not transliterate
+    /// arbitrary Latin text or force every unknown word into the English model.
+    static func looksLikeRomanizedJapanese(_ text: String) -> Bool {
+        let prose = withoutTitleAnnotations(text)
+        let words = prose.lowercased().split { !$0.isASCII || !$0.isLetter }.map(String.init)
+        guard words.count >= 3 else { return false }
+        let distinctive: Set<String> = ["wa", "ga", "wo", "desu", "shita", "shitara", "shite", "suru"]
+        let particles: Set<String> = ["no", "ni", "na", "de", "to", "mo", "o"]
+        let strong = words.filter { distinctive.contains($0) }.count
+        let english: Set<String> = ["the", "this", "that", "with", "from", "your", "my", "our", "and", "for", "of", "is", "are", "was", "were", "it", "when", "what", "who", "how", "why", "can", "will"]
+        if strong == 0, words.contains(where: { english.contains($0) }) { return false }
+        let weak = words.filter { particles.contains($0) }.count
+        return strong > 0 && weak > 0 || weak >= 2 || (words.contains("no") && words.contains("boku"))
+    }
+
+    static func containsLatinLetters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x41...0x5A).contains(scalar.value)
+                || (0x61...0x7A).contains(scalar.value)
+                || (0xC0...0x24F).contains(scalar.value)
+        }
+    }
+
+    static func hasUntranslatedLatin(_ text: String) -> Bool {
+        let words = withoutTitleAnnotations(text).split { character in
+            !character.unicodeScalars.contains { scalar in
+                (0x41...0x5A).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
+                    || (0xC0...0x24F).contains(scalar.value)
+            }
+        }
+        let abbreviations: Set<String> = ["AI", "VR", "AR", "MR", "RPG", "BL", "GL", "OVA", "DNA", "CPU", "GPS", "IT", "TV", "DJ", "CG", "ID", "SNS"]
+        return words.contains { !abbreviations.contains(String($0)) }
+    }
+
     private static func titleBodyRange(in title: String) -> Range<String.Index> {
         var start = title.startIndex
         var end = title.endIndex
@@ -1311,7 +1392,19 @@ enum AutoTitleTranslator {
             while start < end, title[start].isWhitespace {
                 start = title.index(after: start)
             }
-            guard start < end, let close = matchingClose(in: title, openingAt: start), close < end else { break }
+            guard start < end else { break }
+            if title[start] == "(" || title[start] == "（" {
+                let closeCharacter: Character = title[start] == "(" ? ")" : "）"
+                if let close = title[start..<end].firstIndex(of: closeCharacter) {
+                    let event = String(title[title.index(after: start)..<close])
+                    if event.range(of: #"^(?:C\d{2,3}|FF\d+|COMITIA\d+|COMIC1(?:☆|\*)?\d+)$"#,
+                                   options: [.regularExpression, .caseInsensitive]) != nil {
+                        start = title.index(after: close)
+                        continue
+                    }
+                }
+            }
+            guard let close = matchingClose(in: title, openingAt: start), close < end else { break }
             start = title.index(after: close)
         }
 
@@ -1454,7 +1547,11 @@ enum AutoTitleTranslator {
                     }
                 case .latin:
                     let detected = classifyLanguage(for: run.text)
-                    language = detected == "en" || hasEnglishPhrase(run.text) ? "en" : nil
+                    if looksLikeRomanizedJapanese(run.text) {
+                        language = "ja"
+                    } else {
+                        language = detected == "en" || hasEnglishPhrase(run.text) ? "en" : nil
+                    }
                 case .other, .neutral:
                     language = nil
             }
