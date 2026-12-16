@@ -939,6 +939,7 @@ enum SystemBatchTranslation {
     static let english = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "en"))
     static let korean = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "ko"))
     static let traditionalChinese = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "zh-Hant"))
+    static let indonesian = SystemBatchTranslationBridge(sourceLanguage: Locale.Language(identifier: "id"))
 
     static func bridge(for code: String) -> SystemBatchTranslationBridge? {
         switch code {
@@ -950,6 +951,8 @@ enum SystemBatchTranslation {
                 return korean
             case "zh-Hant":
                 return traditionalChinese
+            case "id":
+                return indonesian
             default:
                 return nil
         }
@@ -964,12 +967,17 @@ enum SystemBatchTranslation {
 enum SystemTitleTranslator {
     static func translate(_ text: String, id: String, allowSharedFallback: Bool) async -> String? {
         guard !Task.isCancelled else { return nil }
+        let originalBody = AutoTitleTranslator.titleBody(for: text)
+        let titleWithChineseLabels = AutoTitleTranslator.translatingKnownEditionLabels(in: text)
         // A supplied Chinese alternative is a title, not another sentence to
         // translate. Prefer it before asking the system to identify romaji.
-        if let chinese = AutoTitleTranslator.preferredChineseBody(in: text) {
-            return AutoTitleTranslator.replacingBody(in: text, with: chinese)
+        if let chinese = AutoTitleTranslator.preferredChineseBody(in: titleWithChineseLabels) {
+            return AutoTitleTranslator.replacingBody(in: titleWithChineseLabels, with: chinese)
         }
-        let body = AutoTitleTranslator.titleBody(for: text)
+        let body = AutoTitleTranslator.titleBody(for: titleWithChineseLabels)
+        if body != originalBody, valid(body, for: originalBody) {
+            return AutoTitleTranslator.replacingBody(in: titleWithChineseLabels, with: body)
+        }
         let deadline = DispatchTime.now() + 45
         let detectedSegments = AutoTitleTranslator.languageSegments(for: body)
         let segments = detectedSegments.map { segment in
@@ -1016,13 +1024,13 @@ enum SystemTitleTranslator {
             return nil
         }
         if let translated = await translatedBody() {
-            return AutoTitleTranslator.replacingBody(in: text, with: translated)
+            return AutoTitleTranslator.replacingBody(in: titleWithChineseLabels, with: translated)
         }
         // Only an explicit manual request may open the system language picker.
         if allowSharedFallback, !Task.isCancelled, DispatchTime.now() < deadline,
            !AutoTitleTranslator.looksLikeRomanizedJapanese(body),
            let whole = await SystemTranslationBridge.shared.translate(body, deadline: deadline), valid(whole, for: body) {
-            return AutoTitleTranslator.replacingBody(in: text, with: simplify(whole))
+            return AutoTitleTranslator.replacingBody(in: titleWithChineseLabels, with: simplify(whole))
         }
         return nil
     }
@@ -1067,6 +1075,7 @@ struct SystemBatchTranslationHosts: View {
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.english)
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.korean)
             SystemBatchTranslationHost(bridge: SystemBatchTranslation.traditionalChinese)
+            SystemBatchTranslationHost(bridge: SystemBatchTranslation.indonesian)
         }
     }
 }
@@ -1141,6 +1150,7 @@ enum LanguageDownloads {
     static let english = LanguageDownloadBridge(sourceCode: "en")
     static let korean = LanguageDownloadBridge(sourceCode: "ko")
     static let traditionalChinese = LanguageDownloadBridge(sourceCode: "zh-Hant")
+    static let indonesian = LanguageDownloadBridge(sourceCode: "id")
 
     static func bridge(for code: String) -> LanguageDownloadBridge? {
         switch code {
@@ -1152,6 +1162,8 @@ enum LanguageDownloads {
                 return korean
             case "zh-Hant":
                 return traditionalChinese
+            case "id":
+                return indonesian
             default:
                 return nil
         }
@@ -1179,6 +1191,7 @@ struct LanguageDownloadHosts: View {
             LanguageDownloadHost(bridge: LanguageDownloads.english)
             LanguageDownloadHost(bridge: LanguageDownloads.korean)
             LanguageDownloadHost(bridge: LanguageDownloads.traditionalChinese)
+            LanguageDownloadHost(bridge: LanguageDownloads.indonesian)
         }
     }
 }
@@ -1350,11 +1363,29 @@ enum AutoTitleTranslator {
                                   with: " ", options: .regularExpression)
     }
 
-    /// These particles distinguish romaji from English. Do not transliterate
-    /// arbitrary Latin text or force every unknown word into the English model.
+    /// Normalize common edition labels that sit outside the title body and
+    /// therefore would otherwise be preserved untranslated.
+    static func translatingKnownEditionLabels(in title: String) -> String {
+        var result = title
+            .replacingOccurrences(of: "[Digital]", with: "[数字版]", options: .caseInsensitive)
+            .replacingOccurrences(of: "【Digital】", with: "【数字版】", options: .caseInsensitive)
+            .replacingOccurrences(of: "[Chinese]", with: "[中文版]", options: .caseInsensitive)
+            .replacingOccurrences(of: "【Chinese】", with: "【中文版】", options: .caseInsensitive)
+        result = result.replacingOccurrences(of: #"\bGoumon\b"#, with: "拷问", options: [.regularExpression, .caseInsensitive])
+        result = result.replacingOccurrences(of: #"\bVibes\b"#, with: "氛围", options: [.regularExpression, .caseInsensitive])
+        return result
+    }
+
+    /// These particles and title words distinguish romaji from English. Do not
+    /// trust NaturalLanguage's Latin-script guess when Japanese markers exist.
     static func looksLikeRomanizedJapanese(_ text: String) -> Bool {
         let prose = withoutTitleAnnotations(text)
         let words = prose.lowercased().split { !$0.isASCII || !$0.isLetter }.map(String.init)
+        let japaneseTitleWords: Set<String> = [
+            "kotowarenai", "wakiase", "enbun", "hokyuu", "wakazuma",
+            "goumon", "osananajimi", "tenshi", "shiyou", "kusshita", "ochiru", "tabigarasu"
+        ]
+        if words.contains(where: { japaneseTitleWords.contains($0) }) { return true }
         guard words.count >= 3 else { return false }
         let distinctive: Set<String> = ["wa", "ga", "wo", "desu", "shita", "shitara", "shite", "suru"]
         let particles: Set<String> = ["no", "ni", "na", "de", "to", "mo", "o"]
@@ -1480,7 +1511,7 @@ enum AutoTitleTranslator {
             return nil
         }
         switch code {
-            case "ja", "en", "ko", "zh-Hant":
+            case "ja", "en", "ko", "zh-Hant", "id":
                 return code
             default:
                 return nil
@@ -1629,6 +1660,8 @@ enum AutoTitleTranslator {
                 return "en"
             case .korean:
                 return "ko"
+            case .indonesian:
+                return "id"
             case .traditionalChinese:
                 return "zh-Hant"
             default:
@@ -1963,7 +1996,8 @@ struct TitleTranslationSettingsView: View {
         DownloadableLanguage(code: "ja", name: "日语"),
         DownloadableLanguage(code: "en", name: "英语"),
         DownloadableLanguage(code: "ko", name: "韩语"),
-        DownloadableLanguage(code: "zh-Hant", name: "繁体中文")
+        DownloadableLanguage(code: "zh-Hant", name: "繁体中文"),
+        DownloadableLanguage(code: "id", name: "印度尼西亚语")
     ]
 
     var body: some View {
@@ -1994,6 +2028,7 @@ struct TitleTranslationSettingsView: View {
                         Text("英语").tag("en")
                         Text("韩语").tag("ko")
                         Text("繁体中文").tag("zh-Hant")
+                        Text("印度尼西亚语").tag("id")
                     }
                 }
             } footer: {
@@ -2046,7 +2081,7 @@ struct TitleTranslationSettingsView: View {
                         TitleTranslationStore.shared.autoTranslateSettingChanged(isOn: newValue)
                     }
             } footer: {
-                Text("打开后，列表里的标题会自动翻译：自动识别日语、韩语、英语和繁体中文；汉字等无法单独判断的内容会结合标题文字识别。需要系统翻译时，请先下载对应语言包。系统翻译失败不会改用联网服务，保留原文或已有译名。可手动重试，或两分钟后重新进入列表。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
+                Text("打开后，列表里的标题会自动翻译：识别日语（包括罗马字写法）、韩语、英语和繁体中文，并将译文统一为简体中文；常见版本标签也会翻译。需要系统翻译时，请先下载对应语言包。系统翻译失败不会改用联网服务，保留原文或已有译名。可手动重试，或两分钟后重新进入列表。关掉后，已有译名不再显示（译名不删，重新打开就回来）；关着时点小按钮翻的那一本照常显示。")
             }
 
             if engine == "custom" {
