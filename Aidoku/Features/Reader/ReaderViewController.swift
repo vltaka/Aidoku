@@ -1457,9 +1457,14 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
     func setCompleted() {
         guard !AppSettings.general.incognitoMode.get(),
               let totalPages = toolbarView.totalPages,
-              totalPages > 0,
-              currentPage >= max(1, totalPages - 2)
+              totalPages > 0
         else { return }
+
+        // Completion callbacks can arrive after layout or chapter transitions, when
+        // currentPage no longer describes what the user actually saw. Only complete
+        // after this reading session reported a page in the final three pages.
+        let completionThreshold = max(1, totalPages - 2)
+        guard sessionReadPages.contains(where: { $0 >= completionThreshold && $0 <= totalPages }) else { return }
 
         Task { [chaptersToMark] in
             await HistoryManager.shared.addHistory(
