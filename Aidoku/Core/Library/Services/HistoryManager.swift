@@ -8,8 +8,32 @@
 import AidokuRunner
 import CoreData
 
+private actor HistoryMutationGate {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        guard isLocked else {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        guard !waiters.isEmpty else {
+            isLocked = false
+            return
+        }
+        waiters.removeFirst().resume()
+    }
+}
+
 final class HistoryManager: Sendable {
     static let shared = HistoryManager()
+    private let mutationGate = HistoryMutationGate()
 }
 
 extension HistoryManager {
@@ -22,6 +46,7 @@ extension HistoryManager {
         completed: Bool
     ) async {
         let mangaId = chapterId.mangaIdentifier
+        await mutationGate.acquire()
         let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.setRead(mangaId: mangaId, context: context)
             CoreDataManager.shared.setProgress(
@@ -40,8 +65,11 @@ extension HistoryManager {
                 return false
             }
         }
+        if saved {
+            NotificationCenter.default.post(name: .historySet, object: (chapterId, progress))
+        }
+        await mutationGate.release()
         guard saved else { return }
-        NotificationCenter.default.post(name: .historySet, object: (chapterId, progress))
         if !completed {
             Task {
                 // update page trackers with progress
@@ -81,6 +109,7 @@ extension HistoryManager {
         date: Date = Date(),
         skipTracker: Tracker? = nil
     ) async {
+        await mutationGate.acquire()
         // mark each manga as read
         let success = await CoreDataManager.shared.container.performBackgroundTask { context in
             // mark chapters as read
@@ -107,13 +136,16 @@ extension HistoryManager {
             }
             return success
         }
+        if success {
+            NotificationCenter.default.post(
+                name: .historyAdded,
+                object: chapters.map {
+                    ChapterIdentifier(sourceKey: mangaId.sourceKey, mangaKey: mangaId.mangaKey, chapterKey: $0.key)
+                }
+            )
+        }
+        await mutationGate.release()
         guard success else { return }
-        NotificationCenter.default.post(
-            name: .historyAdded,
-            object: chapters.map {
-                ChapterIdentifier(sourceKey: mangaId.sourceKey, mangaKey: mangaId.mangaKey, chapterKey: $0.key)
-            }
-        )
         Task {
             if AppSettings.tracking.updateAfterReading.get() {
                 // update tracker with chapter with largest number
@@ -136,8 +168,13 @@ extension HistoryManager {
 
     func removeHistory(chapterIds: [ChapterIdentifier]) async {
         guard !chapterIds.isEmpty else { return }
-        guard await CoreDataManager.shared.removeHistory(chapterIds: chapterIds) else { return }
-        NotificationCenter.default.post(name: .historyRemoved, object: chapterIds)
+        await mutationGate.acquire()
+        let removed = await CoreDataManager.shared.removeHistory(chapterIds: chapterIds)
+        if removed {
+            NotificationCenter.default.post(name: .historyRemoved, object: chapterIds)
+        }
+        await mutationGate.release()
+        guard removed else { return }
         let chaptersByManga = Dictionary(grouping: chapterIds, by: \.mangaIdentifier)
         Task {
             for (mangaId, chapters) in chaptersByManga {
@@ -151,6 +188,7 @@ extension HistoryManager {
     }
 
     func removeHistory(mangaId: MangaIdentifier) async {
+        await mutationGate.acquire()
         let saved = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.removeHistory(mangaId: mangaId, context: context)
             do {
@@ -162,8 +200,11 @@ extension HistoryManager {
                 return false
             }
         }
+        if saved {
+            NotificationCenter.default.post(name: .historyRemoved, object: mangaId)
+        }
+        await mutationGate.release()
         guard saved else { return }
-        NotificationCenter.default.post(name: .historyRemoved, object: mangaId)
         Task {
             let chapters = await CoreDataManager.shared.getChapters(mangaId: mangaId)
             await TrackerManager.shared.setProgress(
