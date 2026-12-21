@@ -727,18 +727,15 @@ extension ReaderWebtoonViewController {
 
         // mark the current chapter completed at the end of its own section, which isn't
         // necessarily the last one now that the next chapter can be appended early.
-        // a missing bottom path only counts as "past the last page" when the
-        // chapter's last page has actually been laid out: a page whose image
-        // hasn't loaded yet measures zero height, so while later pages are
-        // still loading the laid-out content can temporarily end mid-chapter
-        // and the probe finds nothing at the screen's bottom edge there too —
-        // that used to mark chapters read that were nowhere near finished
+        // A missing bottom path is only an end signal after the viewport has crossed
+        // the last real page's laid-out frame. Checking only that the page has a height
+        // can mark a chapter complete while the reader is still in the middle of it.
         if
             let chapter,
             let chapterIndex = chapters.firstIndex(of: chapter),
             let chapterPages = pages[safe: chapterIndex],
             (bottomPath?.section == chapterIndex && bottomPath?.item == chapterPages.count - 1)
-                || (bottomPath == nil && lastPageHasHeight(chapterIndex: chapterIndex, pageCount: chapterPages.count))
+                || (bottomPath == nil && viewportReachedLastPage(chapterIndex: chapterIndex, pageCount: chapterPages.count))
         {
             delegate?.setCompleted()
         }
@@ -763,19 +760,21 @@ extension ReaderWebtoonViewController {
         }
     }
 
-    /// Whether the current chapter's last real page has been laid out
-    /// with a real height. Each section ends with the next-chapter info
-    /// page, so the last page sits right before it; until its image has
-    /// loaded the page node measures zero height.
-    private func lastPageHasHeight(chapterIndex: Int, pageCount: Int) -> Bool {
+    /// Whether the viewport has actually reached the last real page in a section.
+    /// A laid-out last page alone is insufficient: the reader can be scrolled well
+    /// before it while the collection view temporarily reports no item at the bottom.
+    private func viewportReachedLastPage(chapterIndex: Int, pageCount: Int) -> Bool {
         let lastPageItem = pageCount - 2
+        let indexPath = IndexPath(item: lastPageItem, section: chapterIndex)
         guard
             lastPageItem >= 0,
-            let node = collectionNode.nodeForItem(at: IndexPath(item: lastPageItem, section: chapterIndex))
+            let attributes = collectionNode.collectionViewLayout.layoutAttributesForItem(at: indexPath),
+            attributes.frame.height > 0
         else {
             return false
         }
-        return node.frame.height > 0
+        let viewportBottom = collectionNode.contentOffset.y + collectionNode.bounds.height
+        return viewportBottom >= attributes.frame.maxY - 50
     }
 
     /// Prepend the previous chapter's pages

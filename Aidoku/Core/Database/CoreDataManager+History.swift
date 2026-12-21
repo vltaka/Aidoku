@@ -126,10 +126,12 @@ extension CoreDataManager {
         await container.performBackgroundTask { context in
             do {
                 for chapterId in chapterIds {
-                    if let object = self.getHistory(
-                        chapterId: chapterId,
-                        context: context
-                    ) {
+                    let request = HistoryObject.fetchRequest()
+                    request.predicate = NSPredicate(
+                        format: "chapterId == %@ AND mangaId == %@ AND sourceId == %@",
+                        chapterId.chapterKey, chapterId.mangaKey, chapterId.sourceKey
+                    )
+                    for object in (try? context.fetch(request)) ?? [] {
                         context.delete(object)
                     }
                 }
