@@ -33,8 +33,31 @@ class TabBarController: UITabBarController {
     private var tabCapsuleButtons: [UIButton] = []
     private var tabCapsuleIndicator: UIView?
     private var tabCapsuleIndicatorLeading: NSLayoutConstraint?
+    private var tabCapsuleIndicatorWidth: NSLayoutConstraint?
     private var tabCapsuleIndicatorPlaced = false
+    private var tabCapsuleButtonWidthConstraints: [NSLayoutConstraint] = []
+    private var tabCapsuleButtonWidth: CGFloat = 0
+    // set while the browse page's in-page search overlay is up: the
+    // capsule would float over the search results
+    private var tabCapsuleSuppressed = false
     private var browseBadgeLabel: UILabel?
+
+    // capsule cell -> real selectedIndex. On iOS 26 the tabs API
+    // order is library/browse/favorites/history/settings (+ search
+    // last), matching the capsule; before iOS 26 viewControllers
+    // inserts search at 4 and settings is 5, so tapping the
+    // capsule's settings cell must not select the search page
+    private var tabCapsuleTabIndices: [Int] {
+        if #available(iOS 26.0, *) {
+            return [0, 1, 2, 3, 4]
+        }
+        return [0, 1, 2, 3, 5]
+    }
+
+    func setTabCapsuleSuppressed(_ suppressed: Bool) {
+        tabCapsuleSuppressed = suppressed
+        updateTabCapsuleVisibility()
+    }
 
     private let searchController = SearchViewController()
 
@@ -309,7 +332,7 @@ class TabBarController: UITabBarController {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         // noticeably larger than the system tab bar, like the
         // reference app: wide icon+label cells in a tall capsule
-        let buttonWidth: CGFloat = isPad ? 80 : 66
+        let buttonWidth: CGFloat = isPad ? 80 : 64
         let buttonHeight: CGFloat = isPad ? 60 : 56
         let capsule = UIVisualEffectView(effect: effect)
         capsule.layer.cornerRadius = (buttonHeight + 12) / 2
@@ -328,10 +351,12 @@ class TabBarController: UITabBarController {
             equalTo: capsule.contentView.leadingAnchor,
             constant: 6
         )
+        tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(equalToConstant: buttonWidth)
+        tabCapsuleButtonWidth = buttonWidth
         NSLayoutConstraint.activate([
             tabCapsuleIndicatorLeading!,
+            tabCapsuleIndicatorWidth!,
             indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
-            indicator.widthAnchor.constraint(equalToConstant: buttonWidth),
             indicator.heightAnchor.constraint(equalToConstant: buttonHeight)
         ])
 
@@ -367,7 +392,12 @@ class TabBarController: UITabBarController {
             configuration.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 4, bottom: 7, trailing: 4)
             let button = UIButton(configuration: configuration)
             button.tag = index
-            button.widthAnchor.constraint(equalToConstant: buttonWidth).isActive = true
+            // width is adjusted in layoutTabCapsuleCells when the
+            // window is too narrow for the full-size cells (iPad
+            // split view, iPhone SE)
+            let widthConstraint = button.widthAnchor.constraint(equalToConstant: buttonWidth)
+            widthConstraint.isActive = true
+            tabCapsuleButtonWidthConstraints.append(widthConstraint)
             button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
             button.addTarget(self, action: #selector(tabCapsuleButtonTapped(_:)), for: .touchUpInside)
             stack.addArrangedSubview(button)
@@ -399,18 +429,25 @@ class TabBarController: UITabBarController {
         tabCapsule = capsule
 
         if UIDevice.current.userInterfaceIdiom == .pad {
-            // bottom-left floating capsule
+            // bottom-left floating capsule; trailing cap keeps it
+            // clear of the browse page's aggregate-search button
+            // (56pt at a 20pt margin) even in a narrow split window
             NSLayoutConstraint.activate([
                 capsule.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+                capsule.trailingAnchor.constraint(
+                    lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
+                    constant: -92
+                ),
                 capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
             ])
         } else {
-            // iPhone: bottom, centered
+            // iPhone: bottom, centered, with real side margins
+            // even on the smallest screens
             NSLayoutConstraint.activate([
                 capsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                 capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
-                capsule.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-                capsule.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12)
+                capsule.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+                capsule.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
             ])
         }
         updateBrowseBadge(count: AppSettings.browse.updateCount.get())
@@ -418,7 +455,7 @@ class TabBarController: UITabBarController {
     }
 
     @objc private func tabCapsuleButtonTapped(_ sender: UIButton) {
-        let index = sender.tag
+        let index = tabCapsuleTabIndices[safe: sender.tag] ?? sender.tag
         if index == selectedIndex {
             // reselecting the current tab pops to its root, like the
             // system tab bar
@@ -432,14 +469,49 @@ class TabBarController: UITabBarController {
         checkForSettingsPop()
     }
 
+    // shrink the capsule cells when the window can't fit them at
+    // full size (iPad split view / narrow window, iPhone SE), so
+    // the capsule never overflows or runs under the browse page's
+    // aggregate-search button
+    private func layoutTabCapsuleCells() {
+        guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let preferredWidth: CGFloat = isPad ? 80 : 64
+        // capsule chrome: 6pt insets each side + 2pt between cells
+        let chrome: CGFloat = 12 + 2 * CGFloat(tabCapsuleButtons.count - 1)
+        let available: CGFloat
+        if isPad {
+            // leading 20 + aggregate button reserve 92
+            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 20 - 92
+        } else {
+            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 32
+        }
+        let cellWidth = min(
+            preferredWidth,
+            max(52, (available - chrome) / CGFloat(tabCapsuleButtons.count))
+        )
+        guard abs(cellWidth - tabCapsuleButtonWidth) > 0.5 else { return }
+        tabCapsuleButtonWidth = cellWidth
+        for constraint in tabCapsuleButtonWidthConstraints {
+            constraint.constant = cellWidth
+        }
+        tabCapsuleIndicatorWidth?.constant = cellWidth
+        updateTabCapsuleSelection()
+    }
+
     private func updateTabCapsuleSelection(animated: Bool = false) {
         guard !tabCapsuleButtons.isEmpty else { return }
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let buttonWidth: CGFloat = isPad ? 80 : 66
-        let index = min(max(selectedIndex, 0), tabCapsuleButtons.count - 1)
-        // indicator slides to the selected cell (6pt inset + cells)
-        tabCapsuleIndicatorLeading?.constant = 6 + CGFloat(index) * (buttonWidth + 2)
+        // reverse-map the real selectedIndex to a capsule cell;
+        // nil when a tab with no cell is selected (the search tab,
+        // reached programmatically) — then nothing is highlighted
+        // rather than highlighting the wrong cell
+        let index = tabCapsuleTabIndices.firstIndex(of: selectedIndex)
+        if let index {
+            // indicator slides to the selected cell (6pt inset + cells)
+            tabCapsuleIndicatorLeading?.constant = 6 + CGFloat(index) * (tabCapsuleButtonWidth + 2)
+        }
         let applyColors = { [self] in
+            tabCapsuleIndicator?.alpha = index == nil ? 0 : 1
             for (offset, button) in tabCapsuleButtons.enumerated() {
                 button.tintColor = offset == index ? view.tintColor : .secondaryLabel
             }
@@ -553,6 +625,11 @@ extension TabBarController {
         } else {
             selectedViewController = searchNavigationController
         }
+        // programmatic selection doesn't fire the delegate; the
+        // search tab has no capsule cell, so this clears the
+        // highlight instead of leaving it on the previous tab
+        updateTabCapsuleSelection(animated: true)
+        checkForSettingsPop()
 
         searchNavigationController?.popToRootViewController(animated: false)
         searchController.search(for: query)
@@ -601,6 +678,7 @@ extension TabBarController {
             )
         }
         updateFrame()
+        layoutTabCapsuleCells()
         updateTabCapsuleVisibility()
     }
 
@@ -624,7 +702,7 @@ extension TabBarController {
         let topViewController = (selectedViewController as? UINavigationController)?.topViewController
         let onMangaDetail = topViewController is MangaViewController
         let toolbarVisible = !((selectedViewController as? UINavigationController)?.isToolbarHidden ?? true)
-        let shouldHide = onMangaDetail || toolbarVisible
+        let shouldHide = onMangaDetail || toolbarVisible || tabCapsuleSuppressed
         if tabCapsule.isHidden != shouldHide {
             tabCapsule.isHidden = shouldHide
         }
@@ -743,6 +821,9 @@ extension TabBarController {
             newIndex >= 1 && newIndex <= (tabBar.items?.count ?? 0)
         else { return }
         selectedIndex = newIndex - 1
+        // programmatic selection doesn't fire the delegate
+        updateTabCapsuleSelection(animated: true)
+        checkForSettingsPop()
     }
 
     override var canBecomeFirstResponder: Bool { true }

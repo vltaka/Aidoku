@@ -87,7 +87,7 @@ struct SourceHomeContentView: View {
                 ScrollView {
                     VStack {}.id(0) // indicator to scroll to the top
 
-                    scrollContent(containerWidth: containerWidth)
+                    scrollContent(containerSize: geometry.size)
                         .frame(maxWidth: .infinity)
                         .opacity(error != nil ? 0 : 1)
                 }
@@ -211,17 +211,17 @@ struct SourceHomeContentView: View {
     }
 
     @ContentBuilder
-    private func scrollContent(containerWidth: CGFloat) -> some View {
+    private func scrollContent(containerSize: CGSize) -> some View {
         if loading {
             // loading skeleton
-            loadingView(width: containerWidth).transition(.opacity)
+            loadingView(width: containerSize.width).transition(.opacity)
         } else if let home, listingSelection == 0 {
             // home page
-            homeView(for: home, partial: !homeFullyLoaded)
+            homeView(for: home, partial: !homeFullyLoaded, containerSize: containerSize)
         } else if listingSelection > 0 || !source.features.providesHome, let listing = currentListing {
             // listing page - check if source provides custom Home-like layout
             if let listingHome {
-                homeView(for: listingHome, partial: false)
+                homeView(for: listingHome, partial: false, containerSize: containerSize)
                     .transition(.opacity)
             } else {
                 // Display listing with listing.kind
@@ -229,8 +229,13 @@ struct SourceHomeContentView: View {
                     // sources without a home page still get the hero
                     // carousel, above their first listing
                     if showsCarousel && !source.features.providesHome && listingSelection == 0 && !carouselItems.isEmpty {
-                        HeroCarouselView(source: source, items: carouselItems, onTintChange: onTintChange)
-                            .padding(.top, 8)
+                        HeroCarouselView(
+                            source: source,
+                            items: carouselItems,
+                            containerSize: containerSize,
+                            onTintChange: onTintChange
+                        )
+                        .padding(.top, 8)
                     }
                     Group {
                     switch listing.kind {
@@ -261,10 +266,12 @@ struct SourceHomeContentView: View {
                     }
                     }
                 }
+                // clear the floating tab capsule / aggregate button
+                .padding(.bottom, showsCarousel ? 120 : 16)
                 .transition(.opacity)
             }
         } else {
-            loadingView(width: containerWidth).frame(height: 200).hidden()
+            loadingView(width: containerSize.width).frame(height: 200).hidden()
         }
     }
 
@@ -285,11 +292,16 @@ struct SourceHomeContentView: View {
     }
 
     @ContentBuilder
-    private func homeView(for home: Home, partial: Bool) -> some View {
+    private func homeView(for home: Home, partial: Bool, containerSize: CGSize) -> some View {
         VStack(spacing: 24) {
             if showsCarousel && listingSelection == 0 && !carouselItems.isEmpty {
-                HeroCarouselView(source: source, items: carouselItems, onTintChange: onTintChange)
-                    .padding(.top, 8)
+                HeroCarouselView(
+                    source: source,
+                    items: carouselItems,
+                    containerSize: containerSize,
+                    onTintChange: onTintChange
+                )
+                .padding(.top, 8)
             }
             ForEach(home.components.indices, id: \.self) { offset in
                 let component = home.components[offset]
@@ -360,6 +372,11 @@ extension SourceHomeContentView {
                         loading = false
                     }
                 }
+                // feed the carousel from the partial home too; it
+                // shouldn't sit empty until the full home lands
+                // (the fingerprint keeps it stable if the pool
+                // doesn't change when the full home arrives)
+                self.updateCarousel()
             }
         }
         do {
@@ -426,6 +443,10 @@ extension SourceHomeContentView {
                         entries = []
                         loading = false
                     }
+                    // a no-home source whose first listing uses the
+                    // Home-like layout still gets its carousel,
+                    // fed from that listing's sections
+                    updateCarousel()
 
                     listingLoadState = .allLoaded
                     return
@@ -533,34 +554,43 @@ extension SourceHomeContentView {
 
     private func carouselPool() -> [AidokuRunner.Manga] {
         if let home, source.features.providesHome {
-            // (name, manga) for every home component that has manga
-            var sections: [(name: String, manga: [AidokuRunner.Manga])] = []
-            for component in home.components {
-                let manga = Self.mangaEntries(of: component)
-                guard !manga.isEmpty else { continue }
-                sections.append((name: component.title ?? "", manga: manga))
-            }
-            guard !sections.isEmpty else { return [] }
-            let todayKeywords = ["今日热门", "今日排行", "今日热", "today"]
-            let hotKeywords = ["热门", "排行", "hot", "popular", "ranking", "trending"]
-            if let match = sections.first(where: { section in
-                todayKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
-            }) {
-                return match.manga
-            }
-            if let match = sections.first(where: { section in
-                hotKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
-            }) {
-                return match.manga
-            }
-            return sections[0].manga
+            return Self.carouselPool(from: home)
         }
-        // no home page: first listing's entries (already loaded for
-        // the grid below); listings beyond the first don't feed it
+        // no home page: the first listing feeds the carousel,
+        // whether it renders as a grid (entries) or with a
+        // Home-like layout (listingHome sections); listings beyond
+        // the first don't feed it
         if !source.features.providesHome && listingSelection == 0 {
+            if let listingHome {
+                return Self.carouselPool(from: listingHome)
+            }
             return entries
         }
         return carouselItems
+    }
+
+    private static func carouselPool(from home: Home) -> [AidokuRunner.Manga] {
+        // (name, manga) for every home component that has manga
+        var sections: [(name: String, manga: [AidokuRunner.Manga])] = []
+        for component in home.components {
+            let manga = mangaEntries(of: component)
+            guard !manga.isEmpty else { continue }
+            sections.append((name: component.title ?? "", manga: manga))
+        }
+        guard !sections.isEmpty else { return [] }
+        let todayKeywords = ["今日热门", "今日排行", "今日热", "today"]
+        let hotKeywords = ["热门", "排行", "hot", "popular", "ranking", "trending"]
+        if let match = sections.first(where: { section in
+            todayKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
+        }) {
+            return match.manga
+        }
+        if let match = sections.first(where: { section in
+            hotKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
+        }) {
+            return match.manga
+        }
+        return sections[0].manga
     }
 
     private static func mangaEntries(of component: HomeComponent) -> [AidokuRunner.Manga] {

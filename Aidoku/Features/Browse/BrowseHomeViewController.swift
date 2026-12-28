@@ -38,6 +38,15 @@ class BrowseHomeViewController: UIViewController {
     private let emptyLabel = UILabel()
 
     private var topBarHeightConstraint: NSLayoutConstraint?
+    private var searchPillWidthConstraints: [NSLayoutConstraint] = []
+    // iPad narrow window (split view): search pill drops to its
+    // own row under the buttons, like iPhone
+    private var searchPillOnSecondRow = false
+    // source icon bookkeeping: don't re-request the same icon on
+    // every top-bar refresh, and don't let a slow load land after
+    // the user already switched sources
+    private var requestedIconSourceKey: String?
+    private var requestedIconUrl: URL?
 
     // search overlay (current source, in-page)
     private var searchOverlay: UIView?
@@ -46,6 +55,7 @@ class BrowseHomeViewController: UIViewController {
     private var searchFilters: [AidokuRunner.Filter]?
     private var enabledSearchFilters: [FilterValue] = []
     private var searchText: String = ""
+    private var searchResultsBottomConstraint: NSLayoutConstraint?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -64,6 +74,8 @@ class BrowseHomeViewController: UIViewController {
         // chrome belongs to this page only (see viewWillDisappear)
         topBar.isHidden = false
         aggregateButton.isHidden = false
+        // the in-page search overlay keeps the capsule hidden
+        (tabBarController as? TabBarController)?.setTabCapsuleSuppressed(searchOverlay != nil)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -76,6 +88,37 @@ class BrowseHomeViewController: UIViewController {
         // incoming tab (settings/history showed the browse top bar)
         topBar.isHidden = true
         aggregateButton.isHidden = true
+        // other tabs get their capsule back even if the search
+        // overlay is still open here
+        (tabBarController as? TabBarController)?.setTabCapsuleSuppressed(false)
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        layoutTopBarForWidth(view.bounds.width)
+    }
+
+    // full top row needs ~786pt (source capsule + 4 round buttons
+    // + 240pt search pill + spacing); below that the search pill
+    // moves to a second row instead of squeezing everything
+    private func layoutTopBarForWidth(_ width: CGFloat) {
+        guard UIDevice.current.userInterfaceIdiom == .pad, width > 0 else { return }
+        let needsSecondRow = width < 800
+        guard needsSecondRow != searchPillOnSecondRow else { return }
+        searchPillOnSecondRow = needsSecondRow
+        if needsSecondRow {
+            topRow.removeArrangedSubview(searchPillButton)
+            searchPillButton.removeFromSuperview()
+            searchPillWidthConstraints.forEach { $0.isActive = false }
+            topBar.addArrangedSubview(searchPillButton)
+            topBarHeightConstraint?.constant = 102
+        } else {
+            topBar.removeArrangedSubview(searchPillButton)
+            searchPillButton.removeFromSuperview()
+            topRow.addArrangedSubview(searchPillButton)
+            searchPillWidthConstraints.forEach { $0.isActive = true }
+            topBarHeightConstraint?.constant = 46
+        }
     }
 
     // MARK: Configure
@@ -134,7 +177,17 @@ class BrowseHomeViewController: UIViewController {
         topRow.addArrangedSubview(listingButton)
         if UIDevice.current.userInterfaceIdiom == .pad {
             topRow.addArrangedSubview(searchPillButton)
-            searchPillButton.widthAnchor.constraint(equalToConstant: 240).isActive = true
+            // compressible between 140 and 240; deactivated entirely
+            // when the pill drops to its own row in a narrow window
+            let preferred = searchPillButton.widthAnchor.constraint(equalToConstant: 240)
+            preferred.priority = .defaultHigh
+            searchPillWidthConstraints = [
+                preferred,
+                searchPillButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
+                searchPillButton.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
+            ]
+            searchPillWidthConstraints.forEach { $0.isActive = true }
+            searchPillButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
 
         topBar.axis = .vertical
@@ -192,6 +245,27 @@ class BrowseHomeViewController: UIViewController {
             name: .updateSourceLists,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardWillChangeFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+    }
+
+    // keep the search overlay's results clear of the keyboard
+    @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+        guard
+            searchOverlay != nil,
+            let frameValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue
+        else { return }
+        let keyboardFrame = view.convert(frameValue.cgRectValue, from: nil)
+        let overlap = max(0, view.bounds.maxY - keyboardFrame.minY)
+        let duration = notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        searchResultsBottomConstraint?.constant = -overlap
+        UIView.animate(withDuration: duration) {
+            self.view.layoutIfNeeded()
+        }
     }
 
     @objc private func sourceListChanged() {
@@ -327,6 +401,12 @@ class BrowseHomeViewController: UIViewController {
         currentSource = source
         listings = []
         listingSelection = 0
+        // don't keep the previous source's tint/icon while the new
+        // source loads
+        tintView.backgroundColor = .systemBackground
+        requestedIconSourceKey = nil
+        requestedIconUrl = nil
+        sourceButton.setImage(nil, for: .normal)
         guard let source else { return }
 
         let controller = NewSourceViewController(source: source, browseHome: true)
@@ -386,9 +466,17 @@ class BrowseHomeViewController: UIViewController {
         if let currentSource {
             sourceButton.setTitle(currentSource.name, for: .normal)
             if let info = sources.first(where: { $0.sourceId == currentSource.key }),
-               let iconUrl = info.iconUrl {
+               let iconUrl = info.iconUrl,
+               // updateTopBar runs on every source-list refresh;
+               // only fetch when the icon actually changed
+               requestedIconSourceKey != currentSource.key || requestedIconUrl != iconUrl {
+                requestedIconSourceKey = currentSource.key
+                requestedIconUrl = iconUrl
+                let sourceKey = currentSource.key
                 Task { @MainActor in
                     if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
+                        // a slow load must not land on another source
+                        guard self.currentSource?.key == sourceKey else { return }
                         let icon = image.resized(to: CGSize(width: 24, height: 24))
                             .withRenderingMode(.alwaysOriginal)
                         sourceButton.setImage(icon, for: .normal)
@@ -559,13 +647,17 @@ class BrowseHomeViewController: UIViewController {
             filterHeader.view.heightAnchor.constraint(equalToConstant: 44),
 
             results.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
-            results.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor),
             results.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
             results.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor)
         ])
+        // bottom follows the keyboard (see keyboardWillChangeFrame)
+        searchResultsBottomConstraint = results.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor)
+        searchResultsBottomConstraint?.isActive = true
 
         overlay.alpha = 0
         searchOverlay = overlay
+        // the floating capsule would cover the results' last row
+        (tabBarController as? TabBarController)?.setTabCapsuleSuppressed(true)
         UIView.animate(withDuration: 0.2) {
             overlay.alpha = 1
         }
@@ -669,6 +761,8 @@ class BrowseHomeViewController: UIViewController {
             overlay.removeFromSuperview()
             self.searchOverlay = nil
             self.searchField = nil
+            self.searchResultsBottomConstraint = nil
+            (self.tabBarController as? TabBarController)?.setTabCapsuleSuppressed(false)
         }
     }
 }

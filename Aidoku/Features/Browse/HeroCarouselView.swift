@@ -15,6 +15,9 @@ import SwiftUI
 struct HeroCarouselView: View {
     let source: AidokuRunner.Source
     let items: [AidokuRunner.Manga]
+    // the page container's size (not the screen's: split view and
+    // narrow windows must size the carousel to the space it has)
+    var containerSize: CGSize = .zero
     // called with the average color of the centered cover (nil when
     // it can't be determined yet) so the page background can tint
     var onTintChange: ((UIColor?) -> Void)?
@@ -22,10 +25,12 @@ struct HeroCarouselView: View {
     @State private var index: Int = 0
     @State private var dragOffset: CGFloat = 0
     @State private var autoAdvancePausedUntil: Date = .distantPast
+    @State private var isVisible = false
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
     @EnvironmentObject private var path: NavigationCoordinator
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
@@ -39,7 +44,7 @@ struct HeroCarouselView: View {
             // center cover sized from the reference app: on iPad it
             // is about 30% of the screen width and roughly half the
             // screen height; sides scale down from it
-            let coverWidth = Self.coverWidth(containerWidth: width)
+            let coverWidth = Self.coverWidth(containerSize: CGSize(width: width, height: containerSize.height))
             let coverHeight = coverWidth * 3 / 2
             // horizontal distance between neighboring cover centers;
             // smaller than the cover width so covers overlap
@@ -145,7 +150,10 @@ struct HeroCarouselView: View {
         // geometry reader needs a fixed height from outside
         .frame(height: carouselHeight)
         .onReceive(timer) { _ in
-            guard items.count > 1, Date() >= autoAdvancePausedUntil else { return }
+            // don't advance (or burn tint reports) while off screen:
+            // another tab, a pushed detail page, or backgrounded
+            guard isVisible, scenePhase == .active,
+                  items.count > 1, Date() >= autoAdvancePausedUntil else { return }
             withAnimation(.easeInOut(duration: 0.45)) {
                 index = (clampedIndex + 1) % items.count
             }
@@ -158,21 +166,31 @@ struct HeroCarouselView: View {
             reportTint()
         }
         .onAppear {
+            isVisible = true
             reportTint()
+        }
+        .onDisappear {
+            isVisible = false
         }
     }
 
     // iPad: 30% of container width, capped so it stays near half
-    // the screen height in landscape; iPhone: 58% of width
-    static func coverWidth(containerWidth: CGFloat) -> CGFloat {
+    // the screen height in landscape; iPhone: 58% of width, with
+    // the cover height capped against the container height so
+    // landscape doesn't push the title/dots off screen
+    static func coverWidth(containerSize: CGSize) -> CGFloat {
         if UIDevice.current.userInterfaceIdiom == .pad {
-            return min(containerWidth * 0.30, 360)
+            return min(containerSize.width * 0.30, 360)
         }
-        return min(containerWidth * 0.58, 260)
+        var width = min(containerSize.width * 0.58, 260)
+        if containerSize.height > 0 {
+            width = min(width, containerSize.height * 0.58 * 2 / 3)
+        }
+        return width
     }
 
     private var carouselHeight: CGFloat {
-        let coverHeight = Self.coverWidth(containerWidth: UIScreen.main.bounds.width) * 3 / 2
+        let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
         return coverHeight + 14 + 52 + 14 + 7
     }
 
@@ -190,12 +208,18 @@ struct HeroCarouselView: View {
     private func reportTint() {
         guard let onTintChange, let current = items[safe: clampedIndex] else { return }
         let cover = current.cover ?? ""
+        let mangaKey = current.key
         // the cover is usually already in the memory cache from the
         // carousel cell itself; if not, retry once shortly after
         if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
             onTintChange(image.averageColor)
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                // the carousel may have moved on (auto-advance,
+                // swipe, source switch) while waiting; a stale
+                // cover's tint must not overwrite the current one
+                guard items[safe: clampedIndex]?.key == mangaKey,
+                      (items[safe: clampedIndex]?.cover ?? "") == cover else { return }
                 if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
                     onTintChange(image.averageColor)
                 }
