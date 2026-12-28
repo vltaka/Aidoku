@@ -15,6 +15,14 @@ class NewSourceViewController: UIViewController {
     let source: AidokuRunner.Source
     // if the listings/home should be hidden and the search view shown by default
     private let onlySearch: Bool
+    // new browse home layout (glak): embedded as the browse tab's
+    // content; the container provides the top bar (source switcher,
+    // migrate/add/settings/listing-switcher/search) and the search
+    // overlay, so this controller hides its listings chips header
+    // and navbar buttons and shows the hero carousel instead
+    let browseHome: Bool
+    var onListingsChange: (([AidokuRunner.Listing], Int) -> Void)?
+    var onTintChange: ((UIColor?) -> Void)?
 
     private let searchController: UISearchController = .init(searchResultsController: nil)
 
@@ -33,15 +41,21 @@ class NewSourceViewController: UIViewController {
     private lazy var searchViewController = SourceSearchViewController(source: source)
 
     // MARK: SwiftUI Bindings
-    private var listings: [AidokuRunner.Listing] = [] {
+    private(set) var listings: [AidokuRunner.Listing] = [] {
         didSet {
             updateHostingControllers()
+            onListingsChange?(listings, headerListingSelection)
         }
     }
-    private var headerListingSelection: Int = 0 {
+    private(set) var headerListingSelection: Int = 0 {
         didSet {
             updateHostingControllers()
+            onListingsChange?(listings, headerListingSelection)
         }
+    }
+
+    func selectListing(_ selection: Int) {
+        headerListingSelection = selection
     }
     private var importing: Bool = false {
         didSet {
@@ -151,7 +165,9 @@ class NewSourceViewController: UIViewController {
             source: source,
             holdingViewController: self,
             listings: listingsBinding,
-            headerListingSelection: headerListingSelectionBinding
+            headerListingSelection: headerListingSelectionBinding,
+            showsCarousel: browseHome,
+            onTintChange: onTintChange
         )
     }
 
@@ -196,10 +212,12 @@ class NewSourceViewController: UIViewController {
     init(
         source: AidokuRunner.Source,
         onlySearch: Bool? = nil,
-        searchQuery: String? = nil
+        searchQuery: String? = nil,
+        browseHome: Bool = false
     ) {
         self.source = source
-        self.onlySearch = onlySearch ?? source.onlySearch
+        self.browseHome = browseHome
+        self.onlySearch = browseHome ? false : (onlySearch ?? source.onlySearch)
         self.searchText = searchQuery ?? ""
         super.init(nibName: nil, bundle: nil)
 
@@ -237,12 +255,23 @@ class NewSourceViewController: UIViewController {
         // header embedded in it) and the home content's safe area all
         // have to relayout in the same moment.
         navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = browseHome ? .clear : .systemBackground
 
-        loadNavbarButtons()
+        if browseHome {
+            // the browse container owns the top bar and search;
+            // listings are normally loaded by the listings header
+            // view, which browse mode doesn't show, so load them here
+            Task { @MainActor in
+                if let newListings = try? await source.getListings() {
+                    listings = newListings
+                }
+            }
+        } else {
+            loadNavbarButtons()
+        }
 
         navigationController?.delegate = self
-        navigationItem.searchController = searchController
+        navigationItem.searchController = browseHome ? nil : searchController
         navigationItem.hidesSearchBarWhenScrolling = false
 
         if #available(iOS 16, *) {
@@ -296,7 +325,9 @@ class NewSourceViewController: UIViewController {
 
         // replace search bar view with listings header view
         if !onlySearch {
-            if source.hasListings {
+            if browseHome {
+                mainHostingController.view.backgroundColor = .clear
+            } else if source.hasListings {
                 listingHeaderController.view.backgroundColor = .clear
                 listingHeaderController.view.clipsToBounds = false
                 searchBar.addSubview(listingHeaderController.view)
@@ -353,7 +384,7 @@ class NewSourceViewController: UIViewController {
         if !onlySearch {
             mainHostingController.view.translatesAutoresizingMaskIntoConstraints = false
 
-            if source.hasListings {
+            if !browseHome && source.hasListings {
                 let searchBar = searchController.searchBar
                 listingHeaderController.view.translatesAutoresizingMaskIntoConstraints = false
 
@@ -588,7 +619,15 @@ extension NewSourceViewController {
     // - hide search button when source is onlySearch
     // - hide website button when source doesn't have a url
     // - put website and settings buttons into a menu button if we have all three
-    private func loadNavbarButtons() {
+    // the source page's top-right menu elements (settings, website,
+    // auto-translate); also used by the browse home top bar's
+    // source-settings button so both stay identical
+    func makeSourceMenu() -> UIMenu {
+        let elements = makeSourceMenuElements()
+        return UIMenu(children: [elements.settings, elements.safari, elements.autoTranslate])
+    }
+
+    private func makeSourceMenuElements() -> (settings: UIAction, safari: UIAction, autoTranslate: UIDeferredMenuElement) {
         let settingsAction = UIAction(title: NSLocalizedString("SETTINGS"), image: UIImage(systemName: "gear")) { [weak self] _ in
             guard let self else { return }
 
@@ -662,6 +701,15 @@ extension NewSourceViewController {
             }
             completion([action])
         }
+
+        return (settingsAction, safariAction, autoTranslateElement)
+    }
+
+    private func loadNavbarButtons() {
+        let elements = makeSourceMenuElements()
+        let settingsAction = elements.settings
+        let safariAction = elements.safari
+        let autoTranslateElement = elements.autoTranslate
 
         let rightmostButton = if !onlySearch && source.urls.first != nil {
             UIBarButtonItem(

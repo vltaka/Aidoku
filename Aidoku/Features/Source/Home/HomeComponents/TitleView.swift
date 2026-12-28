@@ -20,6 +20,9 @@ struct TitleView: View {
                 HStack {
                     titleView
                     Spacer()
+                    Text(NSLocalizedString("更多"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                     Image(systemName: "chevron.forward")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.tertiary)

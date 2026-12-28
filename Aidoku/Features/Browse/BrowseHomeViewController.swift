@@ -1,0 +1,684 @@
+//
+//  BrowseHomeViewController.swift
+//  Aidoku
+//
+//  New browse layout (glak): the browse tab shows the current
+//  source's home directly. Top-left source switcher capsule;
+//  top-right migrate / add / source-settings / listing-switcher /
+//  search pill; bottom-right floating aggregate-search button.
+//  The home content itself is the existing NewSourceViewController
+//  in browseHome mode (hero carousel + source sections).
+//
+
+import AidokuRunner
+import Nuke
+import SwiftUI
+
+class BrowseHomeViewController: UIViewController {
+    private let viewModel = BrowseViewModel()
+
+    private var sources: [SourceInfo] = []
+    private var updateSourceIds: Set<String> = []
+    private var currentSource: AidokuRunner.Source?
+    private var sourceController: NewSourceViewController?
+    private var listings: [AidokuRunner.Listing] = []
+    private var listingSelection: Int = 0
+
+    // MARK: Views
+    private let tintView = UIView()
+    private let topBar = UIStackView()
+    private let topRow = UIStackView()
+    private let sourceButton = UIButton(type: .system)
+    private let migrateButton = UIButton(type: .system)
+    private let addButton = UIButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
+    private let listingButton = UIButton(type: .system)
+    private let searchPillButton = UIButton(type: .system)
+    private let aggregateButton = UIButton(type: .system)
+    private let emptyLabel = UILabel()
+
+    private var topBarHeightConstraint: NSLayoutConstraint?
+
+    // search overlay (current source, in-page)
+    private var searchOverlay: UIView?
+    private var searchResultsController: SourceSearchViewController?
+    private var searchField: UITextField?
+    private var searchFilters: [AidokuRunner.Filter]?
+    private var enabledSearchFilters: [FilterValue] = []
+    private var searchText: String = ""
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        configure()
+        constrain()
+        observe()
+        Task { @MainActor in
+            await loadSources()
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(true, animated: animated)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // pushed pages (detail, aggregate search) keep their own bars
+        navigationController?.setNavigationBarHidden(false, animated: animated)
+    }
+
+    // MARK: Configure
+    private func configure() {
+        tintView.backgroundColor = .systemBackground
+        tintView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(tintView)
+
+        emptyLabel.text = NSLocalizedString("BROWSE_NO_SOURCES")
+        emptyLabel.textAlignment = .center
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(emptyLabel)
+
+        // source switcher capsule
+        styleCapsule(sourceButton)
+        sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
+        sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        sourceButton.showsMenuAsPrimaryAction = true
+
+        styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
+        migrateButton.addTarget(self, action: #selector(openMigrateSourcePage), for: .touchUpInside)
+        styleCircle(addButton, systemName: "plus")
+        addButton.addTarget(self, action: #selector(openAddSourcePage), for: .touchUpInside)
+        styleCircle(settingsButton, systemName: "gearshape")
+        settingsButton.showsMenuAsPrimaryAction = true
+        styleCircle(listingButton, systemName: "list.bullet")
+        listingButton.showsMenuAsPrimaryAction = true
+
+        styleCapsule(searchPillButton)
+        searchPillButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
+        searchPillButton.setTitle("  \(NSLocalizedString("SEARCH"))", for: .normal)
+        searchPillButton.setTitleColor(.secondaryLabel, for: .normal)
+        searchPillButton.contentHorizontalAlignment = .leading
+        searchPillButton.addTarget(self, action: #selector(openCurrentSourceSearch), for: .touchUpInside)
+
+        topRow.axis = .horizontal
+        topRow.alignment = .center
+        topRow.spacing = 10
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        topRow.addArrangedSubview(sourceButton)
+        topRow.addArrangedSubview(spacer)
+        topRow.addArrangedSubview(migrateButton)
+        topRow.addArrangedSubview(addButton)
+        topRow.addArrangedSubview(settingsButton)
+        topRow.addArrangedSubview(listingButton)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            topRow.addArrangedSubview(searchPillButton)
+            searchPillButton.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        }
+
+        topBar.axis = .vertical
+        topBar.spacing = 10
+        topBar.addArrangedSubview(topRow)
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            // iPhone: search pill gets its own row under the buttons
+            topBar.addArrangedSubview(searchPillButton)
+        }
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topBar)
+
+        styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 56)
+        aggregateButton.addTarget(self, action: #selector(openAggregateSearch), for: .touchUpInside)
+        view.addSubview(aggregateButton)
+    }
+
+    private func constrain() {
+        NSLayoutConstraint.activate([
+            tintView.topAnchor.constraint(equalTo: view.topAnchor),
+            tintView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            tintView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tintView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            topBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            topBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+
+            aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -96)
+        ])
+    }
+
+    private func observe() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sourceListChanged),
+            name: .updateSourceList,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(sourceListChanged),
+            name: .updateSourceLists,
+            object: nil
+        )
+    }
+
+    @objc private func sourceListChanged() {
+        Task { @MainActor in
+            await loadSources(keepCurrent: true)
+        }
+    }
+
+    // MARK: Glass styling
+    private func glassBackground(cornerRadius: CGFloat) -> UIVisualEffectView {
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            effect = UIGlassEffect(style: .regular)
+        } else {
+            effect = UIBlurEffect(style: .systemThinMaterial)
+        }
+        let view = UIVisualEffectView(effect: effect)
+        view.layer.cornerRadius = cornerRadius
+        view.clipsToBounds = true
+        view.isUserInteractionEnabled = false
+        view.translatesAutoresizingMaskIntoConstraints = false
+        return view
+    }
+
+    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 44) {
+        button.setImage(UIImage(systemName: systemName), for: .normal)
+        button.tintColor = .label
+        button.translatesAutoresizingMaskIntoConstraints = false
+        let background = glassBackground(cornerRadius: diameter / 2)
+        button.insertSubview(background, at: 0)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: diameter),
+            button.heightAnchor.constraint(equalToConstant: diameter),
+            background.topAnchor.constraint(equalTo: button.topAnchor),
+            background.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            background.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: button.trailingAnchor)
+        ])
+    }
+
+    private func styleCapsule(_ button: UIButton) {
+        button.tintColor = .label
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
+        button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        let background = glassBackground(cornerRadius: 22)
+        button.insertSubview(background, at: 0)
+        NSLayoutConstraint.activate([
+            button.heightAnchor.constraint(equalToConstant: 44),
+            background.topAnchor.constraint(equalTo: button.topAnchor),
+            background.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            background.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: button.trailingAnchor)
+        ])
+    }
+
+    // MARK: Sources
+    @MainActor
+    private func loadSources(keepCurrent: Bool = false) async {
+        await viewModel.loadInstalledSources()
+        await viewModel.loadPinnedSources()
+
+        // same order as the old browse list: pinned first, then installed
+        var seen = Set<String>()
+        sources = (viewModel.pinnedSources + viewModel.installedSources).filter {
+            seen.insert($0.sourceId).inserted
+        }
+        updateSourceIds = Set(viewModel.updatesSources.map { $0.sourceId })
+        checkUpdateCount()
+
+        let usable = sources.filter { !$0.disabled }
+        emptyLabel.isHidden = !usable.isEmpty
+        guard !usable.isEmpty else {
+            setCurrentSource(nil)
+            updateTopBar()
+            return
+        }
+
+        if keepCurrent, let currentSource,
+           usable.contains(where: { $0.sourceId == currentSource.key }) {
+            updateTopBar()
+            await viewModel.loadExternalSources()
+            viewModel.loadUpdates()
+            updateSourceIds = Set(viewModel.updatesSources.map { $0.sourceId })
+            checkUpdateCount()
+            updateTopBar()
+            return
+        }
+
+        let lastKey = AppSettings.browse.lastSourceKey.get()
+        let embeddable = usable.filter {
+            SourceManager.shared.store.source(for: $0.sourceId)?.legacySource == nil
+        }
+        let initial = embeddable.first(where: { $0.sourceId == lastKey }) ?? embeddable.first
+        if let initial {
+            selectSource(id: initial.sourceId)
+        } else {
+            emptyLabel.isHidden = false
+            updateTopBar()
+        }
+
+        // external lists (for update badges) load after first paint
+        await viewModel.loadExternalSources()
+        viewModel.loadUpdates()
+        updateSourceIds = Set(viewModel.updatesSources.map { $0.sourceId })
+        checkUpdateCount()
+        updateTopBar()
+    }
+
+    private func selectSource(id: String) {
+        guard let source = SourceManager.shared.store.source(for: id) else { return }
+        if let legacySource = source.legacySource {
+            // legacy sources don't run in the new home layout;
+            // open them the old way instead of embedding
+            navigationController?.pushViewController(
+                SourceViewController(source: legacySource),
+                animated: true
+            )
+            return
+        }
+        AppSettings.browse.lastSourceKey.set(id)
+        setCurrentSource(source)
+        updateTopBar()
+    }
+
+    private func setCurrentSource(_ source: AidokuRunner.Source?) {
+        if let sourceController {
+            sourceController.willMove(toParent: nil)
+            sourceController.view.removeFromSuperview()
+            sourceController.removeFromParent()
+            self.sourceController = nil
+        }
+        currentSource = source
+        listings = []
+        listingSelection = 0
+        guard let source else { return }
+
+        let controller = NewSourceViewController(source: source, browseHome: true)
+        controller.onListingsChange = { [weak self] listings, selection in
+            guard let self else { return }
+            self.listings = listings
+            self.listingSelection = selection
+            self.updateListingMenu()
+        }
+        controller.onTintChange = { [weak self] color in
+            self?.applyTint(color)
+        }
+        sourceController = controller
+        addChild(controller)
+        controller.view.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(controller.view, aboveSubview: tintView)
+        // content starts below the top bar; the tint shows behind both
+        NSLayoutConstraint.activate([
+            controller.view.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 4),
+            controller.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            controller.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        controller.didMove(toParent: self)
+        // keep chrome above the content
+        view.bringSubviewToFront(topBar)
+        view.bringSubviewToFront(aggregateButton)
+        settingsButton.menu = controller.makeSourceMenu()
+        updateListingMenu()
+    }
+
+    private func applyTint(_ color: UIColor?) {
+        guard let color else { return }
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        // darken in dark mode, lighten in light mode, so text stays
+        // readable over the cover-derived background
+        let target: UIColor = isDark ? .black : .white
+        let blended = color.blended(with: target, fraction: isDark ? 0.55 : 0.82)
+        UIView.animate(withDuration: 0.45) {
+            self.tintView.backgroundColor = blended
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle {
+            tintView.backgroundColor = .systemBackground
+        }
+    }
+
+    // MARK: Top bar menus
+    private func updateTopBar() {
+        if let currentSource {
+            sourceButton.setTitle(currentSource.name, for: .normal)
+            if let info = sources.first(where: { $0.sourceId == currentSource.key }),
+               let iconUrl = info.iconUrl {
+                Task { @MainActor in
+                    if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
+                        let icon = image.resized(to: CGSize(width: 24, height: 24))
+                            .withRenderingMode(.alwaysOriginal)
+                        sourceButton.setImage(icon, for: .normal)
+                        sourceButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: -6, bottom: 0, right: 6)
+                    }
+                }
+            }
+        }
+        let currentKey = currentSource?.key
+        var children: [UIMenuElement] = sources.map { info in
+            var title = info.name
+            if updateSourceIds.contains(info.sourceId) {
+                title += " •"
+            }
+            let action = UIAction(
+                title: title,
+                state: info.sourceId == currentKey ? .on : .off,
+                attributes: info.disabled ? [.disabled] : []
+            ) { [weak self] _ in
+                self?.selectSource(id: info.sourceId)
+            }
+            return action
+        }
+        children.append(UIMenu(title: "", options: .displayInline, children: [
+            UIAction(title: NSLocalizedString("资源"), image: UIImage(systemName: "plus.square")) { [weak self] _ in
+                self?.openAddSourcePage()
+            }
+        ]))
+        sourceButton.menu = UIMenu(children: children)
+        updateListingMenu()
+    }
+
+    private func updateListingMenu() {
+        guard let currentSource else {
+            listingButton.menu = nil
+            return
+        }
+        let options: [String] = if currentSource.features.providesHome {
+            [NSLocalizedString("HOME")] + listings.map { $0.name }
+        } else {
+            listings.map { $0.name }
+        }
+        listingButton.menu = UIMenu(children: options.enumerated().map { offset, name in
+            UIAction(title: name, state: offset == listingSelection ? .on : .off) { [weak self] _ in
+                self?.sourceController?.selectListing(offset)
+            }
+        })
+        listingButton.isEnabled = !options.isEmpty
+    }
+
+    private func checkUpdateCount() {
+        let updateCount = viewModel.updatesSources.count
+        AppSettings.browse.updateCount.set(updateCount)
+        let tabBarItem = tabBarController?.tabBar.items?.first(
+            where: { $0.title == NSLocalizedString("BROWSE") }
+        )
+        tabBarItem?.badgeValue = updateCount > 0 ? String(updateCount) : nil
+        NotificationCenter.default.post(name: .browseUpdateCountChanged, object: updateCount)
+    }
+
+    // MARK: Actions
+    @objc private func openMigrateSourcePage() {
+        let viewController = SwiftUINavigationViewController(rootView: MigrateSourcesView())
+        viewController.modalPresentationStyle = .pageSheet
+        present(viewController, animated: true)
+    }
+
+    @objc private func openAddSourcePage() {
+        let path = NavigationCoordinator(rootViewController: self)
+        let hostingController = UIHostingController(
+            rootView: AddSourceView(externalSources: viewModel.unfilteredExternalSources)
+                .ignoresSafeArea()
+                .environmentObject(path)
+        )
+        path.rootViewController = hostingController
+        hostingController.modalPresentationStyle = .pageSheet
+        present(hostingController, animated: true)
+    }
+
+    @objc private func openAggregateSearch() {
+        let viewController = AggregateSearchViewController()
+        navigationController?.pushViewController(viewController, animated: true)
+    }
+
+    // MARK: Current-source search overlay
+    @objc private func openCurrentSourceSearch() {
+        guard let currentSource, searchOverlay == nil else { return }
+
+        // restore this source's saved filter selection, same store
+        // the source page uses
+        if let data: Data = SettingsStore.shared.get(key: "\(currentSource.key).filters"),
+           let decoded = try? JSONDecoder().decode([FilterValue].self, from: data) {
+            enabledSearchFilters = decoded
+        } else {
+            enabledSearchFilters = []
+        }
+        searchFilters = nil
+        searchText = ""
+
+        let overlay = UIView()
+        overlay.backgroundColor = .systemBackground
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(overlay)
+
+        let cancelButton = UIButton(type: .system)
+        cancelButton.setImage(UIImage(systemName: "xmark"), for: .normal)
+        cancelButton.tintColor = .label
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+        cancelButton.addTarget(self, action: #selector(closeCurrentSourceSearch), for: .touchUpInside)
+        overlay.addSubview(cancelButton)
+
+        let field = UITextField()
+        field.placeholder = NSLocalizedString("SEARCH")
+        field.borderStyle = .none
+        field.returnKeyType = .search
+        field.autocorrectionType = .no
+        field.delegate = self
+        field.addTarget(self, action: #selector(searchFieldChanged(_:)), for: .editingChanged)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        let fieldBackground = glassBackground(cornerRadius: 22)
+        fieldBackground.isUserInteractionEnabled = false
+        overlay.addSubview(fieldBackground)
+        overlay.addSubview(field)
+        searchField = field
+
+        let filterHeader = UIHostingController(rootView: searchFilterHeaderView(source: currentSource))
+        filterHeader.view.backgroundColor = .clear
+        filterHeader.view.clipsToBounds = false
+        filterHeader.view.translatesAutoresizingMaskIntoConstraints = false
+        addChild(filterHeader)
+        overlay.addSubview(filterHeader.view)
+        filterHeader.didMove(toParent: self)
+        searchFilterHostingController = filterHeader
+
+        let results = SourceSearchViewController(source: currentSource)
+        results.enabledFilters = enabledSearchFilters
+        searchResultsController = results
+        addChild(results)
+        results.view.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(results.view)
+        results.didMove(toParent: self)
+        results.onAppear()
+
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: view.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            cancelButton.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 8),
+            cancelButton.leadingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            cancelButton.widthAnchor.constraint(equalToConstant: 44),
+            cancelButton.heightAnchor.constraint(equalToConstant: 44),
+
+            fieldBackground.topAnchor.constraint(equalTo: cancelButton.topAnchor),
+            fieldBackground.heightAnchor.constraint(equalToConstant: 44),
+            fieldBackground.leadingAnchor.constraint(equalTo: cancelButton.trailingAnchor, constant: 10),
+            fieldBackground.trailingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+
+            field.topAnchor.constraint(equalTo: fieldBackground.topAnchor),
+            field.bottomAnchor.constraint(equalTo: fieldBackground.bottomAnchor),
+            field.leadingAnchor.constraint(equalTo: fieldBackground.leadingAnchor, constant: 16),
+            field.trailingAnchor.constraint(equalTo: fieldBackground.trailingAnchor, constant: -16),
+
+            filterHeader.view.topAnchor.constraint(equalTo: fieldBackground.bottomAnchor, constant: 6),
+            filterHeader.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            filterHeader.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+            filterHeader.view.heightAnchor.constraint(equalToConstant: 44),
+
+            results.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
+            results.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor),
+            results.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            results.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor)
+        ])
+
+        overlay.alpha = 0
+        searchOverlay = overlay
+        UIView.animate(withDuration: 0.2) {
+            overlay.alpha = 1
+        }
+        field.becomeFirstResponder()
+    }
+
+    private var searchFilterHostingController: UIHostingController<SearchFilterHeaderView>?
+
+    private func searchFilterHeaderView(source: AidokuRunner.Source) -> SearchFilterHeaderView {
+        SearchFilterHeaderView(
+            source: source,
+            filters: Binding(
+                get: { [weak self] in self?.searchFilters },
+                set: { [weak self] in self?.searchFilters = $0 }
+            ),
+            search: Binding(
+                get: { [weak self] in self?.searchText ?? "" },
+                set: { [weak self] in
+                    guard let self else { return }
+                    self.searchText = $0
+                    self.searchField?.text = $0
+                    self.searchResultsController?.searchText = $0
+                    self.searchResultsController?.viewModel.loadManga(
+                        searchText: $0,
+                        filters: self.enabledSearchFilters,
+                        force: true
+                    )
+                }
+            ),
+            enabledFilters: Binding(
+                get: { [weak self] in self?.enabledSearchFilters ?? [] },
+                set: { [weak self] in
+                    guard let self else { return }
+                    self.enabledSearchFilters = $0
+                    self.searchResultsController?.enabledFilters = $0
+                    self.saveSearchFilters()
+                    self.refreshSearchFilterHeader()
+                }
+            ),
+            filtersEmpty: Binding(get: { false }, set: { _ in })
+        ) { [weak self] in
+            guard let self, let currentSource = self.currentSource else { return }
+            let sheet = FilterListSheetView(
+                sourceKey: currentSource.key,
+                filters: self.searchFilters ?? [],
+                search: Binding(
+                    get: { [weak self] in self?.searchText ?? "" },
+                    set: { [weak self] in self?.searchText = $0 }
+                ),
+                enabledFilters: Binding(
+                    get: { [weak self] in self?.enabledSearchFilters ?? [] },
+                    set: { [weak self] in
+                        guard let self else { return }
+                        self.enabledSearchFilters = $0
+                        self.searchResultsController?.enabledFilters = $0
+                        self.saveSearchFilters()
+                        self.refreshSearchFilterHeader()
+                    }
+                )
+            )
+            self.present(UIHostingController(rootView: sheet), animated: true)
+        }
+    }
+
+    private func refreshSearchFilterHeader() {
+        guard let currentSource else { return }
+        searchFilterHostingController?.rootView = searchFilterHeaderView(source: currentSource)
+    }
+
+    private func saveSearchFilters() {
+        guard let currentSource, !AppSettings.general.incognitoMode.get() else { return }
+        if let data = try? JSONEncoder().encode(enabledSearchFilters) {
+            SettingsStore.shared.set(key: "\(currentSource.id).filters", value: data)
+        }
+    }
+
+    @objc private func searchFieldChanged(_ field: UITextField) {
+        searchText = field.text ?? ""
+        searchResultsController?.searchText = searchText
+        searchResultsController?.viewModel.loadManga(
+            searchText: searchText,
+            filters: enabledSearchFilters,
+            delay: true
+        )
+    }
+
+    @objc private func closeCurrentSourceSearch() {
+        guard let overlay = searchOverlay else { return }
+        searchField?.resignFirstResponder()
+        UIView.animate(withDuration: 0.2) {
+            overlay.alpha = 0
+        } completion: { _ in
+            self.searchResultsController?.willMove(toParent: nil)
+            self.searchResultsController?.view.removeFromSuperview()
+            self.searchResultsController?.removeFromParent()
+            self.searchResultsController = nil
+            self.searchFilterHostingController?.willMove(toParent: nil)
+            self.searchFilterHostingController?.view.removeFromSuperview()
+            self.searchFilterHostingController?.removeFromParent()
+            self.searchFilterHostingController = nil
+            overlay.removeFromSuperview()
+            self.searchOverlay = nil
+            self.searchField = nil
+        }
+    }
+}
+
+extension BrowseHomeViewController: UITextFieldDelegate {
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        searchResultsController?.viewModel.loadManga(
+            searchText: searchText,
+            filters: enabledSearchFilters,
+            force: true
+        )
+        return true
+    }
+}
+
+extension UIColor {
+    func blended(with other: UIColor, fraction: CGFloat) -> UIColor {
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        other.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return UIColor(
+            red: r1 + (r2 - r1) * fraction,
+            green: g1 + (g2 - g1) * fraction,
+            blue: b1 + (b2 - b1) * fraction,
+            alpha: 1
+        )
+    }
+
+}
+
+extension UIImage {
+    func resized(to size: CGSize) -> UIImage {
+        UIGraphicsImageRenderer(size: size).image { _ in
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+extension Notification.Name {
+    static let browseUpdateCountChanged = Self("browseUpdateCountChanged")
+}

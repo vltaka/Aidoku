@@ -16,7 +16,9 @@ struct BrowseSettings: Sendable {
             updateCount,
             pinnedList,
             disabledSources,
-            sourceLists
+            sourceLists,
+            lastSourceKey,
+            aggregateSearchScopeKey
         ]
     }
 
@@ -26,4 +28,9 @@ struct BrowseSettings: Sendable {
     let pinnedList = SettingsKey<[String]>("Browse.pinnedList", default: [])
     let disabledSources = SettingsKey<Set<String>>("Browse.disabledSources", default: [])
     let sourceLists = SettingsKey<Set<URL>>("Browse.sourceLists", default: [])
+    // last source shown on the new browse home page (empty = none yet)
+    let lastSourceKey = SettingsKey<String>("Browse.lastSourceKey", default: "")
+    // aggregate search scope: empty = all installed sources,
+    // otherwise the single source's key
+    let aggregateSearchScopeKey = SettingsKey<String>("Browse.aggregateSearchScopeKey", default: "")
 }

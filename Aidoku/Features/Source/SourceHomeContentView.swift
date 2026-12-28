@@ -14,6 +14,15 @@ struct SourceHomeContentView: View {
     @Binding var listings: [AidokuRunner.Listing]
     @Binding var headerListingSelection: Int // used only for listing header
 
+    // new browse home layout (glak): hero carousel above the home
+    // sections, and a callback for the page background tint
+    var showsCarousel: Bool = false
+    var onTintChange: ((UIColor?) -> Void)?
+
+    @State private var carouselItems: [AidokuRunner.Manga] = []
+    @State private var carouselFingerprint: Int = 0
+    @State private var carouselSeed: Int = 0
+
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
     @State private var entries: [AidokuRunner.Manga] = []
@@ -60,11 +69,15 @@ struct SourceHomeContentView: View {
         source: AidokuRunner.Source,
         holdingViewController: UIViewController,
         listings: Binding<[AidokuRunner.Listing]>,
-        headerListingSelection: Binding<Int>
+        headerListingSelection: Binding<Int>,
+        showsCarousel: Bool = false,
+        onTintChange: ((UIColor?) -> Void)? = nil
     ) {
         self.source = source
         self._listings = listings
         self._headerListingSelection = headerListingSelection
+        self.showsCarousel = showsCarousel
+        self.onTintChange = onTintChange
         self._path = StateObject(wrappedValue: NavigationCoordinator(rootViewController: holdingViewController))
     }
 
@@ -78,6 +91,9 @@ struct SourceHomeContentView: View {
                         .frame(maxWidth: .infinity)
                         .opacity(error != nil ? 0 : 1)
                 }
+                // in browse-home mode the container paints the
+                // carousel-tinted background behind us
+                .scrollBackgroundHiddenPlease()
                 .overlay {
                     if let error {
                         ErrorView(
@@ -91,6 +107,8 @@ struct SourceHomeContentView: View {
                     }
                 }
                 .refreshable {
+                    // re-randomize the hero carousel on pull-to-refresh
+                    carouselSeed += 1
                     // nesting task prevents it from being cancelled
                     let task = Task {
                         try? await Task.sleep(nanoseconds: 100_000_000) // delay to fix animation
@@ -179,6 +197,9 @@ struct SourceHomeContentView: View {
                 hasLoaded = true
                 await reload(initial: true)
             }
+            .onChange(of: carouselSeed) { _ in
+                updateCarousel(force: true)
+            }
             .environmentObject(path)
             .onAppear {
                 containerWidth = geometry.size.width
@@ -204,7 +225,14 @@ struct SourceHomeContentView: View {
                     .transition(.opacity)
             } else {
                 // Display listing with listing.kind
-                Group {
+                VStack(spacing: 24) {
+                    // sources without a home page still get the hero
+                    // carousel, above their first listing
+                    if showsCarousel && !source.features.providesHome && listingSelection == 0 && !carouselItems.isEmpty {
+                        HeroCarouselView(source: source, items: carouselItems, onTintChange: onTintChange)
+                            .padding(.top, 8)
+                    }
+                    Group {
                     switch listing.kind {
                         case .default:
                             HomeGridView(
@@ -230,6 +258,7 @@ struct SourceHomeContentView: View {
                             }
                             .id(listingSelection) // Force recreation on listing change
                             .padding(.bottom)
+                    }
                     }
                 }
                 .transition(.opacity)
@@ -258,6 +287,10 @@ struct SourceHomeContentView: View {
     @ContentBuilder
     private func homeView(for home: Home, partial: Bool) -> some View {
         VStack(spacing: 24) {
+            if showsCarousel && listingSelection == 0 && !carouselItems.isEmpty {
+                HeroCarouselView(source: source, items: carouselItems, onTintChange: onTintChange)
+                    .padding(.top, 8)
+            }
             ForEach(home.components.indices, id: \.self) { offset in
                 let component = home.components[offset]
                 switch component.value {
@@ -333,6 +366,7 @@ extension SourceHomeContentView {
             withAnimation {
                 self.home = home
             }
+            updateCarousel()
 
             // update stored component types for skeleton loading
             let storedComponentsKey = "\(source.key).homeComponents"
@@ -455,6 +489,7 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = result.entries
                 }
+                updateCarousel()
             } else {
                 // append to existing entries
                 withAnimation(.easeIn(duration: 0.2)) {
@@ -470,6 +505,85 @@ extension SourceHomeContentView {
             withAnimation {
                 self.error = error
             }
+        }
+    }
+
+    // MARK: Hero carousel (new browse home layout)
+
+    /// Picks the carousel pool: prefer a section/listing named like
+    /// 今日热门/今日排行， then any 热门/排行 section, then the first
+    /// section (or, for sources without a home page, the first
+    /// listing's entries). Randomly draws 8 from the first few
+    /// dozen. Re-runs only when the pool actually changes, unless
+    /// forced (pull-to-refresh).
+    func updateCarousel(force: Bool = false) {
+        guard showsCarousel else { return }
+        let pool = carouselPool()
+        var hasher = Hasher()
+        hasher.combine(carouselSeed)
+        for manga in pool {
+            hasher.combine(manga.key)
+        }
+        let fingerprint = hasher.finalize()
+        guard force || fingerprint != carouselFingerprint else { return }
+        carouselFingerprint = fingerprint
+        carouselItems = Array(pool.prefix(40).shuffled().prefix(8))
+    }
+
+    private func carouselPool() -> [AidokuRunner.Manga] {
+        if let home, source.features.providesHome {
+            // (name, manga) for every home component that has manga
+            var sections: [(name: String, manga: [AidokuRunner.Manga])] = []
+            for component in home.components {
+                let manga = Self.mangaEntries(of: component)
+                guard !manga.isEmpty else { continue }
+                sections.append((name: component.title ?? "", manga: manga))
+            }
+            guard !sections.isEmpty else { return [] }
+            let todayKeywords = ["今日热门", "今日排行", "今日热", "today"]
+            let hotKeywords = ["热门", "排行", "hot", "popular", "ranking", "trending"]
+            if let match = sections.first(where: { section in
+                todayKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
+            }) {
+                return match.manga
+            }
+            if let match = sections.first(where: { section in
+                hotKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
+            }) {
+                return match.manga
+            }
+            return sections[0].manga
+        }
+        // no home page: first listing's entries (already loaded for
+        // the grid below); listings beyond the first don't feed it
+        if !source.features.providesHome && listingSelection == 0 {
+            return entries
+        }
+        return carouselItems
+    }
+
+    private static func mangaEntries(of component: HomeComponent) -> [AidokuRunner.Manga] {
+        switch component.value {
+            case let .scroller(entries, _):
+                return entries.compactMap { entry in
+                    if case .manga(let manga) = entry.value {
+                        return manga
+                    }
+                    return nil
+                }
+            case let .bigScroller(entries, _):
+                return entries
+            case let .mangaList(_, _, entries, _):
+                return entries.compactMap { entry in
+                    if case .manga(let manga) = entry.value {
+                        return manga
+                    }
+                    return nil
+                }
+            case let .mangaChapterList(_, entries, _):
+                return entries.map { $0.manga }
+            default:
+                return []
         }
     }
 }

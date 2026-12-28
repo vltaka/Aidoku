@@ -1,0 +1,215 @@
+//
+//  HeroCarouselView.swift
+//  Aidoku
+//
+//  Hero coverflow carousel for the new browse home layout (glak):
+//  large covers overlapping, center largest, sides progressively
+//  smaller and dimmed, with the current item's title and
+//  status · author below, plus dot indicators.
+//
+
+import AidokuRunner
+import Combine
+import SwiftUI
+
+struct HeroCarouselView: View {
+    let source: AidokuRunner.Source
+    let items: [AidokuRunner.Manga]
+    // called with the average color of the centered cover (nil when
+    // it can't be determined yet) so the page background can tint
+    var onTintChange: ((UIColor?) -> Void)?
+
+    @State private var index: Int = 0
+    @State private var dragOffset: CGFloat = 0
+    @State private var autoAdvancePausedUntil: Date = .distantPast
+
+    @ObservedObject private var titleStore = TitleTranslationStore.shared
+    @EnvironmentObject private var path: NavigationCoordinator
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+    private var clampedIndex: Int {
+        min(max(index, 0), max(items.count - 1, 0))
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let isPad = UIDevice.current.userInterfaceIdiom == .pad
+            // center cover height; sides scale down from it
+            let coverHeight: CGFloat = isPad ? min(width * 0.42, 460) : min(width * 0.72, 340)
+            let coverWidth = coverHeight * 2 / 3
+            // horizontal distance between neighboring cover centers;
+            // smaller than the cover width so covers overlap
+            let step = coverWidth * 0.72
+
+            VStack(spacing: 14) {
+                ZStack {
+                    ForEach(items.indices, id: \.self) { offset in
+                        let distance = CGFloat(offset - clampedIndex) - dragOffset / step
+                        let scale = max(0.55, 1 - abs(distance) * 0.16)
+                        MangaCoverView(
+                            source: source,
+                            coverImage: items[offset].cover ?? "",
+                            width: coverWidth,
+                            height: coverHeight,
+                            downsampleWidth: 500,
+                            languageBadgeText: CoverLanguageBadge.text(for: source)
+                        )
+                        .scaleEffect(scale)
+                        .opacity(max(0.25, 1 - abs(distance) * 0.28))
+                        .offset(x: distance * step)
+                        .zIndex(-abs(Double(distance)))
+                        .onTapGesture {
+                            if offset == clampedIndex {
+                                path.push(MangaViewController(
+                                    source: source,
+                                    manga: items[offset],
+                                    parent: path.rootViewController
+                                ))
+                            } else {
+                                autoAdvancePausedUntil = Date().addingTimeInterval(15)
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    index = offset
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(width: width, height: coverHeight)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            dragOffset = value.translation.width
+                        }
+                        .onEnded { value in
+                            autoAdvancePausedUntil = Date().addingTimeInterval(15)
+                            let predicted = value.predictedEndTranslation.width
+                            var newIndex = clampedIndex
+                            if predicted < -40 {
+                                newIndex = min(clampedIndex + 1, items.count - 1)
+                            } else if predicted > 40 {
+                                newIndex = max(clampedIndex - 1, 0)
+                            }
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                index = newIndex
+                                dragOffset = 0
+                            }
+                        }
+                )
+
+                if let current = items[safe: clampedIndex] {
+                    VStack(spacing: 4) {
+                        Text(titleStore.displayTitle(sourceKey: source.key, manga: current))
+                            .font(.title3.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                        let subtitle = subtitleText(for: current)
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(minHeight: 52, alignment: .top)
+                }
+
+                if items.count > 1 {
+                    HStack(spacing: 7) {
+                        ForEach(items.indices, id: \.self) { offset in
+                            Circle()
+                                .fill(offset == clampedIndex ? Color.primary : Color.secondary.opacity(0.4))
+                                .frame(width: 7, height: 7)
+                        }
+                    }
+                }
+            }
+            .frame(width: width)
+        }
+        // geometry height: cover + title block + dots; the inner
+        // geometry reader needs a fixed height from outside
+        .frame(height: carouselHeight)
+        .onReceive(timer) { _ in
+            guard items.count > 1, Date() >= autoAdvancePausedUntil else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                index = (clampedIndex + 1) % items.count
+            }
+        }
+        .onChange(of: clampedIndex) { _ in
+            reportTint()
+        }
+        .onChange(of: items.map { $0.key }) { _ in
+            index = 0
+            reportTint()
+        }
+        .onAppear {
+            reportTint()
+        }
+    }
+
+    private var carouselHeight: CGFloat {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let width = UIScreen.main.bounds.width
+        let coverHeight: CGFloat = isPad ? min(width * 0.42, 460) : min(width * 0.72, 340)
+        return coverHeight + 14 + 52 + 14 + 7
+    }
+
+    private func subtitleText(for manga: AidokuRunner.Manga) -> String {
+        var parts: [String] = []
+        if manga.status != .unknown {
+            parts.append(manga.status.title)
+        }
+        if let authors = manga.authors, !authors.isEmpty {
+            parts.append(authors.joined(separator: ", "))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func reportTint() {
+        guard let onTintChange, let current = items[safe: clampedIndex] else { return }
+        let cover = current.cover ?? ""
+        // the cover is usually already in the memory cache from the
+        // carousel cell itself; if not, retry once shortly after
+        if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
+            onTintChange(image.averageColor)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
+                    onTintChange(image.averageColor)
+                }
+            }
+        }
+    }
+}
+
+extension UIImage {
+    /// Average color of the image, sampled by drawing it into a
+    /// single pixel. Used for the browse home background tint.
+    var averageColor: UIColor? {
+        guard let cgImage else { return nil }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return UIColor(
+            red: CGFloat(pixel[0]) / 255,
+            green: CGFloat(pixel[1]) / 255,
+            blue: CGFloat(pixel[2]) / 255,
+            alpha: 1
+        )
+    }
+}

@@ -224,6 +224,19 @@ extension Settings {
                     value: .custom
                 )
             ]))
+        ),
+        .init(
+            title: NSLocalizedString("浏览页布局"),
+            value: .group(.init(
+                footer: NSLocalizedString("关闭后恢复旧版浏览页（源列表）和原来的标签栏位置"),
+                items: [
+                    .init(
+                        key: AppSettings.appearance.browseHomeLayout.key,
+                        title: NSLocalizedString("浏览页新布局"),
+                        value: .toggle(.init())
+                    )
+                ]
+            )))
         )
     ]
 

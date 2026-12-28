@@ -179,8 +179,15 @@ struct SearchContentView: View {
 
                         Spacer()
 
-                        Button(NSLocalizedString("VIEW_MORE")) {
+                        Button {
                             openResult(searchResult)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(result.entries.count)")
+                                Image(systemName: "chevron.forward")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(.secondary)
                         }
                     }
                     .font(.body)

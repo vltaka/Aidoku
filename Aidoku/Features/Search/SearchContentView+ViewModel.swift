@@ -24,6 +24,9 @@ extension SearchContentView {
 
         var sources: [AidokuRunner.Source] = []
         var filters: [FilterValue] = []
+        // per-source search filters, applied when searching a single
+        // source (aggregate search scope); empty for aggregate scope
+        var searchFilters: [FilterValue] = []
 
         @Published var results: [SearchResult] = []
         @Published var history: [String] = []
@@ -96,6 +99,20 @@ extension SearchContentView.ViewModel {
                 _ = history.remove(at: index)
             }
             UserDefaults.standard.set(history, forKey: "Search.history")
+        }
+    }
+
+    /// Re-run the current query from scratch (scope or per-source
+    /// filters changed); the plain search() guard would skip it as
+    /// already-searched.
+    func forceResearch() {
+        let query = requestedQuery
+        guard !query.isEmpty else { return }
+        searchTask?.cancel()
+        searchTask = Task {
+            isLoading = true
+            searchQuery = query
+            await fetchData(query: query)
         }
     }
 
@@ -210,13 +227,14 @@ extension SearchContentView.ViewModel {
 
         // sources freeze if we run too many tasks concurrently, so we limit it
         let maxConcurrentTasks = 3
+        let searchFilters = self.searchFilters
 
         await withTaskGroup(of: (AidokuRunner.Source, AidokuRunner.MangaPageResult?).self) { group in
             // add the initial tasks to the group
             for i in 0..<min(sources.count, maxConcurrentTasks) {
                 let source = sources[i]
                 group.addTask {
-                    (source, try? await source.getSearchMangaList(query: query, page: 1, filters: []))
+                    (source, try? await source.getSearchMangaList(query: query, page: 1, filters: searchFilters))
                 }
             }
 
@@ -226,7 +244,7 @@ extension SearchContentView.ViewModel {
                     // once a task completes, we can start a new one if there are still sources left
                     let source = sources[index]
                     group.addTask {
-                        (source, try? await source.getSearchMangaList(query: query, page: 1, filters: []))
+                        (source, try? await source.getSearchMangaList(query: query, page: 1, filters: searchFilters))
                     }
                     index += 1
                 }

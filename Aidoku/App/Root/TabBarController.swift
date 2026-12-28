@@ -24,6 +24,14 @@ class TabBarController: UITabBarController {
 
     private weak var historyNavigationController: UINavigationController?
     private weak var searchNavigationController: UINavigationController?
+    private weak var browseNavigationController: UINavigationController?
+
+    // floating tab capsule for the new browse layout (glak):
+    // bottom-left on iPad, bottom on iPhone, liquid glass; replaces
+    // the system tab bar while the new layout is on
+    private var tabCapsule: UIView?
+    private var tabCapsuleButtons: [UIButton] = []
+    private var browseBadgeLabel: UILabel?
 
     private let searchController = SearchViewController()
 
@@ -104,7 +112,11 @@ class TabBarController: UITabBarController {
         }
 
         let libraryViewController = NavigationController(rootViewController: LibraryViewController())
-        let browseViewController = NavigationController(rootViewController: BrowseViewController())
+        let browseRoot: UIViewController = AppSettings.appearance.browseHomeLayout.get()
+            ? BrowseHomeViewController()
+            : BrowseViewController()
+        let browseViewController = NavigationController(rootViewController: browseRoot)
+        browseNavigationController = browseViewController
         let searchViewController = NavigationController(rootViewController: searchController)
         searchNavigationController = searchViewController
 
@@ -257,6 +269,174 @@ class TabBarController: UITabBarController {
                 self?.updateFrame(animated: true)
             }
             .store(in: &cancellables)
+
+        setupTabCapsule()
+        applyBrowseLayout()
+
+        NotificationCenter.default.publisher(for: .init(AppSettings.appearance.browseHomeLayout.key))
+            .sink { [weak self] _ in
+                self?.applyBrowseLayout(rebuildBrowseRoot: true)
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .browseUpdateCountChanged)
+            .sink { [weak self] notification in
+                let count = notification.object as? Int ?? 0
+                self?.updateBrowseBadge(count: count)
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: Floating tab capsule (new browse layout)
+
+    private func setupTabCapsule() {
+        let tabs: [(title: String, image: String)] = [
+            (NSLocalizedString("LIBRARY"), "books.vertical.fill"),
+            (NSLocalizedString("BROWSE"), "globe"),
+            (NSLocalizedString("FAVORITES"), "heart.fill"),
+            (NSLocalizedString("HISTORY"), "clock.fill"),
+            (NSLocalizedString("SETTINGS"), "gear")
+        ]
+
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            effect = UIGlassEffect(style: .regular)
+        } else {
+            effect = UIBlurEffect(style: .systemThinMaterial)
+        }
+        let capsule = UIVisualEffectView(effect: effect)
+        capsule.layer.cornerRadius = 32
+        capsule.clipsToBounds = true
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.alignment = .fill
+        stack.distribution = .fillEqually
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        capsule.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -8)
+        ])
+
+        for (index, tab) in tabs.enumerated() {
+            var configuration = UIButton.Configuration.plain()
+            configuration.image = UIImage(systemName: tab.image)
+            configuration.title = tab.title
+            configuration.imagePlacement = .top
+            configuration.imagePadding = 2
+            configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = .systemFont(ofSize: 10, weight: .medium)
+                return attributes
+            }
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+            let button = UIButton(configuration: configuration)
+            button.tag = index
+            button.addTarget(self, action: #selector(tabCapsuleButtonTapped(_:)), for: .touchUpInside)
+            stack.addArrangedSubview(button)
+            tabCapsuleButtons.append(button)
+
+            if index == 1 {
+                // browse update badge
+                let badge = UILabel()
+                badge.backgroundColor = .systemRed
+                badge.textColor = .white
+                badge.font = .systemFont(ofSize: 11, weight: .semibold)
+                badge.textAlignment = .center
+                badge.layer.cornerRadius = 9
+                badge.clipsToBounds = true
+                badge.isHidden = true
+                badge.translatesAutoresizingMaskIntoConstraints = false
+                button.addSubview(badge)
+                NSLayoutConstraint.activate([
+                    badge.topAnchor.constraint(equalTo: button.topAnchor, constant: 2),
+                    badge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4),
+                    badge.heightAnchor.constraint(equalToConstant: 18),
+                    badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 18)
+                ])
+                browseBadgeLabel = badge
+            }
+        }
+
+        view.addSubview(capsule)
+        tabCapsule = capsule
+
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // bottom-left floating capsule
+            NSLayoutConstraint.activate([
+                capsule.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+            ])
+        } else {
+            // iPhone: bottom, centered
+            NSLayoutConstraint.activate([
+                capsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+                capsule.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+                capsule.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12)
+            ])
+        }
+        updateBrowseBadge(count: AppSettings.browse.updateCount.get())
+        updateTabCapsuleSelection()
+    }
+
+    @objc private func tabCapsuleButtonTapped(_ sender: UIButton) {
+        let index = sender.tag
+        if index == selectedIndex {
+            // reselecting the current tab pops to its root, like the
+            // system tab bar
+            (selectedViewController as? UINavigationController)?.popToRootViewController(animated: true)
+            checkForHistoryReselection()
+            checkForSettingsPop()
+            return
+        }
+        selectedIndex = index
+        updateTabCapsuleSelection()
+        checkForSettingsPop()
+    }
+
+    private func updateTabCapsuleSelection() {
+        for (index, button) in tabCapsuleButtons.enumerated() {
+            let selected = index == selectedIndex
+            button.tintColor = selected ? view.tintColor : .secondaryLabel
+            button.backgroundColor = selected
+                ? UIColor.secondarySystemFill.withAlphaComponent(0.7)
+                : .clear
+            button.layer.cornerRadius = 24
+        }
+    }
+
+    private func updateBrowseBadge(count: Int) {
+        browseBadgeLabel?.text = "\(count)"
+        browseBadgeLabel?.isHidden = count <= 0
+    }
+
+    /// Applies the browse layout setting: new layout hides the system
+    /// tab bar in favor of the floating capsule and swaps the browse
+    /// root to the source-home page; old layout restores both.
+    private func applyBrowseLayout(rebuildBrowseRoot: Bool = false) {
+        let newLayout = AppSettings.appearance.browseHomeLayout.get()
+        tabCapsule?.isHidden = !newLayout
+        if #available(iOS 18.0, *) {
+            isTabBarHidden = newLayout
+        } else {
+            tabBar.isHidden = newLayout
+        }
+        if rebuildBrowseRoot, let browseNavigationController {
+            let root: UIViewController = newLayout
+                ? BrowseHomeViewController()
+                : BrowseViewController()
+            browseNavigationController.setViewControllers([root], animated: false)
+            browseNavigationController.setNavigationBarHidden(false, animated: false)
+        }
+        updateTabCapsuleSelection()
+        if let tabCapsule {
+            view.bringSubviewToFront(tabCapsule)
+        }
     }
 
     func updateFrame(animated: Bool = false) {
@@ -342,6 +522,34 @@ extension TabBarController {
             )
         }
         updateFrame()
+        updateTabCapsuleVisibility()
+    }
+
+    // the capsule follows the old tab bar's hide behavior: hidden on
+    // manga detail (which hides the system tab bar itself) and while
+    // a navigation toolbar is up (editing), shown elsewhere
+    private func updateTabCapsuleVisibility() {
+        guard let tabCapsule else { return }
+        let newLayout = AppSettings.appearance.browseHomeLayout.get()
+        guard newLayout else {
+            tabCapsule.isHidden = true
+            return
+        }
+        // other code toggles isTabBarHidden for the old layout; in
+        // the new layout the system bar must stay hidden
+        if #available(iOS 18.0, *), !isTabBarHidden {
+            isTabBarHidden = true
+        } else if #unavailable(iOS 18.0), !tabBar.isHidden {
+            tabBar.isHidden = true
+        }
+        let topViewController = (selectedViewController as? UINavigationController)?.topViewController
+        let onMangaDetail = topViewController is MangaViewController
+        let toolbarVisible = !((selectedViewController as? UINavigationController)?.isToolbarHidden ?? true)
+        tabCapsule.isHidden = onMangaDetail || toolbarVisible
+        if !tabCapsule.isHidden {
+            view.bringSubviewToFront(tabCapsule)
+        }
+        updateTabCapsuleSelection()
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
@@ -367,12 +575,14 @@ extension TabBarController: UITabBarControllerDelegate {
     @available(iOS 18.0, *)
     func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
         checkForSettingsPop()
+        updateTabCapsuleSelection()
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if #unavailable(iOS 18.0) {
             checkForSettingsPop()
         }
+        updateTabCapsuleSelection()
     }
 
     @available(iOS 18.0, *)

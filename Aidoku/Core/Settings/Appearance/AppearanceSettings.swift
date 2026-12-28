@@ -20,7 +20,8 @@ struct AppearanceSettings: Sendable {
             listCoverFit,
             verticalTitleSize,
             gridTitleSize,
-            scrollerTitleSize
+            scrollerTitleSize,
+            browseHomeLayout
         ]
     }
 
@@ -44,4 +45,10 @@ struct AppearanceSettings: Sendable {
     // title font size for home scroller entries (the subtitle line scales
     // along with it); default matches the inherited body size
     let scrollerTitleSize = SettingsKey<Double>("Appearance.scrollerTitleSize", default: 17)
+    // new browse layout (glak): the browse tab shows the current
+    // source's home directly with a hero carousel, and the tab bar
+    // becomes a floating capsule (bottom-left on iPad, bottom on
+    // iPhone). Turning this off restores the old source-list browse
+    // page and the system tab bar position.
+    let browseHomeLayout = SettingsKey<Bool>("Appearance.browseHomeLayout", default: true)
 }
