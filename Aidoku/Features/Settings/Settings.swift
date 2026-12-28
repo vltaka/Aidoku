@@ -237,7 +237,6 @@ extension Settings {
                     )
                 ]
             )))
-        )
     ]
 
     private static let librarySettings: [Setting] = [
