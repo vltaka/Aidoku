@@ -36,10 +36,11 @@ struct HeroCarouselView: View {
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let isPad = UIDevice.current.userInterfaceIdiom == .pad
-            // center cover height; sides scale down from it
-            let coverHeight: CGFloat = isPad ? min(width * 0.42, 460) : min(width * 0.72, 340)
-            let coverWidth = coverHeight * 2 / 3
+            // center cover sized from the reference app: on iPad it
+            // is about 30% of the screen width and roughly half the
+            // screen height; sides scale down from it
+            let coverWidth = Self.coverWidth(containerWidth: width)
+            let coverHeight = coverWidth * 3 / 2
             // horizontal distance between neighboring cover centers;
             // smaller than the cover width so covers overlap
             let step = coverWidth * 0.72
@@ -79,12 +80,22 @@ struct HeroCarouselView: View {
                 }
                 .frame(width: width, height: coverHeight)
                 .contentShape(Rectangle())
-                .gesture(
+                // simultaneous, horizontal-dominant only: a plain
+                // DragGesture here swallows vertical drags and the
+                // page can't scroll when the finger starts on the
+                // carousel
+                .simultaneousGesture(
                     DragGesture(minimumDistance: 12)
                         .onChanged { value in
-                            dragOffset = value.translation.width
+                            if abs(value.translation.width) > abs(value.translation.height) {
+                                dragOffset = value.translation.width
+                            }
                         }
                         .onEnded { value in
+                            guard abs(value.translation.width) > abs(value.translation.height) else {
+                                dragOffset = 0
+                                return
+                            }
                             autoAdvancePausedUntil = Date().addingTimeInterval(15)
                             let predicted = value.predictedEndTranslation.width
                             var newIndex = clampedIndex
@@ -151,10 +162,17 @@ struct HeroCarouselView: View {
         }
     }
 
+    // iPad: 30% of container width, capped so it stays near half
+    // the screen height in landscape; iPhone: 58% of width
+    static func coverWidth(containerWidth: CGFloat) -> CGFloat {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return min(containerWidth * 0.30, 360)
+        }
+        return min(containerWidth * 0.58, 260)
+    }
+
     private var carouselHeight: CGFloat {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let width = UIScreen.main.bounds.width
-        let coverHeight: CGFloat = isPad ? min(width * 0.42, 460) : min(width * 0.72, 340)
+        let coverHeight = Self.coverWidth(containerWidth: UIScreen.main.bounds.width) * 3 / 2
         return coverHeight + 14 + 52 + 14 + 7
     }
 

@@ -61,12 +61,21 @@ class BrowseHomeViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: animated)
+        // chrome belongs to this page only (see viewWillDisappear)
+        topBar.isHidden = false
+        aggregateButton.isHidden = false
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         // pushed pages (detail, aggregate search) keep their own bars
         navigationController?.setNavigationBarHidden(false, animated: animated)
+        // hide the floating chrome the moment this page leaves the
+        // screen: with the iOS 26 tab transition the outgoing page's
+        // glass views otherwise linger semi-transparent over the
+        // incoming tab (settings/history showed the browse top bar)
+        topBar.isHidden = true
+        aggregateButton.isHidden = true
     }
 
     // MARK: Configure
@@ -107,8 +116,16 @@ class BrowseHomeViewController: UIViewController {
         topRow.axis = .horizontal
         topRow.alignment = .center
         topRow.spacing = 10
+        // fixed row height: without it the embedded source page's
+        // huge intrinsic content height stretches this stack (its
+        // top is anchored to the safe area, the content's top to
+        // the stack's bottom), pushing the buttons to mid-screen
+        topRow.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        sourceButton.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
+        sourceButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         topRow.addArrangedSubview(sourceButton)
         topRow.addArrangedSubview(spacer)
         topRow.addArrangedSubview(migrateButton)
@@ -121,12 +138,20 @@ class BrowseHomeViewController: UIViewController {
         }
 
         topBar.axis = .vertical
+        topBar.alignment = .fill
+        topBar.distribution = .fill
         topBar.spacing = 10
         topBar.addArrangedSubview(topRow)
         if UIDevice.current.userInterfaceIdiom != .pad {
             // iPhone: search pill gets its own row under the buttons
             topBar.addArrangedSubview(searchPillButton)
         }
+        // pin the bar's height so nothing below can stretch it
+        let topBarHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 46 : 102
+        topBarHeightConstraint = topBar.heightAnchor.constraint(equalToConstant: topBarHeight)
+        topBarHeightConstraint?.isActive = true
+        topBar.setContentHuggingPriority(.required, for: .vertical)
+        topBar.setContentCompressionResistancePriority(.required, for: .vertical)
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
 
@@ -150,7 +175,7 @@ class BrowseHomeViewController: UIViewController {
             topBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
 
             aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
-            aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -96)
+            aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18)
         ])
     }
 
@@ -191,7 +216,7 @@ class BrowseHomeViewController: UIViewController {
         return view
     }
 
-    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 44) {
+    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 46) {
         button.setImage(UIImage(systemName: systemName), for: .normal)
         button.tintColor = .label
         button.translatesAutoresizingMaskIntoConstraints = false
@@ -212,10 +237,10 @@ class BrowseHomeViewController: UIViewController {
         button.titleLabel?.lineBreakMode = .byTruncatingTail
         button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         button.translatesAutoresizingMaskIntoConstraints = false
-        let background = glassBackground(cornerRadius: 22)
+        let background = glassBackground(cornerRadius: 23)
         button.insertSubview(background, at: 0)
         NSLayoutConstraint.activate([
-            button.heightAnchor.constraint(equalToConstant: 44),
+            button.heightAnchor.constraint(equalToConstant: 46),
             background.topAnchor.constraint(equalTo: button.topAnchor),
             background.bottomAnchor.constraint(equalTo: button.bottomAnchor),
             background.leadingAnchor.constraint(equalTo: button.leadingAnchor),
@@ -317,6 +342,10 @@ class BrowseHomeViewController: UIViewController {
         sourceController = controller
         addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = false
+        // the SwiftUI home content reports a very tall intrinsic
+        // height; it must never push the top bar around
+        controller.view.setContentHuggingPriority(.defaultLow, for: .vertical)
+        controller.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         view.insertSubview(controller.view, aboveSubview: tintView)
         // content starts below the top bar; the tint shows behind both
         NSLayoutConstraint.activate([
@@ -479,7 +508,7 @@ class BrowseHomeViewController: UIViewController {
         field.delegate = self
         field.addTarget(self, action: #selector(searchFieldChanged(_:)), for: .editingChanged)
         field.translatesAutoresizingMaskIntoConstraints = false
-        let fieldBackground = glassBackground(cornerRadius: 22)
+        let fieldBackground = glassBackground(cornerRadius: 23)
         fieldBackground.isUserInteractionEnabled = false
         overlay.addSubview(fieldBackground)
         overlay.addSubview(field)

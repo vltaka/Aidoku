@@ -313,7 +313,8 @@ struct SourceHomeContentView: View {
             }
             .transition(.opacity)
         }
-        .padding(.bottom)
+        // clear the floating tab capsule / aggregate button
+        .padding(.bottom, showsCarousel ? 120 : 16)
     }
 }
 

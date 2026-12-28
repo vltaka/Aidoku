@@ -31,6 +31,9 @@ class TabBarController: UITabBarController {
     // the system tab bar while the new layout is on
     private var tabCapsule: UIView?
     private var tabCapsuleButtons: [UIButton] = []
+    private var tabCapsuleIndicator: UIView?
+    private var tabCapsuleIndicatorLeading: NSLayoutConstraint?
+    private var tabCapsuleIndicatorPlaced = false
     private var browseBadgeLabel: UILabel?
 
     private let searchController = SearchViewController()
@@ -303,23 +306,47 @@ class TabBarController: UITabBarController {
         } else {
             effect = UIBlurEffect(style: .systemThinMaterial)
         }
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        // noticeably larger than the system tab bar, like the
+        // reference app: wide icon+label cells in a tall capsule
+        let buttonWidth: CGFloat = isPad ? 80 : 66
+        let buttonHeight: CGFloat = isPad ? 60 : 56
         let capsule = UIVisualEffectView(effect: effect)
-        capsule.layer.cornerRadius = 32
+        capsule.layer.cornerRadius = (buttonHeight + 12) / 2
         capsule.clipsToBounds = true
         capsule.translatesAutoresizingMaskIntoConstraints = false
+
+        // sliding selection highlight behind the buttons
+        let indicator = UIView()
+        indicator.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.85)
+        indicator.layer.cornerRadius = buttonHeight / 2
+        indicator.isUserInteractionEnabled = false
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        capsule.contentView.addSubview(indicator)
+        tabCapsuleIndicator = indicator
+        tabCapsuleIndicatorLeading = indicator.leadingAnchor.constraint(
+            equalTo: capsule.contentView.leadingAnchor,
+            constant: 6
+        )
+        NSLayoutConstraint.activate([
+            tabCapsuleIndicatorLeading!,
+            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
+            indicator.widthAnchor.constraint(equalToConstant: buttonWidth),
+            indicator.heightAnchor.constraint(equalToConstant: buttonHeight)
+        ])
 
         let stack = UIStackView()
         stack.axis = .horizontal
         stack.alignment = .fill
-        stack.distribution = .fillEqually
+        stack.distribution = .fill
         stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
         capsule.contentView.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
             stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -6),
-            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -8)
+            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -6)
         ])
 
         for (index, tab) in tabs.enumerated() {
@@ -327,15 +354,21 @@ class TabBarController: UITabBarController {
             configuration.image = UIImage(systemName: tab.image)
             configuration.title = tab.title
             configuration.imagePlacement = .top
-            configuration.imagePadding = 2
+            configuration.imagePadding = 3
+            configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
+                pointSize: 21,
+                weight: .medium
+            )
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
                 var attributes = attributes
-                attributes.font = .systemFont(ofSize: 10, weight: .medium)
+                attributes.font = .systemFont(ofSize: 11, weight: .medium)
                 return attributes
             }
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 4, bottom: 7, trailing: 4)
             let button = UIButton(configuration: configuration)
             button.tag = index
+            button.widthAnchor.constraint(equalToConstant: buttonWidth).isActive = true
+            button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
             button.addTarget(self, action: #selector(tabCapsuleButtonTapped(_:)), for: .touchUpInside)
             stack.addArrangedSubview(button)
             tabCapsuleButtons.append(button)
@@ -353,8 +386,8 @@ class TabBarController: UITabBarController {
                 badge.translatesAutoresizingMaskIntoConstraints = false
                 button.addSubview(badge)
                 NSLayoutConstraint.activate([
-                    badge.topAnchor.constraint(equalTo: button.topAnchor, constant: 2),
-                    badge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4),
+                    badge.topAnchor.constraint(equalTo: button.topAnchor, constant: 4),
+                    badge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -8),
                     badge.heightAnchor.constraint(equalToConstant: 18),
                     badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 18)
                 ])
@@ -395,18 +428,37 @@ class TabBarController: UITabBarController {
             return
         }
         selectedIndex = index
-        updateTabCapsuleSelection()
+        updateTabCapsuleSelection(animated: true)
         checkForSettingsPop()
     }
 
-    private func updateTabCapsuleSelection() {
-        for (index, button) in tabCapsuleButtons.enumerated() {
-            let selected = index == selectedIndex
-            button.tintColor = selected ? view.tintColor : .secondaryLabel
-            button.backgroundColor = selected
-                ? UIColor.secondarySystemFill.withAlphaComponent(0.7)
-                : .clear
-            button.layer.cornerRadius = 24
+    private func updateTabCapsuleSelection(animated: Bool = false) {
+        guard !tabCapsuleButtons.isEmpty else { return }
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let buttonWidth: CGFloat = isPad ? 80 : 66
+        let index = min(max(selectedIndex, 0), tabCapsuleButtons.count - 1)
+        // indicator slides to the selected cell (6pt inset + cells)
+        tabCapsuleIndicatorLeading?.constant = 6 + CGFloat(index) * (buttonWidth + 2)
+        let applyColors = { [self] in
+            for (offset, button) in tabCapsuleButtons.enumerated() {
+                button.tintColor = offset == index ? view.tintColor : .secondaryLabel
+            }
+        }
+        if animated && tabCapsuleIndicatorPlaced {
+            UIView.animate(
+                withDuration: 0.45,
+                delay: 0,
+                usingSpringWithDamping: 0.82,
+                initialSpringVelocity: 0.4,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                applyColors()
+                self.tabCapsule?.layoutIfNeeded()
+            }
+        } else {
+            applyColors()
+            tabCapsule?.layoutIfNeeded()
+            tabCapsuleIndicatorPlaced = true
         }
     }
 
@@ -420,23 +472,49 @@ class TabBarController: UITabBarController {
     /// root to the source-home page; old layout restores both.
     private func applyBrowseLayout(rebuildBrowseRoot: Bool = false) {
         let newLayout = AppSettings.appearance.browseHomeLayout.get()
-        tabCapsule?.isHidden = !newLayout
+        // swap the browse root first, without animation, and only
+        // when it actually needs swapping: rebuilding under a bar
+        // transition is what left both bars and page ghosts on
+        // screen when toggling the setting
+        if rebuildBrowseRoot, let browseNavigationController {
+            let currentIsHome = browseNavigationController.viewControllers.first
+                is BrowseHomeViewController
+            if currentIsHome != newLayout {
+                let root: UIViewController = newLayout
+                    ? BrowseHomeViewController()
+                    : BrowseViewController()
+                UIView.performWithoutAnimation {
+                    browseNavigationController.setViewControllers([root], animated: false)
+                    browseNavigationController.setNavigationBarHidden(!newLayout, animated: false)
+                    browseNavigationController.view.layoutIfNeeded()
+                }
+            }
+        }
         if #available(iOS 18.0, *) {
-            isTabBarHidden = newLayout
-        } else {
+            if isTabBarHidden != newLayout {
+                isTabBarHidden = newLayout
+            }
+        } else if tabBar.isHidden != newLayout {
             tabBar.isHidden = newLayout
         }
-        if rebuildBrowseRoot, let browseNavigationController {
-            let root: UIViewController = newLayout
-                ? BrowseHomeViewController()
-                : BrowseViewController()
-            browseNavigationController.setViewControllers([root], animated: false)
-            browseNavigationController.setNavigationBarHidden(false, animated: false)
+        if let tabCapsule {
+            if newLayout {
+                tabCapsule.isHidden = false
+                tabCapsule.alpha = 0
+                tabCapsule.transform = CGAffineTransform(translationX: 0, y: 12)
+                view.bringSubviewToFront(tabCapsule)
+                UIView.animate(withDuration: 0.3) {
+                    tabCapsule.alpha = 1
+                    tabCapsule.transform = .identity
+                }
+            } else {
+                // gone immediately, no overlap with the system bar
+                tabCapsule.isHidden = true
+                tabCapsule.alpha = 1
+                tabCapsule.transform = .identity
+            }
         }
         updateTabCapsuleSelection()
-        if let tabCapsule {
-            view.bringSubviewToFront(tabCapsule)
-        }
     }
 
     func updateFrame(animated: Bool = false) {
@@ -451,10 +529,11 @@ class TabBarController: UITabBarController {
             )
         }
         func commit() {
-            if AppSettings.general.incognitoMode.get() {
-                view.frame = shrunkFrame
-            } else {
-                view.frame = originalFrame
+            let target = AppSettings.general.incognitoMode.get() ? shrunkFrame : originalFrame
+            // assigning the same frame every layout pass fights
+            // system transitions (tab switches, bar toggles)
+            if view.frame != target {
+                view.frame = target
             }
         }
         if animated {
@@ -545,11 +624,15 @@ extension TabBarController {
         let topViewController = (selectedViewController as? UINavigationController)?.topViewController
         let onMangaDetail = topViewController is MangaViewController
         let toolbarVisible = !((selectedViewController as? UINavigationController)?.isToolbarHidden ?? true)
-        tabCapsule.isHidden = onMangaDetail || toolbarVisible
-        if !tabCapsule.isHidden {
+        let shouldHide = onMangaDetail || toolbarVisible
+        if tabCapsule.isHidden != shouldHide {
+            tabCapsule.isHidden = shouldHide
+        }
+        // only re-order when something actually covered the capsule;
+        // doing it every layout pass interferes with tab transitions
+        if !tabCapsule.isHidden, view.subviews.last !== tabCapsule {
             view.bringSubviewToFront(tabCapsule)
         }
-        updateTabCapsuleSelection()
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
@@ -575,14 +658,14 @@ extension TabBarController: UITabBarControllerDelegate {
     @available(iOS 18.0, *)
     func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
         checkForSettingsPop()
-        updateTabCapsuleSelection()
+        updateTabCapsuleSelection(animated: true)
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if #unavailable(iOS 18.0) {
             checkForSettingsPop()
         }
-        updateTabCapsuleSelection()
+        updateTabCapsuleSelection(animated: true)
     }
 
     @available(iOS 18.0, *)
