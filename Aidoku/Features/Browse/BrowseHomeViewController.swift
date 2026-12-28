@@ -376,8 +376,8 @@ class BrowseHomeViewController: UIViewController {
             }
             let action = UIAction(
                 title: title,
-                state: info.sourceId == currentKey ? .on : .off,
-                attributes: info.disabled ? [.disabled] : []
+                attributes: info.disabled ? [.disabled] : [],
+                state: info.sourceId == currentKey ? .on : .off
             ) { [weak self] _ in
                 self?.selectSource(id: info.sourceId)
             }
