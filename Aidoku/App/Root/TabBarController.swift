@@ -330,18 +330,29 @@ class TabBarController: UITabBarController {
             effect = UIBlurEffect(style: .systemThinMaterial)
         }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        // noticeably larger than the system tab bar, like the
-        // reference app: wide icon+label cells in a tall capsule
-        let buttonWidth: CGFloat = isPad ? 80 : 64
-        let buttonHeight: CGFloat = isPad ? 60 : 56
+        // same size as the original tab capsule (iPad top bar /
+        // iPhone bottom bar, and the reference app's capsule):
+        // ~50pt tall overall, icon+label cells, not enlarged
+        let buttonWidth: CGFloat = isPad ? 62 : 56
+        let buttonHeight: CGFloat = 40
         let capsule = UIVisualEffectView(effect: effect)
-        capsule.layer.cornerRadius = (buttonHeight + 12) / 2
+        capsule.layer.cornerRadius = (buttonHeight + 10) / 2
         capsule.clipsToBounds = true
+        // glass edge definition like the system tab bar's capsule
+        capsule.layer.borderWidth = 0.5
+        capsule.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
         capsule.translatesAutoresizingMaskIntoConstraints = false
 
-        // sliding selection highlight behind the buttons
+        // sliding dark pill behind the selected cell, like the
+        // original top tab capsule; selected icon/label turn white
         let indicator = UIView()
-        indicator.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.85)
+        indicator.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.black.withAlphaComponent(0.65)
+                : UIColor.black.withAlphaComponent(0.85)
+        }
+        indicator.layer.borderWidth = 0.5
+        indicator.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         indicator.layer.cornerRadius = buttonHeight / 2
         indicator.isUserInteractionEnabled = false
         indicator.translatesAutoresizingMaskIntoConstraints = false
@@ -349,14 +360,14 @@ class TabBarController: UITabBarController {
         tabCapsuleIndicator = indicator
         tabCapsuleIndicatorLeading = indicator.leadingAnchor.constraint(
             equalTo: capsule.contentView.leadingAnchor,
-            constant: 6
+            constant: 5
         )
         tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(equalToConstant: buttonWidth)
         tabCapsuleButtonWidth = buttonWidth
         NSLayoutConstraint.activate([
             tabCapsuleIndicatorLeading!,
             tabCapsuleIndicatorWidth!,
-            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
+            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 5),
             indicator.heightAnchor.constraint(equalToConstant: buttonHeight)
         ])
 
@@ -368,10 +379,10 @@ class TabBarController: UITabBarController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         capsule.contentView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -6),
-            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -6)
+            stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 5),
+            stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -5),
+            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 5),
+            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -5)
         ])
 
         for (index, tab) in tabs.enumerated() {
@@ -381,15 +392,15 @@ class TabBarController: UITabBarController {
             configuration.imagePlacement = .top
             configuration.imagePadding = 3
             configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-                pointSize: 21,
+                pointSize: 18,
                 weight: .medium
             )
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
                 var attributes = attributes
-                attributes.font = .systemFont(ofSize: 11, weight: .medium)
+                attributes.font = .systemFont(ofSize: 10, weight: .medium)
                 return attributes
             }
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 4, bottom: 7, trailing: 4)
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 4, bottom: 5, trailing: 4)
             let button = UIButton(configuration: configuration)
             button.tag = index
             // width is adjusted in layoutTabCapsuleCells when the
@@ -431,12 +442,12 @@ class TabBarController: UITabBarController {
         if UIDevice.current.userInterfaceIdiom == .pad {
             // bottom-left floating capsule; trailing cap keeps it
             // clear of the browse page's aggregate-search button
-            // (56pt at a 20pt margin) even in a narrow split window
+            // (48pt at a 20pt margin) even in a narrow split window
             NSLayoutConstraint.activate([
                 capsule.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
                 capsule.trailingAnchor.constraint(
                     lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
-                    constant: -92
+                    constant: -80
                 ),
                 capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
             ])
@@ -464,7 +475,11 @@ class TabBarController: UITabBarController {
             checkForSettingsPop()
             return
         }
-        selectedIndex = index
+        // switch pages instantly: the iOS 26 tab crossfade left
+        // the outgoing browse page ghosting over the incoming tab
+        UIView.performWithoutAnimation {
+            selectedIndex = index
+        }
         updateTabCapsuleSelection(animated: true)
         checkForSettingsPop()
     }
@@ -476,19 +491,19 @@ class TabBarController: UITabBarController {
     private func layoutTabCapsuleCells() {
         guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let preferredWidth: CGFloat = isPad ? 80 : 64
-        // capsule chrome: 6pt insets each side + 2pt between cells
-        let chrome: CGFloat = 12 + 2 * CGFloat(tabCapsuleButtons.count - 1)
+        let preferredWidth: CGFloat = isPad ? 62 : 56
+        // capsule chrome: 5pt insets each side + 2pt between cells
+        let chrome: CGFloat = 10 + 2 * CGFloat(tabCapsuleButtons.count - 1)
         let available: CGFloat
         if isPad {
-            // leading 20 + aggregate button reserve 92
-            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 20 - 92
+            // leading 20 + aggregate button reserve 80
+            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 20 - 80
         } else {
             available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 32
         }
         let cellWidth = min(
             preferredWidth,
-            max(52, (available - chrome) / CGFloat(tabCapsuleButtons.count))
+            max(48, (available - chrome) / CGFloat(tabCapsuleButtons.count))
         )
         guard abs(cellWidth - tabCapsuleButtonWidth) > 0.5 else { return }
         tabCapsuleButtonWidth = cellWidth
@@ -508,12 +523,12 @@ class TabBarController: UITabBarController {
         let index = tabCapsuleTabIndices.firstIndex(of: selectedIndex)
         if let index {
             // indicator slides to the selected cell (6pt inset + cells)
-            tabCapsuleIndicatorLeading?.constant = 6 + CGFloat(index) * (tabCapsuleButtonWidth + 2)
+            tabCapsuleIndicatorLeading?.constant = 5 + CGFloat(index) * (tabCapsuleButtonWidth + 2)
         }
         let applyColors = { [self] in
             tabCapsuleIndicator?.alpha = index == nil ? 0 : 1
             for (offset, button) in tabCapsuleButtons.enumerated() {
-                button.tintColor = offset == index ? view.tintColor : .secondaryLabel
+                button.tintColor = offset == index ? .white : .secondaryLabel
             }
         }
         if animated && tabCapsuleIndicatorPlaced {

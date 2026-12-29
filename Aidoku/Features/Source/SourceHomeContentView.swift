@@ -265,6 +265,8 @@ struct SourceHomeContentView: View {
                             .padding(.bottom)
                     }
                     }
+                    .frame(maxWidth: .infinity)
+                    .background(showsCarousel ? Color(.systemBackground) : Color.clear)
                 }
                 // clear the floating tab capsule / aggregate button
                 .padding(.bottom, showsCarousel ? 120 : 16)
@@ -293,7 +295,7 @@ struct SourceHomeContentView: View {
 
     @ContentBuilder
     private func homeView(for home: Home, partial: Bool, containerSize: CGSize) -> some View {
-        VStack(spacing: 24) {
+        VStack(spacing: showsCarousel ? 12 : 24) {
             if showsCarousel && listingSelection == 0 && !carouselItems.isEmpty {
                 HeroCarouselView(
                     source: source,
@@ -303,6 +305,11 @@ struct SourceHomeContentView: View {
                 )
                 .padding(.top, 8)
             }
+            // in browse-home mode the cover tint stops above the
+            // first section; everything from the first section
+            // down sits on the plain system background (and
+            // covers the tint as it scrolls up)
+            VStack(spacing: 24) {
             ForEach(home.components.indices, id: \.self) { offset in
                 let component = home.components[offset]
                 switch component.value {
@@ -324,6 +331,9 @@ struct SourceHomeContentView: View {
                 }
             }
             .transition(.opacity)
+            }
+            .frame(maxWidth: .infinity)
+            .background(showsCarousel ? Color(.systemBackground) : Color.clear)
         }
         // clear the floating tab capsule / aggregate button
         .padding(.bottom, showsCarousel ? 120 : 16)

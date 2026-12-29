@@ -47,6 +47,12 @@ class BrowseHomeViewController: UIViewController {
     // the user already switched sources
     private var requestedIconSourceKey: String?
     private var requestedIconUrl: URL?
+    private var lastTintColor: UIColor?
+    private let tintGradient = CAGradientLayer()
+    private var tintHeightConstraint: NSLayoutConstraint?
+    // menu source icons, loaded once and reused
+    private var menuIconCache: [String: UIImage] = [:]
+    private var menuIconRequested: Set<String> = []
 
     // search overlay (current source, in-page)
     private var searchOverlay: UIView?
@@ -103,7 +109,7 @@ class BrowseHomeViewController: UIViewController {
     // moves to a second row instead of squeezing everything
     private func layoutTopBarForWidth(_ width: CGFloat) {
         guard UIDevice.current.userInterfaceIdiom == .pad, width > 0 else { return }
-        let needsSecondRow = width < 800
+        let needsSecondRow = width < 740
         guard needsSecondRow != searchPillOnSecondRow else { return }
         searchPillOnSecondRow = needsSecondRow
         if needsSecondRow {
@@ -111,19 +117,30 @@ class BrowseHomeViewController: UIViewController {
             searchPillButton.removeFromSuperview()
             searchPillWidthConstraints.forEach { $0.isActive = false }
             topBar.addArrangedSubview(searchPillButton)
-            topBarHeightConstraint?.constant = 102
+            topBarHeightConstraint?.constant = 90
         } else {
             topBar.removeArrangedSubview(searchPillButton)
             searchPillButton.removeFromSuperview()
             topRow.addArrangedSubview(searchPillButton)
             searchPillWidthConstraints.forEach { $0.isActive = true }
-            topBarHeightConstraint?.constant = 46
+            topBarHeightConstraint?.constant = 40
         }
     }
 
     // MARK: Configure
     private func configure() {
-        tintView.backgroundColor = .systemBackground
+        // cover tint lives only in the hero area (down to just
+        // above the first section), fading into the system
+        // background; sections below scroll over plain background
+        tintGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        tintGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        tintGradient.locations = [0, 0.82, 1]
+        tintGradient.colors = [
+            UIColor.systemBackground.cgColor,
+            UIColor.systemBackground.cgColor,
+            UIColor.systemBackground.cgColor
+        ]
+        tintView.layer.addSublayer(tintGradient)
         tintView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tintView)
 
@@ -139,6 +156,7 @@ class BrowseHomeViewController: UIViewController {
         sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
         sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
         sourceButton.showsMenuAsPrimaryAction = true
+        sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
 
         styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
         migrateButton.addTarget(self, action: #selector(openMigrateSourcePage), for: .touchUpInside)
@@ -151,8 +169,7 @@ class BrowseHomeViewController: UIViewController {
 
         styleCapsule(searchPillButton)
         searchPillButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
-        searchPillButton.setTitle("  \(NSLocalizedString("SEARCH"))", for: .normal)
-        searchPillButton.setTitleColor(.secondaryLabel, for: .normal)
+        searchPillButton.setTitle(NSLocalizedString("SEARCH"), for: .normal)
         searchPillButton.contentHorizontalAlignment = .leading
         searchPillButton.addTarget(self, action: #selector(openCurrentSourceSearch), for: .touchUpInside)
 
@@ -163,7 +180,7 @@ class BrowseHomeViewController: UIViewController {
         // huge intrinsic content height stretches this stack (its
         // top is anchored to the safe area, the content's top to
         // the stack's bottom), pushing the buttons to mid-screen
-        topRow.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        topRow.heightAnchor.constraint(equalToConstant: 40).isActive = true
         sourceButton.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
         sourceButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let spacer = UIView()
@@ -177,14 +194,14 @@ class BrowseHomeViewController: UIViewController {
         topRow.addArrangedSubview(listingButton)
         if UIDevice.current.userInterfaceIdiom == .pad {
             topRow.addArrangedSubview(searchPillButton)
-            // compressible between 140 and 240; deactivated entirely
+            // compressible between 140 and 220; deactivated entirely
             // when the pill drops to its own row in a narrow window
-            let preferred = searchPillButton.widthAnchor.constraint(equalToConstant: 240)
+            let preferred = searchPillButton.widthAnchor.constraint(equalToConstant: 200)
             preferred.priority = .defaultHigh
             searchPillWidthConstraints = [
                 preferred,
                 searchPillButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
-                searchPillButton.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
+                searchPillButton.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
             ]
             searchPillWidthConstraints.forEach { $0.isActive = true }
             searchPillButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -200,7 +217,7 @@ class BrowseHomeViewController: UIViewController {
             topBar.addArrangedSubview(searchPillButton)
         }
         // pin the bar's height so nothing below can stretch it
-        let topBarHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 46 : 102
+        let topBarHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 40 : 90
         topBarHeightConstraint = topBar.heightAnchor.constraint(equalToConstant: topBarHeight)
         topBarHeightConstraint?.isActive = true
         topBar.setContentHuggingPriority(.required, for: .vertical)
@@ -208,7 +225,7 @@ class BrowseHomeViewController: UIViewController {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
 
-        styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 56)
+        styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 48)
         aggregateButton.addTarget(self, action: #selector(openAggregateSearch), for: .touchUpInside)
         view.addSubview(aggregateButton)
     }
@@ -216,7 +233,6 @@ class BrowseHomeViewController: UIViewController {
     private func constrain() {
         NSLayoutConstraint.activate([
             tintView.topAnchor.constraint(equalTo: view.topAnchor),
-            tintView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             tintView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tintView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
@@ -230,6 +246,19 @@ class BrowseHomeViewController: UIViewController {
             aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
             aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18)
         ])
+        tintHeightConstraint = tintView.heightAnchor.constraint(equalToConstant: 0)
+        tintHeightConstraint?.isActive = true
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // hero tint ends just above the first section: top bar +
+        // carousel + a short fade tail
+        let carousel = HeroCarouselView.totalHeight(
+            containerSize: CGSize(width: view.bounds.width, height: view.bounds.height)
+        )
+        tintHeightConstraint?.constant = topBar.frame.maxY + 4 + 8 + carousel + 16
+        tintGradient.frame = tintView.bounds
     }
 
     private func observe() {
@@ -275,6 +304,23 @@ class BrowseHomeViewController: UIViewController {
     }
 
     // MARK: Glass styling
+    // system glass button configuration (iOS 26) so the chrome
+    // matches the tab capsule's liquid glass; a hand-rolled glass
+    // backdrop behind a plain system button left the icons washed
+    // out white-on-glass in light mode
+    private func glassConfiguration() -> UIButton.Configuration {
+        var configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) {
+            configuration = .glass()
+        } else {
+            configuration = .filled()
+            configuration.baseBackgroundColor = .secondarySystemBackground
+        }
+        configuration.baseForegroundColor = .label
+        configuration.cornerStyle = .capsule
+        return configuration
+    }
+
     private func glassBackground(cornerRadius: CGFloat) -> UIVisualEffectView {
         let effect: UIVisualEffect
         if #available(iOS 26.0, *) {
@@ -290,36 +336,35 @@ class BrowseHomeViewController: UIViewController {
         return view
     }
 
-    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 46) {
-        button.setImage(UIImage(systemName: systemName), for: .normal)
-        button.tintColor = .label
+    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 40) {
+        var configuration = glassConfiguration()
+        configuration.image = UIImage(systemName: systemName)
+        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
+            pointSize: 16,
+            weight: .medium
+        )
+        configuration.contentInsets = .zero
+        button.configuration = configuration
         button.translatesAutoresizingMaskIntoConstraints = false
-        let background = glassBackground(cornerRadius: diameter / 2)
-        button.insertSubview(background, at: 0)
         NSLayoutConstraint.activate([
             button.widthAnchor.constraint(equalToConstant: diameter),
-            button.heightAnchor.constraint(equalToConstant: diameter),
-            background.topAnchor.constraint(equalTo: button.topAnchor),
-            background.bottomAnchor.constraint(equalTo: button.bottomAnchor),
-            background.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: button.trailingAnchor)
+            button.heightAnchor.constraint(equalToConstant: diameter)
         ])
     }
 
     private func styleCapsule(_ button: UIButton) {
-        button.tintColor = .label
+        var configuration = glassConfiguration()
+        configuration.imagePadding = 6
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14)
+        configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .systemFont(ofSize: 15, weight: .medium)
+            return attributes
+        }
+        button.configuration = configuration
         button.titleLabel?.lineBreakMode = .byTruncatingTail
-        button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         button.translatesAutoresizingMaskIntoConstraints = false
-        let background = glassBackground(cornerRadius: 23)
-        button.insertSubview(background, at: 0)
-        NSLayoutConstraint.activate([
-            button.heightAnchor.constraint(equalToConstant: 46),
-            background.topAnchor.constraint(equalTo: button.topAnchor),
-            background.bottomAnchor.constraint(equalTo: button.bottomAnchor),
-            background.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: button.trailingAnchor)
-        ])
+        button.heightAnchor.constraint(equalToConstant: 40).isActive = true
     }
 
     // MARK: Sources
@@ -403,10 +448,11 @@ class BrowseHomeViewController: UIViewController {
         listingSelection = 0
         // don't keep the previous source's tint/icon while the new
         // source loads
-        tintView.backgroundColor = .systemBackground
+        setTintGradientColor(nil)
+        lastTintColor = nil
         requestedIconSourceKey = nil
         requestedIconUrl = nil
-        sourceButton.setImage(nil, for: .normal)
+        sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
         guard let source else { return }
 
         let controller = NewSourceViewController(source: source, browseHome: true)
@@ -442,22 +488,41 @@ class BrowseHomeViewController: UIViewController {
         updateListingMenu()
     }
 
-    private func applyTint(_ color: UIColor?) {
+    private func applyTint(_ color: UIColor?, animated: Bool = true) {
         guard let color else { return }
+        lastTintColor = color
         let isDark = traitCollection.userInterfaceStyle == .dark
         // darken in dark mode, lighten in light mode, so text stays
         // readable over the cover-derived background
         let target: UIColor = isDark ? .black : .white
         let blended = color.blended(with: target, fraction: isDark ? 0.55 : 0.82)
-        UIView.animate(withDuration: 0.45) {
-            self.tintView.backgroundColor = blended
+        setTintGradientColor(blended, animated: animated)
+    }
+
+    private func setTintGradientColor(_ color: UIColor?, animated: Bool = true) {
+        let top = color ?? .systemBackground
+        let colors = [top.cgColor, top.cgColor, UIColor.systemBackground.cgColor]
+        if animated {
+            let animation = CABasicAnimation(keyPath: "colors")
+            animation.fromValue = tintGradient.colors
+            animation.toValue = colors
+            animation.duration = 0.45
+            tintGradient.add(animation, forKey: "colors")
         }
+        tintGradient.colors = colors
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle {
-            tintView.backgroundColor = .systemBackground
+            // recompute the cover tint for the new appearance right
+            // away instead of dropping to system background until
+            // the carousel next reports
+            if let lastTintColor {
+                applyTint(lastTintColor, animated: false)
+            } else {
+                setTintGradientColor(nil, animated: false)
+            }
         }
     }
 
@@ -477,10 +542,10 @@ class BrowseHomeViewController: UIViewController {
                     if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
                         // a slow load must not land on another source
                         guard self.currentSource?.key == sourceKey else { return }
-                        let icon = image.resized(to: CGSize(width: 24, height: 24))
-                            .withRenderingMode(.alwaysOriginal)
-                        sourceButton.setImage(icon, for: .normal)
-                        sourceButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: -6, bottom: 0, right: 6)
+                        sourceButton.setImage(
+                            image.sourceIcon(size: 22),
+                            for: .normal
+                        )
                     }
                 }
             }
@@ -493,6 +558,7 @@ class BrowseHomeViewController: UIViewController {
             }
             let action = UIAction(
                 title: title,
+                image: menuIcon(for: info),
                 attributes: info.disabled ? [.disabled] : [],
                 state: info.sourceId == currentKey ? .on : .off
             ) { [weak self] _ in
@@ -507,6 +573,45 @@ class BrowseHomeViewController: UIViewController {
         ]))
         sourceButton.menu = UIMenu(children: children)
         updateListingMenu()
+    }
+
+    private func menuIcon(for info: SourceInfo) -> UIImage {
+        if let cached = menuIconCache[info.sourceId] {
+            return cached
+        }
+        if let iconUrl = info.iconUrl, !menuIconRequested.contains(info.sourceId) {
+            menuIconRequested.insert(info.sourceId)
+            Task { @MainActor in
+                if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
+                    menuIconCache[info.sourceId] = image.sourceIcon(size: 20)
+                    // rebuild so the loaded icon appears in the menu
+                    updateTopBar()
+                }
+            }
+        }
+        return Self.placeholderSourceIcon(size: 20)
+    }
+
+    private static func placeholderSourceIcon(size: CGFloat = 22) -> UIImage {
+        let symbol = UIImage(
+            systemName: "books.vertical.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: size * 0.55, weight: .medium)
+        )?.withTintColor(.secondaryLabel, renderingMode: .alwaysOriginal)
+        return UIGraphicsImageRenderer(size: CGSize(width: size, height: size)).image { _ in
+            UIColor.tertiarySystemFill.setFill()
+            UIBezierPath(
+                roundedRect: CGRect(x: 0, y: 0, width: size, height: size),
+                cornerRadius: size * 0.28
+            ).fill()
+            if let symbol {
+                symbol.draw(in: CGRect(
+                    x: (size - symbol.size.width) / 2,
+                    y: (size - symbol.size.height) / 2,
+                    width: symbol.size.width,
+                    height: symbol.size.height
+                ))
+            }
+        }.withRenderingMode(.alwaysOriginal)
     }
 
     private func updateListingMenu() {
@@ -795,10 +900,23 @@ extension UIColor {
 }
 
 extension UIImage {
-    func resized(to size: CGSize) -> UIImage {
-        UIGraphicsImageRenderer(size: size).image { _ in
-            draw(in: CGRect(origin: .zero, size: size))
-        }
+    /// Source avatar for the capsule/menu: square, rounded
+    /// corners, aspect-fill (a plain stretched resize looked like
+    /// a blurry box), always-original so button tint can't wash
+    /// it out in either appearance
+    func sourceIcon(size: CGFloat) -> UIImage {
+        let rect = CGRect(x: 0, y: 0, width: size, height: size)
+        return UIGraphicsImageRenderer(size: rect.size).image { _ in
+            UIBezierPath(roundedRect: rect, cornerRadius: size * 0.28).addClip()
+            let scale = max(size / self.size.width, size / self.size.height)
+            let drawn = CGSize(width: self.size.width * scale, height: self.size.height * scale)
+            draw(in: CGRect(
+                x: (size - drawn.width) / 2,
+                y: (size - drawn.height) / 2,
+                width: drawn.width,
+                height: drawn.height
+            ))
+        }.withRenderingMode(.alwaysOriginal)
     }
 }
 

@@ -24,6 +24,10 @@ struct HeroCarouselView: View {
 
     @State private var index: Int = 0
     @State private var dragOffset: CGFloat = 0
+    // translation.x where the drag turned horizontal-dominant;
+    // subtracting it stops the covers jumping when a diagonal
+    // swipe crosses into horizontal territory
+    @State private var dragStartX: CGFloat?
     @State private var autoAdvancePausedUntil: Date = .distantPast
     @State private var isVisible = false
 
@@ -38,23 +42,38 @@ struct HeroCarouselView: View {
         min(max(index, 0), max(items.count - 1, 0))
     }
 
+    // shortest signed distance around the ring, so advancing
+    // from the last cover to the first slides one step instead
+    // of sweeping the whole row backwards
+    private func wrappedDistance(offset: Int) -> CGFloat {
+        guard items.count > 1 else { return CGFloat(offset - clampedIndex) }
+        var raw = offset - clampedIndex
+        if raw > items.count / 2 {
+            raw -= items.count
+        } else if raw < -items.count / 2 {
+            raw += items.count
+        }
+        return CGFloat(raw)
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            // center cover sized from the reference app: on iPad it
-            // is about 30% of the screen width and roughly half the
-            // screen height; sides scale down from it
+            // center cover sized from the reference app: on iPad
+            // about 23% of the width; sides scale down from it
             let coverWidth = Self.coverWidth(containerSize: CGSize(width: width, height: containerSize.height))
             let coverHeight = coverWidth * 3 / 2
             // horizontal distance between neighboring cover centers;
             // smaller than the cover width so covers overlap
-            let step = coverWidth * 0.72
+            let step = coverWidth * 0.70
 
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 ZStack {
                     ForEach(items.indices, id: \.self) { offset in
-                        let distance = CGFloat(offset - clampedIndex) - dragOffset / step
-                        let scale = max(0.55, 1 - abs(distance) * 0.16)
+                        // finger left (dragOffset < 0) moves covers left and
+                        // brings the next cover in from the right
+                        let distance = wrappedDistance(offset: offset) + dragOffset / step
+                        let scale = max(0.70, 1 - abs(distance) * 0.15)
                         MangaCoverView(
                             source: source,
                             coverImage: items[offset].cover ?? "",
@@ -63,8 +82,14 @@ struct HeroCarouselView: View {
                             downsampleWidth: 500,
                             languageBadgeText: CoverLanguageBadge.text(for: source)
                         )
+                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                         .scaleEffect(scale)
-                        .opacity(max(0.25, 1 - abs(distance) * 0.28))
+                        // only two covers show on each side (85% / 70%
+                        // scale, dimming outward); farther covers
+                        // fade out completely instead of lining
+                        // the whole width
+                        .opacity(max(0, 1 - abs(distance) * 0.22)
+                            * min(1, max(0, (2.6 - abs(distance)) / 0.6)))
                         .offset(x: distance * step)
                         .zIndex(-abs(Double(distance)))
                         .onTapGesture {
@@ -93,12 +118,18 @@ struct HeroCarouselView: View {
                     DragGesture(minimumDistance: 12)
                         .onChanged { value in
                             if abs(value.translation.width) > abs(value.translation.height) {
-                                dragOffset = value.translation.width
+                                if dragStartX == nil {
+                                    dragStartX = value.translation.width
+                                }
+                                dragOffset = value.translation.width - (dragStartX ?? 0)
                             }
                         }
                         .onEnded { value in
+                            dragStartX = nil
                             guard abs(value.translation.width) > abs(value.translation.height) else {
-                                dragOffset = 0
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    dragOffset = 0
+                                }
                                 return
                             }
                             autoAdvancePausedUntil = Date().addingTimeInterval(15)
@@ -131,7 +162,7 @@ struct HeroCarouselView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .frame(minHeight: 52, alignment: .top)
+                    .frame(minHeight: 48, alignment: .top)
                 }
 
                 if items.count > 1 {
@@ -174,24 +205,28 @@ struct HeroCarouselView: View {
         }
     }
 
-    // iPad: 30% of container width, capped so it stays near half
-    // the screen height in landscape; iPhone: 58% of width, with
+    // iPad: 23% of container width (measured on the reference
+    // app), capped for very wide windows; iPhone: 58% of width, with
     // the cover height capped against the container height so
     // landscape doesn't push the title/dots off screen
     static func coverWidth(containerSize: CGSize) -> CGFloat {
         if UIDevice.current.userInterfaceIdiom == .pad {
-            return min(containerSize.width * 0.30, 360)
+            return min(containerSize.width * 0.23, 300)
         }
-        var width = min(containerSize.width * 0.58, 260)
+        var width = min(containerSize.width * 0.58, 240)
         if containerSize.height > 0 {
             width = min(width, containerSize.height * 0.58 * 2 / 3)
         }
         return width
     }
 
+    static func totalHeight(containerSize: CGSize) -> CGFloat {
+        coverWidth(containerSize: containerSize) * 3 / 2 + 10 + 48 + 10 + 7
+    }
+
     private var carouselHeight: CGFloat {
         let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 14 + 52 + 14 + 7
+        return coverHeight + 10 + 48 + 10 + 7
     }
 
     private func subtitleText(for manga: AidokuRunner.Manga) -> String {
