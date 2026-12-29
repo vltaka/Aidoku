@@ -34,6 +34,8 @@ struct CollectionView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UICollectionViewController {
         collectionViewController.collectionView.isScrollEnabled = false
+        // transparent: page tint must show through sections
+        collectionViewController.collectionView.backgroundColor = .clear
         collectionViewController.collectionView.dataSource = context.coordinator
         collectionViewController.collectionView.register(UIHostingCollectionViewCell<AnyView>.self, forCellWithReuseIdentifier: "Cell")
         return collectionViewController

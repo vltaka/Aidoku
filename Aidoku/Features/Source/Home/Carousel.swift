@@ -45,6 +45,9 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
 
     func makeUIView(context: Context) -> CarouselCollectionView {
         let collectionView = CarouselCollectionView(frame: .zero, collectionViewFlowLayout: layout)
+        // transparent so the browse-home page tint shows through
+        // instead of a white block (glak: 日排行整块纯白)
+        collectionView.backgroundColor = .clear
         collectionView.showsHorizontalScrollIndicator = false
         collectionView.register(
             UIHostingCollectionViewCell<Content>.self,
@@ -130,6 +133,8 @@ class UIHostingCollectionViewCell<Content: View>: UICollectionViewCell {
             let hostingController = UIHostingController(rootView: view, ignoreSafeArea: true)
             self.hostingController = hostingController
             hostingController.view.backgroundColor = .clear
+            backgroundColor = .clear
+            contentView.backgroundColor = .clear
             hostingController.view.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(hostingController.view)
 

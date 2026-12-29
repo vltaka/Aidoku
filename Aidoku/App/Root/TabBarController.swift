@@ -42,6 +42,9 @@ class TabBarController: UITabBarController {
     private var tabCapsuleSuppressed = false
     private var browseBadgeLabel: UILabel?
     private var searchTabObject: AnyObject?
+    // the five fixed tabs (iOS 26), kept so the search tab can be
+    // removed/re-added without rebuilding them
+    private var fixedTabObjects: [AnyObject] = []
 
     // capsule cell -> real selectedIndex. On iOS 26 the tabs API
     // order is library/browse/favorites/history/settings (+ search
@@ -249,6 +252,7 @@ class TabBarController: UITabBarController {
             }
             tabs = fixedTabs + [searchTab]
             searchTabObject = searchTab
+            fixedTabObjects = fixedTabs
             settingsTabObject = fixedTabs.first(where: { $0.identifier == "4" })
         } else {
             libraryViewController.tabBarItem = UITabBarItem(
@@ -326,34 +330,35 @@ class TabBarController: UITabBarController {
 
         let effect: UIVisualEffect
         if #available(iOS 26.0, *) {
-            effect = UIGlassEffect(style: .regular)
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            effect = glass
         } else {
             effect = UIBlurEffect(style: .systemThinMaterial)
         }
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        // same size as the original tab capsule (iPad top bar /
-        // iPhone bottom bar, and the reference app's capsule):
-        // ~50pt tall overall, icon+label cells, not enlarged
-        let buttonWidth: CGFloat = isPad ? 62 : 56
-        let buttonHeight: CGFloat = 40
+        // reference capsule density: ~46pt per item, ~45-50pt
+        // tall (4 items ~185pt); five items at the same density
+        // is ~232pt wide. Same capsule on iPad and iPhone.
+        let buttonWidth: CGFloat = 44
+        let buttonHeight: CGFloat = 42
         let capsule = UIVisualEffectView(effect: effect)
-        capsule.layer.cornerRadius = (buttonHeight + 10) / 2
+        capsule.layer.cornerRadius = (buttonHeight + 8) / 2
         capsule.clipsToBounds = true
         // glass edge definition like the system tab bar's capsule
         capsule.layer.borderWidth = 0.5
         capsule.layer.borderColor = UIColor.separator.withAlphaComponent(0.5).cgColor
         capsule.translatesAutoresizingMaskIntoConstraints = false
 
-        // sliding dark pill behind the selected cell, like the
-        // original top tab capsule; selected icon/label turn white
+        // sliding light-grey pill behind the selected cell, like
+        // the reference/system capsule; selected icon/label turn
+        // blue (the old black pill with black content was one of
+        // the hand-drawn version's failures)
         let indicator = UIView()
         indicator.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.black.withAlphaComponent(0.65)
-                : UIColor.black.withAlphaComponent(0.85)
+                ? UIColor.white.withAlphaComponent(0.20)
+                : UIColor.black.withAlphaComponent(0.08)
         }
-        indicator.layer.borderWidth = 0.5
-        indicator.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         indicator.layer.cornerRadius = buttonHeight / 2
         indicator.isUserInteractionEnabled = false
         indicator.translatesAutoresizingMaskIntoConstraints = false
@@ -361,14 +366,14 @@ class TabBarController: UITabBarController {
         tabCapsuleIndicator = indicator
         tabCapsuleIndicatorLeading = indicator.leadingAnchor.constraint(
             equalTo: capsule.contentView.leadingAnchor,
-            constant: 5
+            constant: 4
         )
         tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(equalToConstant: buttonWidth)
         tabCapsuleButtonWidth = buttonWidth
         NSLayoutConstraint.activate([
             tabCapsuleIndicatorLeading!,
             tabCapsuleIndicatorWidth!,
-            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 5),
+            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 4),
             indicator.heightAnchor.constraint(equalToConstant: buttonHeight)
         ])
 
@@ -376,14 +381,14 @@ class TabBarController: UITabBarController {
         stack.axis = .horizontal
         stack.alignment = .fill
         stack.distribution = .fill
-        stack.spacing = 2
+        stack.spacing = 1
         stack.translatesAutoresizingMaskIntoConstraints = false
         capsule.contentView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 5),
-            stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -5),
-            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 5),
-            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -5)
+            stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -4)
         ])
 
         for (index, tab) in tabs.enumerated() {
@@ -393,7 +398,7 @@ class TabBarController: UITabBarController {
             configuration.imagePlacement = .top
             configuration.imagePadding = 3
             configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-                pointSize: 18,
+                pointSize: 17,
                 weight: .medium
             )
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
@@ -450,14 +455,14 @@ class TabBarController: UITabBarController {
                     lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
                     constant: -80
                 ),
-                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
             ])
         } else {
             // iPhone: bottom, centered, with real side margins
             // even on the smallest screens
             NSLayoutConstraint.activate([
                 capsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+                capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -9),
                 capsule.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
                 capsule.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
             ])
@@ -476,13 +481,13 @@ class TabBarController: UITabBarController {
             checkForSettingsPop()
             return
         }
-        // switch pages instantly: the iOS 26 tab crossfade left
-        // the outgoing browse page ghosting over the incoming tab
-        UIView.performWithoutAnimation {
-            selectedIndex = index
-        }
-        updateTabCapsuleSelection(animated: true)
-        checkForSettingsPop()
+        // plain programmatic selection (system crossfade, no
+        // performWithoutAnimation / bringSubview tricks — those
+        // left the outgoing page ghosting over the incoming tab).
+        // Programmatic selection doesn't fire the delegate, so run
+        // the same bookkeeping didSelectTab does.
+        selectedIndex = index
+        handleTabSelection()
     }
 
     // shrink the capsule cells when the window can't fit them at
@@ -492,9 +497,9 @@ class TabBarController: UITabBarController {
     private func layoutTabCapsuleCells() {
         guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let preferredWidth: CGFloat = isPad ? 62 : 56
-        // capsule chrome: 5pt insets each side + 2pt between cells
-        let chrome: CGFloat = 10 + 2 * CGFloat(tabCapsuleButtons.count - 1)
+        let preferredWidth: CGFloat = 44
+        // capsule chrome: 4pt insets each side + 1pt between cells
+        let chrome: CGFloat = 8 + CGFloat(tabCapsuleButtons.count - 1)
         let available: CGFloat
         if isPad {
             // leading 20 + aggregate button reserve 80
@@ -504,7 +509,7 @@ class TabBarController: UITabBarController {
         }
         let cellWidth = min(
             preferredWidth,
-            max(48, (available - chrome) / CGFloat(tabCapsuleButtons.count))
+            max(40, (available - chrome) / CGFloat(tabCapsuleButtons.count))
         )
         guard abs(cellWidth - tabCapsuleButtonWidth) > 0.5 else { return }
         tabCapsuleButtonWidth = cellWidth
@@ -524,12 +529,12 @@ class TabBarController: UITabBarController {
         let index = tabCapsuleTabIndices.firstIndex(of: selectedIndex)
         if let index {
             // indicator slides to the selected cell (6pt inset + cells)
-            tabCapsuleIndicatorLeading?.constant = 5 + CGFloat(index) * (tabCapsuleButtonWidth + 2)
+            tabCapsuleIndicatorLeading?.constant = 4 + CGFloat(index) * (tabCapsuleButtonWidth + 1)
         }
         let applyColors = { [self] in
             tabCapsuleIndicator?.alpha = index == nil ? 0 : 1
             for (offset, button) in tabCapsuleButtons.enumerated() {
-                button.tintColor = offset == index ? .white : .secondaryLabel
+                button.tintColor = offset == index ? .systemBlue : .label
             }
         }
         if animated && tabCapsuleIndicatorPlaced {
@@ -583,32 +588,63 @@ class TabBarController: UITabBarController {
                 }
             }
         }
-        // System tab bar itself in both layouts (glak: the capsule
-        // must be the same kind as the original top bar / the
-        // reference app — hand-drawn copies kept missing the
-        // rendering). New layout on iPad: force a compact
-        // horizontal size class so iPadOS puts the system bar at
-        // the bottom as a floating glass capsule instead of the
-        // top; children keep regular traits so page layouts
-        // don't change. Old layout restores the top bar.
+        // New layout: self-drawn liquid-glass capsule (glak's
+        // call — the system bar centers itself on iPad with no
+        // public API to move it bottom-left or shrink it, and
+        // five fixed tabs overflow into More while a hidden
+        // search tab still occupies a slot). The capsule uses
+        // the system UIGlassEffect material, so the rendering
+        // is the system's; only the layout is ours: bottom-left
+        // on iPad, bottom-center on iPhone, same size both.
+        // Old layout removes the capsule and restores the system
+        // bar (top on iPad, bottom on iPhone) untouched.
         if #available(iOS 18.0, *) {
-            isTabBarHidden = false
+            // no compact-size-class forcing anymore: page layouts
+            // keep their natural traits in both layouts
             if UIDevice.current.userInterfaceIdiom == .pad {
-                traitOverrides.horizontalSizeClass = newLayout ? .compact : .unspecified
+                traitOverrides.horizontalSizeClass = .unspecified
                 for child in children {
-                    child.traitOverrides.horizontalSizeClass = .regular
+                    child.traitOverrides.horizontalSizeClass = .unspecified
                 }
             }
             // the browse page has its own aggregate-search button;
-            // hide the system search tab in the new layout so
-            // there aren't two search buttons at the bottom
-            if let searchTab = searchTabObject as? UITab {
-                searchTab.isHidden = newLayout
+            // remove the search tab in the new layout so exactly
+            // the five fixed tabs exist (programmatic search(for:)
+            // puts it back, leaving the search tab removes it
+            // again). Old layout restores it.
+            if #available(iOS 26.0, *),
+               let searchTab = searchTabObject as? UITab,
+               let fixedTabs = fixedTabObjects as? [UITab] {
+                if newLayout {
+                    if selectedTab === searchTab {
+                        if let browseTab = fixedTabs[safe: 1] {
+                            selectedTab = browseTab
+                        }
+                    }
+                    tabs = fixedTabs
+                } else {
+                    tabs = fixedTabs + [searchTab]
+                }
             }
+            isTabBarHidden = newLayout
         } else {
-            tabBar.isHidden = false
+            tabBar.isHidden = newLayout
         }
-        tabCapsule?.isHidden = true
+        if newLayout {
+            if tabCapsule == nil {
+                setupTabCapsule()
+            }
+            updateTabCapsuleSelection()
+        } else {
+            tabCapsule?.removeFromSuperview()
+            tabCapsule = nil
+            tabCapsuleButtons = []
+            tabCapsuleButtonWidthConstraints = []
+            tabCapsuleIndicator = nil
+            tabCapsuleIndicatorPlaced = false
+            browseBadgeLabel = nil
+        }
+        updateTabCapsuleVisibility()
         view.setNeedsLayout()
     }
 
@@ -644,10 +680,15 @@ class TabBarController: UITabBarController {
 extension TabBarController {
     func search(for query: String) {
         if #available(iOS 26.0, *) {
-            // search tab is hidden in the new layout; unhide so
-            // programmatic selection still lands on it
-            tabs.last?.isHidden = false
-            selectedTab = tabs.last
+            // search tab is removed in the new layout; put it
+            // back so programmatic selection lands on it. It is
+            // removed again when the user leaves the search tab
+            // (didSelectTab), so the capsule never overflows.
+            if let searchTab = searchTabObject as? UITab,
+               let fixedTabs = fixedTabObjects as? [UITab] {
+                tabs = fixedTabs + [searchTab]
+                selectedTab = searchTab
+            }
         } else {
             selectedViewController = searchNavigationController
         }
@@ -713,30 +754,49 @@ extension TabBarController {
     // manga detail (which hides the system tab bar itself) and while
     // a navigation toolbar is up (editing), shown elsewhere
     private func updateTabCapsuleVisibility() {
-        // system tab bar now; only the browse in-page search
-        // overlay suppresses it (it would float over results).
-        // Manga detail / editing toolbars toggle isTabBarHidden
-        // themselves, as in the old layout.
-        let newLayout = AppSettings.appearance.browseHomeLayout.get()
+        // New layout: the system bar stays hidden (detail/editing
+        // pages toggle isTabBarHidden themselves; re-assert here
+        // on every layout pass so their "show" doesn't resurrect
+        // the system bar next to the capsule) and the capsule
+        // hides only for the browse in-page search overlay and
+        // while a navigation toolbar is up (editing), mirroring
+        // when those pages hid the system bar.
+        guard AppSettings.appearance.browseHomeLayout.get() else { return }
         if #available(iOS 18.0, *) {
-            let shouldHide = newLayout && tabCapsuleSuppressed
-            if isTabBarHidden != shouldHide,
-               (selectedViewController as? UINavigationController)?.topViewController is BrowseHomeViewController {
-                isTabBarHidden = shouldHide
+            if !isTabBarHidden {
+                isTabBarHidden = true
             }
+        } else if !tabBar.isHidden {
+            tabBar.isHidden = true
         }
-        // iPad new layout: if the system bar's frame is the
-        // floating capsule itself (narrower than the window),
-        // left-align it like the reference app; if the frame is
-        // full-width with the platter centered inside, leave it
-        // exactly where the system put it
-        if newLayout, UIDevice.current.userInterfaceIdiom == .pad,
-           tabBar.frame.width > 0, tabBar.frame.width < view.bounds.width * 0.9 {
-            let targetX = view.safeAreaInsets.left + 20
-            if abs(tabBar.frame.origin.x - targetX) > 0.5 {
-                tabBar.frame.origin.x = targetX
-            }
+        let toolbarUp = (selectedViewController as? UINavigationController)
+            .map { !$0.isToolbarHidden } ?? false
+        tabCapsule?.isHidden = tabCapsuleSuppressed || toolbarUp
+    }
+
+    // bookkeeping shared by the delegate callbacks and capsule
+    // taps (programmatic selection doesn't fire the delegate):
+    // track settings selection for reselection-pop, drop the
+    // search tab again after leaving it in the new layout, and
+    // move the capsule pill. Never pops settings on the way in —
+    // that fought the tab transition and bounced settings back
+    // to browse.
+    private func handleTabSelection() {
+        if #available(iOS 18.0, *), let settingsTab = settingsTabObject as? UITab {
+            settingsWasSelected = selectedTab === settingsTab
+        } else if let settingsContentController {
+            settingsWasSelected = selectedViewController === settingsContentController
         }
+        if AppSettings.appearance.browseHomeLayout.get(),
+           #available(iOS 26.0, *),
+           let searchTab = searchTabObject as? UITab,
+           selectedTab !== searchTab,
+           tabs.contains(where: { $0 === searchTab }),
+           let fixedTabs = fixedTabObjects as? [UITab] {
+            tabs = fixedTabs
+        }
+        updateTabCapsuleSelection(animated: true)
+        updateTabCapsuleVisibility()
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
@@ -761,22 +821,11 @@ extension TabBarController {
 extension TabBarController: UITabBarControllerDelegate {
     @available(iOS 18.0, *)
     func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
-        // only track which tab is showing here; popping settings
-        // to its root belongs to reselection (shouldSelectTab),
-        // otherwise the pop also fires on the way into settings
-        // and fights the system tab transition (settings page
-        // bounced back to browse, left ghosting on the side)
-        settingsWasSelected = selectedTab === (settingsTabObject as? UITab)
-        applyChildTraitOverrides()
-        updateTabCapsuleSelection(animated: true)
+        handleTabSelection()
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
-        if #unavailable(iOS 18.0) {
-            settingsWasSelected = viewController === settingsContentController
-        }
-        applyChildTraitOverrides()
-        updateTabCapsuleSelection(animated: true)
+        handleTabSelection()
     }
 
     @available(iOS 18.0, *)
@@ -794,23 +843,6 @@ extension TabBarController: UITabBarControllerDelegate {
             checkForSettingsPop()
         }
         return true
-    }
-
-    // tab view controllers are created lazily by the tabs API, so
-    // ones first shown after applyBrowseLayout ran would inherit
-    // the compact size class meant only for the tab bar itself;
-    // pin every loaded child back to regular on each selection
-    private func applyChildTraitOverrides() {
-        guard #available(iOS 18.0, *),
-              UIDevice.current.userInterfaceIdiom == .pad else { return }
-        for child in children {
-            child.traitOverrides.horizontalSizeClass = .regular
-        }
-        if #available(iOS 26.0, *) {
-            for tab in tabs {
-                tab.viewController?.traitOverrides.horizontalSizeClass = .regular
-            }
-        }
     }
 
     // when the history tab is selected while it's already showing the top of the history list,

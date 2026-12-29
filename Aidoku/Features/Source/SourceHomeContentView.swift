@@ -17,7 +17,7 @@ struct SourceHomeContentView: View {
     // new browse home layout (glak): hero carousel above the home
     // sections, and a callback for the page background tint
     var showsCarousel: Bool = false
-    var onTintChange: ((UIColor?) -> Void)?
+    var onTintChange: ((UIColor?, Bool) -> Void)?
 
     @State private var carouselItems: [AidokuRunner.Manga] = []
     @State private var carouselFingerprint: Int = 0
@@ -71,7 +71,7 @@ struct SourceHomeContentView: View {
         listings: Binding<[AidokuRunner.Listing]>,
         headerListingSelection: Binding<Int>,
         showsCarousel: Bool = false,
-        onTintChange: ((UIColor?) -> Void)? = nil
+        onTintChange: ((UIColor?, Bool) -> Void)? = nil
     ) {
         self.source = source
         self._listings = listings

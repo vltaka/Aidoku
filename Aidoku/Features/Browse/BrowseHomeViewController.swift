@@ -244,7 +244,12 @@ class BrowseHomeViewController: UIViewController {
             topBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
 
             aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
-            aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18)
+            // center-aligned with the self-drawn tab capsule
+            // (50pt tall, bottom at safe-area -10 iPad / -9
+            // iPhone; this button is 48pt) so they share a row
+            UIDevice.current.userInterfaceIdiom == .pad
+                ? aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -11)
+                : aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
         ])
     }
 
@@ -454,8 +459,8 @@ class BrowseHomeViewController: UIViewController {
             self.listingSelection = selection
             self.updateListingMenu()
         }
-        controller.onTintChange = { [weak self] color in
-            self?.applyTint(color)
+        controller.onTintChange = { [weak self] color, animated in
+            self?.applyTint(color, animated: animated)
         }
         sourceController = controller
         addChild(controller)

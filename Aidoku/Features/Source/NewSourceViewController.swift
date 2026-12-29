@@ -22,7 +22,7 @@ class NewSourceViewController: UIViewController {
     // and navbar buttons and shows the hero carousel instead
     let browseHome: Bool
     var onListingsChange: (([AidokuRunner.Listing], Int) -> Void)?
-    var onTintChange: ((UIColor?) -> Void)?
+    var onTintChange: ((UIColor?, Bool) -> Void)?
 
     private let searchController: UISearchController = .init(searchResultsController: nil)
 

@@ -20,10 +20,17 @@ struct HeroCarouselView: View {
     var containerSize: CGSize = .zero
     // called with the average color of the centered cover (nil when
     // it can't be determined yet) so the page background can tint
-    var onTintChange: ((UIColor?) -> Void)?
+    // (color, animated): animated=false while dragging so the
+    // tint tracks the finger frame by frame
+    var onTintChange: ((UIColor?, Bool) -> Void)?
 
-    @State private var index: Int = 0
-    @State private var dragOffset: CGFloat = 0
+    // continuous scroll position: integer = a cover centered,
+    // fraction = mid-swipe. Offset/scale/tilt/title/tint are
+    // all functions of it, so a small swipe moves everything
+    // together instead of dragging then snapping (glak)
+    @State private var position: Double = 0
+    @State private var dragStartPosition: Double?
+    @State private var isDragging = false
     // translation.x where the drag turned horizontal-dominant;
     // subtracting it stops the covers jumping when a diagonal
     // swipe crosses into horizontal territory
@@ -39,19 +46,23 @@ struct HeroCarouselView: View {
     private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     private var clampedIndex: Int {
-        min(max(index, 0), max(items.count - 1, 0))
+        guard items.count > 0 else { return 0 }
+        let nearest = Int(position.rounded())
+        return ((nearest % items.count) + items.count) % items.count
     }
 
     // shortest signed distance around the ring, so advancing
     // from the last cover to the first slides one step instead
     // of sweeping the whole row backwards
     private func wrappedDistance(offset: Int) -> CGFloat {
-        guard items.count > 1 else { return CGFloat(offset - clampedIndex) }
-        var raw = offset - clampedIndex
-        if raw > items.count / 2 {
-            raw -= items.count
-        } else if raw < -items.count / 2 {
-            raw += items.count
+        guard items.count > 1 else { return CGFloat(Double(offset) - position) }
+        var raw = Double(offset) - position
+        let count = Double(items.count)
+        raw = raw.truncatingRemainder(dividingBy: count)
+        if raw > count / 2 {
+            raw -= count
+        } else if raw < -count / 2 {
+            raw += count
         }
         return CGFloat(raw)
     }
@@ -60,21 +71,19 @@ struct HeroCarouselView: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             // center cover sized from the reference app: on iPad
-            // about 22.5% of the width; sides scale down from it
+            // 23% of the width (measured); sides scale down from it
             // and run to both screen edges
             let coverWidth = Self.coverWidth(containerSize: CGSize(width: width, height: containerSize.height))
             let coverHeight = coverWidth * 3 / 2
             // horizontal distance between neighboring cover centers;
             // smaller than the cover width so covers overlap
-            let step = coverWidth * 0.72
+            let step = coverWidth * 0.57
 
-            VStack(spacing: 14) {
+            VStack(spacing: 18) {
                 ZStack {
                     ForEach(items.indices, id: \.self) { offset in
-                        // finger left (dragOffset < 0) moves covers left and
-                        // brings the next cover in from the right
-                        let distance = wrappedDistance(offset: offset) + dragOffset / step
-                        let scale = max(0.55, 1 - abs(distance) * 0.13)
+                        let distance = wrappedDistance(offset: offset)
+                        let scale = max(0.50, 1 - abs(distance) * 0.145)
                         MangaCoverView(
                             source: source,
                             coverImage: items[offset].cover ?? "",
@@ -83,14 +92,23 @@ struct HeroCarouselView: View {
                             downsampleWidth: 500,
                             languageBadgeText: CoverLanguageBadge.text(for: source)
                         )
-                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
                         .scaleEffect(scale)
-                        // covers run to both screen edges like the
-                        // reference app: three-plus visible on each
-                        // side, scaling 87% / 74% / 61% and dimming
-                        // outward; the farthest fades at the edge
-                        .opacity(max(0, 1 - abs(distance) * 0.16)
-                            * min(1, max(0, (3.9 - abs(distance)) / 0.7)))
+                        // side covers nearly face-on with a
+                        // slight tilt (~7° per step, capped),
+                        // center cover face-on; continuous in
+                        // position so they turn as you swipe
+                        .rotation3DEffect(
+                            .degrees(Double(max(-21, min(21, -distance * 7)))),
+                            axis: (x: 0, y: 1, z: 0),
+                            perspective: 0.4
+                        )
+                        // three covers visible on each side,
+                        // heights ~87% / 71% / 56% (measured),
+                        // barely dimmed; the fourth fades out
+                        .opacity(max(0, 1 - abs(distance) * 0.05)
+                            * min(1, max(0, (3.5 - abs(distance)) / 0.5)))
                         .offset(x: distance * step)
                         .zIndex(-abs(Double(distance)))
                         .onTapGesture {
@@ -102,8 +120,8 @@ struct HeroCarouselView: View {
                                 ))
                             } else {
                                 autoAdvancePausedUntil = Date().addingTimeInterval(15)
-                                withAnimation(.easeInOut(duration: 0.35)) {
-                                    index = offset
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                    position += Double(wrappedDistance(offset: offset))
                                 }
                             }
                         }
@@ -121,37 +139,42 @@ struct HeroCarouselView: View {
                             if abs(value.translation.width) > abs(value.translation.height) {
                                 if dragStartX == nil {
                                     dragStartX = value.translation.width
+                                    dragStartPosition = position
+                                    isDragging = true
                                 }
-                                dragOffset = value.translation.width - (dragStartX ?? 0)
+                                // small finger travel per cover
+                                // (~0.55 step) so a light swipe
+                                // carries to the next cover
+                                let travel = value.translation.width - (dragStartX ?? 0)
+                                position = (dragStartPosition ?? position)
+                                    - Double(travel / (step * 0.55))
                             }
                         }
                         .onEnded { value in
                             dragStartX = nil
+                            isDragging = false
+                            autoAdvancePausedUntil = Date().addingTimeInterval(15)
+                            let start = dragStartPosition ?? position
+                            dragStartPosition = nil
                             guard abs(value.translation.width) > abs(value.translation.height) else {
-                                withAnimation(.easeOut(duration: 0.25)) {
-                                    dragOffset = 0
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                    position = start.rounded()
                                 }
                                 return
                             }
-                            autoAdvancePausedUntil = Date().addingTimeInterval(15)
-                            let predicted = value.predictedEndTranslation.width
-                            // seamless loop both ways: last -> first
-                            // and first -> last slide one step
-                            // (wrappedDistance keeps it one step,
-                            // never a sweep across the whole row)
-                            var newIndex = clampedIndex
-                            if predicted < -40, items.count > 1 {
-                                newIndex = (clampedIndex + 1) % items.count
-                            } else if predicted > 40, items.count > 1 {
-                                newIndex = (clampedIndex - 1 + items.count) % items.count
-                            }
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                index = newIndex
-                                dragOffset = 0
+                            // settle on the nearest cover to the
+                            // predicted landing spot, at most two
+                            // covers per swipe; seamless loop via
+                            // wrappedDistance
+                            let predicted = start
+                                - Double(value.predictedEndTranslation.width / (step * 0.55))
+                            let target = min(max(predicted.rounded(), start.rounded() - 2),
+                                             start.rounded() + 2)
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                position = target
                             }
                         }
                 )
-
                 if let current = items[safe: clampedIndex] {
                     VStack(spacing: 4) {
                         Text(titleStore.displayTitle(sourceKey: source.key, manga: current))
@@ -167,7 +190,9 @@ struct HeroCarouselView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .frame(minHeight: 58, alignment: .top)
+                    .frame(minHeight: 52, alignment: .top)
+                    // title cross-fades with swipe progress
+                    .opacity(max(0, 1 - abs(position - position.rounded()) * 1.6))
                 }
 
                 if items.count > 1 {
@@ -178,6 +203,7 @@ struct HeroCarouselView: View {
                                 .frame(width: 7, height: 7)
                         }
                     }
+                    .padding(.top, 24)
                 }
             }
             .frame(width: width)
@@ -191,14 +217,14 @@ struct HeroCarouselView: View {
             guard isVisible, scenePhase == .active,
                   items.count > 1, Date() >= autoAdvancePausedUntil else { return }
             withAnimation(.easeInOut(duration: 0.45)) {
-                index = (clampedIndex + 1) % items.count
+                position += 1
             }
         }
-        .onChange(of: clampedIndex) { _ in
-            reportTint()
+        .onChange(of: position) { _ in
+            reportTint(animated: !isDragging)
         }
         .onChange(of: items.map { $0.key }) { _ in
-            index = 0
+            position = 0
             reportTint()
         }
         .onAppear {
@@ -216,7 +242,7 @@ struct HeroCarouselView: View {
     // landscape doesn't push the title/dots off screen
     static func coverWidth(containerSize: CGSize) -> CGFloat {
         if UIDevice.current.userInterfaceIdiom == .pad {
-            return min(containerSize.width * 0.225, 320)
+            return min(containerSize.width * 0.23, 320)
         }
         var width = min(containerSize.width * 0.58, 240)
         if containerSize.height > 0 {
@@ -226,12 +252,12 @@ struct HeroCarouselView: View {
     }
 
     static func totalHeight(containerSize: CGSize) -> CGFloat {
-        coverWidth(containerSize: containerSize) * 3 / 2 + 10 + 48 + 10 + 7
+        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 52 + 18 + 24 + 7
     }
 
     private var carouselHeight: CGFloat {
         let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 14 + 58 + 14 + 7
+        return coverHeight + 18 + 52 + 18 + 24 + 7
     }
 
     private func subtitleText(for manga: AidokuRunner.Manga) -> String {
@@ -245,26 +271,55 @@ struct HeroCarouselView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func reportTint() {
-        guard let onTintChange, let current = items[safe: clampedIndex] else { return }
-        let cover = current.cover ?? ""
-        let mangaKey = current.key
-        // the cover is usually already in the memory cache from the
-        // carousel cell itself; if not, retry once shortly after
-        if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
-            onTintChange(image.averageColor)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                // the carousel may have moved on (auto-advance,
-                // swipe, source switch) while waiting; a stale
-                // cover's tint must not overwrite the current one
-                guard items[safe: clampedIndex]?.key == mangaKey,
-                      (items[safe: clampedIndex]?.cover ?? "") == cover else { return }
-                if let image = CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) {
-                    onTintChange(image.averageColor)
-                }
-            }
+    private func reportTint(animated: Bool = true) {
+        guard let onTintChange, items.count > 0 else { return }
+        // interpolate between the two covers the position sits
+        // between, so the page tint moves with the swipe
+        let lower = Int(position.rounded(.down))
+        let fraction = position - Double(lower)
+        func color(at rawIndex: Int) -> UIColor? {
+            let idx = ((rawIndex % items.count) + items.count) % items.count
+            let cover = items[idx].cover ?? ""
+            return CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500)?.averageColor
         }
+        if fraction < 0.01 || items.count == 1 {
+            if let color = color(at: lower) {
+                onTintChange(color, animated)
+            } else {
+                retryTint(animated: animated)
+            }
+            return
+        }
+        if let first = color(at: lower), let second = color(at: lower + 1) {
+            onTintChange(first.blendedToward(second, fraction: CGFloat(fraction)), animated)
+        } else if let color = color(at: clampedIndex) {
+            onTintChange(color, animated)
+        }
+    }
+
+    private func retryTint(animated: Bool) {
+        // cover not in memory cache yet; retry once shortly,
+        // unless the carousel has moved on meanwhile
+        let mangaKey = items[safe: clampedIndex]?.key
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard items[safe: clampedIndex]?.key == mangaKey else { return }
+            reportTint(animated: animated)
+        }
+    }
+}
+
+extension UIColor {
+    func blendedToward(_ other: UIColor, fraction: CGFloat) -> UIColor {
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        other.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return UIColor(
+            red: r1 + (r2 - r1) * fraction,
+            green: g1 + (g2 - g1) * fraction,
+            blue: b1 + (b2 - b1) * fraction,
+            alpha: 1
+        )
     }
 }
 
