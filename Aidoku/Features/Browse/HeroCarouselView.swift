@@ -60,20 +60,21 @@ struct HeroCarouselView: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             // center cover sized from the reference app: on iPad
-            // about 23% of the width; sides scale down from it
+            // about 22.5% of the width; sides scale down from it
+            // and run to both screen edges
             let coverWidth = Self.coverWidth(containerSize: CGSize(width: width, height: containerSize.height))
             let coverHeight = coverWidth * 3 / 2
             // horizontal distance between neighboring cover centers;
             // smaller than the cover width so covers overlap
-            let step = coverWidth * 0.70
+            let step = coverWidth * 0.72
 
-            VStack(spacing: 10) {
+            VStack(spacing: 14) {
                 ZStack {
                     ForEach(items.indices, id: \.self) { offset in
                         // finger left (dragOffset < 0) moves covers left and
                         // brings the next cover in from the right
                         let distance = wrappedDistance(offset: offset) + dragOffset / step
-                        let scale = max(0.70, 1 - abs(distance) * 0.15)
+                        let scale = max(0.55, 1 - abs(distance) * 0.13)
                         MangaCoverView(
                             source: source,
                             coverImage: items[offset].cover ?? "",
@@ -84,12 +85,12 @@ struct HeroCarouselView: View {
                         )
                         .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                         .scaleEffect(scale)
-                        // only two covers show on each side (85% / 70%
-                        // scale, dimming outward); farther covers
-                        // fade out completely instead of lining
-                        // the whole width
-                        .opacity(max(0, 1 - abs(distance) * 0.22)
-                            * min(1, max(0, (2.6 - abs(distance)) / 0.6)))
+                        // covers run to both screen edges like the
+                        // reference app: three-plus visible on each
+                        // side, scaling 87% / 74% / 61% and dimming
+                        // outward; the farthest fades at the edge
+                        .opacity(max(0, 1 - abs(distance) * 0.16)
+                            * min(1, max(0, (3.9 - abs(distance)) / 0.7)))
                         .offset(x: distance * step)
                         .zIndex(-abs(Double(distance)))
                         .onTapGesture {
@@ -134,11 +135,15 @@ struct HeroCarouselView: View {
                             }
                             autoAdvancePausedUntil = Date().addingTimeInterval(15)
                             let predicted = value.predictedEndTranslation.width
+                            // seamless loop both ways: last -> first
+                            // and first -> last slide one step
+                            // (wrappedDistance keeps it one step,
+                            // never a sweep across the whole row)
                             var newIndex = clampedIndex
-                            if predicted < -40 {
-                                newIndex = min(clampedIndex + 1, items.count - 1)
-                            } else if predicted > 40 {
-                                newIndex = max(clampedIndex - 1, 0)
+                            if predicted < -40, items.count > 1 {
+                                newIndex = (clampedIndex + 1) % items.count
+                            } else if predicted > 40, items.count > 1 {
+                                newIndex = (clampedIndex - 1 + items.count) % items.count
                             }
                             withAnimation(.easeInOut(duration: 0.35)) {
                                 index = newIndex
@@ -162,11 +167,11 @@ struct HeroCarouselView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .frame(minHeight: 48, alignment: .top)
+                    .frame(minHeight: 58, alignment: .top)
                 }
 
                 if items.count > 1 {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         ForEach(items.indices, id: \.self) { offset in
                             Circle()
                                 .fill(offset == clampedIndex ? Color.primary : Color.secondary.opacity(0.4))
@@ -211,7 +216,7 @@ struct HeroCarouselView: View {
     // landscape doesn't push the title/dots off screen
     static func coverWidth(containerSize: CGSize) -> CGFloat {
         if UIDevice.current.userInterfaceIdiom == .pad {
-            return min(containerSize.width * 0.23, 300)
+            return min(containerSize.width * 0.225, 320)
         }
         var width = min(containerSize.width * 0.58, 240)
         if containerSize.height > 0 {
@@ -226,7 +231,7 @@ struct HeroCarouselView: View {
 
     private var carouselHeight: CGFloat {
         let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 10 + 48 + 10 + 7
+        return coverHeight + 14 + 58 + 14 + 7
     }
 
     private func subtitleText(for manga: AidokuRunner.Manga) -> String {

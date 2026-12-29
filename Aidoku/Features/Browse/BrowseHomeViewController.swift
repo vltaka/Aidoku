@@ -49,7 +49,6 @@ class BrowseHomeViewController: UIViewController {
     private var requestedIconUrl: URL?
     private var lastTintColor: UIColor?
     private let tintGradient = CAGradientLayer()
-    private var tintHeightConstraint: NSLayoutConstraint?
     // menu source icons, loaded once and reused
     private var menuIconCache: [String: UIImage] = [:]
     private var menuIconRequested: Set<String> = []
@@ -129,14 +128,14 @@ class BrowseHomeViewController: UIViewController {
 
     // MARK: Configure
     private func configure() {
-        // cover tint lives only in the hero area (down to just
-        // above the first section), fading into the system
-        // background; sections below scroll over plain background
+        // the whole page carries one tone from the centered
+        // carousel cover (reference app): tint fills the page
+        // top to bottom with a slight vertical deepening, no
+        // hard edge where the sections start
         tintGradient.startPoint = CGPoint(x: 0.5, y: 0)
         tintGradient.endPoint = CGPoint(x: 0.5, y: 1)
-        tintGradient.locations = [0, 0.82, 1]
+        tintGradient.locations = [0, 1]
         tintGradient.colors = [
-            UIColor.systemBackground.cgColor,
             UIColor.systemBackground.cgColor,
             UIColor.systemBackground.cgColor
         ]
@@ -233,6 +232,7 @@ class BrowseHomeViewController: UIViewController {
     private func constrain() {
         NSLayoutConstraint.activate([
             tintView.topAnchor.constraint(equalTo: view.topAnchor),
+            tintView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             tintView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tintView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
@@ -246,18 +246,10 @@ class BrowseHomeViewController: UIViewController {
             aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
             aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18)
         ])
-        tintHeightConstraint = tintView.heightAnchor.constraint(equalToConstant: 0)
-        tintHeightConstraint?.isActive = true
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // hero tint ends just above the first section: top bar +
-        // carousel + a short fade tail
-        let carousel = HeroCarouselView.totalHeight(
-            containerSize: CGSize(width: view.bounds.width, height: view.bounds.height)
-        )
-        tintHeightConstraint?.constant = topBar.frame.maxY + 4 + 8 + carousel + 16
         tintGradient.frame = tintView.bounds
     }
 
@@ -495,13 +487,17 @@ class BrowseHomeViewController: UIViewController {
         // darken in dark mode, lighten in light mode, so text stays
         // readable over the cover-derived background
         let target: UIColor = isDark ? .black : .white
-        let blended = color.blended(with: target, fraction: isDark ? 0.55 : 0.82)
-        setTintGradientColor(blended, animated: animated)
+        // whole page one tone: stronger than the old hero-only
+        // wash, deepening slightly toward the bottom; fractions
+        // keep label/secondaryLabel text readable in both modes
+        let top = color.blended(with: target, fraction: isDark ? 0.45 : 0.72)
+        let bottom = color.blended(with: target, fraction: isDark ? 0.62 : 0.82)
+        setTintGradientColor(top, bottom: bottom, animated: animated)
     }
 
-    private func setTintGradientColor(_ color: UIColor?, animated: Bool = true) {
+    private func setTintGradientColor(_ color: UIColor?, bottom: UIColor? = nil, animated: Bool = true) {
         let top = color ?? .systemBackground
-        let colors = [top.cgColor, top.cgColor, UIColor.systemBackground.cgColor]
+        let colors = [top.cgColor, (bottom ?? top).cgColor]
         if animated {
             let animation = CABasicAnimation(keyPath: "colors")
             animation.fromValue = tintGradient.colors

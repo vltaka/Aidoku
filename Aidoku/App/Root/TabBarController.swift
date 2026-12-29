@@ -41,6 +41,7 @@ class TabBarController: UITabBarController {
     // capsule would float over the search results
     private var tabCapsuleSuppressed = false
     private var browseBadgeLabel: UILabel?
+    private var searchTabObject: AnyObject?
 
     // capsule cell -> real selectedIndex. On iOS 26 the tabs API
     // order is library/browse/favorites/history/settings (+ search
@@ -247,6 +248,7 @@ class TabBarController: UITabBarController {
                 $0.preferredPlacement = .fixed
             }
             tabs = fixedTabs + [searchTab]
+            searchTabObject = searchTab
             settingsTabObject = fixedTabs.first(where: { $0.identifier == "4" })
         } else {
             libraryViewController.tabBarItem = UITabBarItem(
@@ -296,7 +298,6 @@ class TabBarController: UITabBarController {
             }
             .store(in: &cancellables)
 
-        setupTabCapsule()
         applyBrowseLayout()
 
         NotificationCenter.default.publisher(for: .init(AppSettings.appearance.browseHomeLayout.key))
@@ -552,6 +553,11 @@ class TabBarController: UITabBarController {
     private func updateBrowseBadge(count: Int) {
         browseBadgeLabel?.text = "\(count)"
         browseBadgeLabel?.isHidden = count <= 0
+        // system tab bar carries the badge now
+        if #available(iOS 18.0, *) {
+            tabs.first(where: { $0.identifier == "1" })?.badgeValue = count > 0 ? String(count) : nil
+        }
+        browseNavigationController?.tabBarItem.badgeValue = count > 0 ? String(count) : nil
     }
 
     /// Applies the browse layout setting: new layout hides the system
@@ -577,31 +583,33 @@ class TabBarController: UITabBarController {
                 }
             }
         }
+        // System tab bar itself in both layouts (glak: the capsule
+        // must be the same kind as the original top bar / the
+        // reference app — hand-drawn copies kept missing the
+        // rendering). New layout on iPad: force a compact
+        // horizontal size class so iPadOS puts the system bar at
+        // the bottom as a floating glass capsule instead of the
+        // top; children keep regular traits so page layouts
+        // don't change. Old layout restores the top bar.
         if #available(iOS 18.0, *) {
-            if isTabBarHidden != newLayout {
-                isTabBarHidden = newLayout
-            }
-        } else if tabBar.isHidden != newLayout {
-            tabBar.isHidden = newLayout
-        }
-        if let tabCapsule {
-            if newLayout {
-                tabCapsule.isHidden = false
-                tabCapsule.alpha = 0
-                tabCapsule.transform = CGAffineTransform(translationX: 0, y: 12)
-                view.bringSubviewToFront(tabCapsule)
-                UIView.animate(withDuration: 0.3) {
-                    tabCapsule.alpha = 1
-                    tabCapsule.transform = .identity
+            isTabBarHidden = false
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                traitOverrides.horizontalSizeClass = newLayout ? .compact : .unspecified
+                for child in children {
+                    child.traitOverrides.horizontalSizeClass = .regular
                 }
-            } else {
-                // gone immediately, no overlap with the system bar
-                tabCapsule.isHidden = true
-                tabCapsule.alpha = 1
-                tabCapsule.transform = .identity
             }
+            // the browse page has its own aggregate-search button;
+            // hide the system search tab in the new layout so
+            // there aren't two search buttons at the bottom
+            if let searchTab = searchTabObject as? UITab {
+                searchTab.isHidden = newLayout
+            }
+        } else {
+            tabBar.isHidden = false
         }
-        updateTabCapsuleSelection()
+        tabCapsule?.isHidden = true
+        view.setNeedsLayout()
     }
 
     func updateFrame(animated: Bool = false) {
@@ -636,6 +644,9 @@ class TabBarController: UITabBarController {
 extension TabBarController {
     func search(for query: String) {
         if #available(iOS 26.0, *) {
+            // search tab is hidden in the new layout; unhide so
+            // programmatic selection still lands on it
+            tabs.last?.isHidden = false
             selectedTab = tabs.last
         } else {
             selectedViewController = searchNavigationController
@@ -681,6 +692,7 @@ extension TabBarController {
     }
 
     override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
         if #unavailable(iOS 26.0) {
             let height: CGFloat = 48
             let padding: CGFloat = 16
@@ -701,30 +713,29 @@ extension TabBarController {
     // manga detail (which hides the system tab bar itself) and while
     // a navigation toolbar is up (editing), shown elsewhere
     private func updateTabCapsuleVisibility() {
-        guard let tabCapsule else { return }
+        // system tab bar now; only the browse in-page search
+        // overlay suppresses it (it would float over results).
+        // Manga detail / editing toolbars toggle isTabBarHidden
+        // themselves, as in the old layout.
         let newLayout = AppSettings.appearance.browseHomeLayout.get()
-        guard newLayout else {
-            tabCapsule.isHidden = true
-            return
+        if #available(iOS 18.0, *) {
+            let shouldHide = newLayout && tabCapsuleSuppressed
+            if isTabBarHidden != shouldHide,
+               (selectedViewController as? UINavigationController)?.topViewController is BrowseHomeViewController {
+                isTabBarHidden = shouldHide
+            }
         }
-        // other code toggles isTabBarHidden for the old layout; in
-        // the new layout the system bar must stay hidden
-        if #available(iOS 18.0, *), !isTabBarHidden {
-            isTabBarHidden = true
-        } else if #unavailable(iOS 18.0), !tabBar.isHidden {
-            tabBar.isHidden = true
-        }
-        let topViewController = (selectedViewController as? UINavigationController)?.topViewController
-        let onMangaDetail = topViewController is MangaViewController
-        let toolbarVisible = !((selectedViewController as? UINavigationController)?.isToolbarHidden ?? true)
-        let shouldHide = onMangaDetail || toolbarVisible || tabCapsuleSuppressed
-        if tabCapsule.isHidden != shouldHide {
-            tabCapsule.isHidden = shouldHide
-        }
-        // only re-order when something actually covered the capsule;
-        // doing it every layout pass interferes with tab transitions
-        if !tabCapsule.isHidden, view.subviews.last !== tabCapsule {
-            view.bringSubviewToFront(tabCapsule)
+        // iPad new layout: if the system bar's frame is the
+        // floating capsule itself (narrower than the window),
+        // left-align it like the reference app; if the frame is
+        // full-width with the platter centered inside, leave it
+        // exactly where the system put it
+        if newLayout, UIDevice.current.userInterfaceIdiom == .pad,
+           tabBar.frame.width > 0, tabBar.frame.width < view.bounds.width * 0.9 {
+            let targetX = view.safeAreaInsets.left + 20
+            if abs(tabBar.frame.origin.x - targetX) > 0.5 {
+                tabBar.frame.origin.x = targetX
+            }
         }
     }
 
@@ -750,14 +761,21 @@ extension TabBarController {
 extension TabBarController: UITabBarControllerDelegate {
     @available(iOS 18.0, *)
     func tabBarController(_ tabBarController: UITabBarController, didSelectTab selectedTab: UITab, previousTab: UITab?) {
-        checkForSettingsPop()
+        // only track which tab is showing here; popping settings
+        // to its root belongs to reselection (shouldSelectTab),
+        // otherwise the pop also fires on the way into settings
+        // and fights the system tab transition (settings page
+        // bounced back to browse, left ghosting on the side)
+        settingsWasSelected = selectedTab === (settingsTabObject as? UITab)
+        applyChildTraitOverrides()
         updateTabCapsuleSelection(animated: true)
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if #unavailable(iOS 18.0) {
-            checkForSettingsPop()
+            settingsWasSelected = viewController === settingsContentController
         }
+        applyChildTraitOverrides()
         updateTabCapsuleSelection(animated: true)
     }
 
@@ -765,6 +783,7 @@ extension TabBarController: UITabBarControllerDelegate {
     func tabBarController(_ tabBarController: UITabBarController, shouldSelectTab tab: UITab) -> Bool {
         if tab === tabBarController.selectedTab {
             checkForHistoryReselection()
+            checkForSettingsPop()
         }
         return true
     }
@@ -772,8 +791,26 @@ extension TabBarController: UITabBarControllerDelegate {
     func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
         if viewController === selectedViewController {
             checkForHistoryReselection()
+            checkForSettingsPop()
         }
         return true
+    }
+
+    // tab view controllers are created lazily by the tabs API, so
+    // ones first shown after applyBrowseLayout ran would inherit
+    // the compact size class meant only for the tab bar itself;
+    // pin every loaded child back to regular on each selection
+    private func applyChildTraitOverrides() {
+        guard #available(iOS 18.0, *),
+              UIDevice.current.userInterfaceIdiom == .pad else { return }
+        for child in children {
+            child.traitOverrides.horizontalSizeClass = .regular
+        }
+        if #available(iOS 26.0, *) {
+            for tab in tabs {
+                tab.viewController?.traitOverrides.horizontalSizeClass = .regular
+            }
+        }
     }
 
     // when the history tab is selected while it's already showing the top of the history list,

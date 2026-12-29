@@ -266,7 +266,6 @@ struct SourceHomeContentView: View {
                     }
                     }
                     .frame(maxWidth: .infinity)
-                    .background(showsCarousel ? Color(.systemBackground) : Color.clear)
                 }
                 // clear the floating tab capsule / aggregate button
                 .padding(.bottom, showsCarousel ? 120 : 16)
@@ -305,10 +304,9 @@ struct SourceHomeContentView: View {
                 )
                 .padding(.top, 8)
             }
-            // in browse-home mode the cover tint stops above the
-            // first section; everything from the first section
-            // down sits on the plain system background (and
-            // covers the tint as it scrolls up)
+            // in browse-home mode the whole page carries the
+            // carousel cover's tone; sections stay transparent
+            // so the tone shows through below the carousel too
             VStack(spacing: 24) {
             ForEach(home.components.indices, id: \.self) { offset in
                 let component = home.components[offset]
@@ -333,7 +331,6 @@ struct SourceHomeContentView: View {
             .transition(.opacity)
             }
             .frame(maxWidth: .infinity)
-            .background(showsCarousel ? Color(.systemBackground) : Color.clear)
         }
         // clear the floating tab capsule / aggregate button
         .padding(.bottom, showsCarousel ? 120 : 16)
