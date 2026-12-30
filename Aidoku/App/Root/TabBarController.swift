@@ -513,7 +513,7 @@ class TabBarController: UITabBarController {
                 tabCapsuleDragging = true
                 // pill center follows the finger, clamped to the
                 // first/last cell centers
-                let x = gesture.location(in: capsule.contentView).x
+                let x = gesture.location(in: capsule).x
                 let leading = min(max(x - tabCapsuleButtonWidth / 2, minLeading), maxLeading)
                 tabCapsuleIndicatorLeading?.constant = leading
                 let target = Int(((leading - minLeading) / cellStep).rounded())
