@@ -48,6 +48,11 @@ struct HeroCarouselView: View {
         var lastX: CGFloat = 0
         var prevTime: Date?
         var prevX: CGFloat = 0
+        // fastest signed sample-to-sample velocity seen during
+        // the gesture: a real flick decelerates before the
+        // finger lifts, so release velocity alone misses it
+        // (8 of 9 flicks bounced back on device, glak)
+        var peakVelocity: CGFloat = 0
     }
     @GestureState private var dragState = DragState()
     @State private var isDragging = false
@@ -165,6 +170,15 @@ struct HeroCarouselView: View {
                             state.prevX = state.lastX
                             state.lastTime = value.time
                             state.lastX = value.translation.width
+                            if let prevTime = state.prevTime {
+                                let dt = value.time.timeIntervalSince(prevTime)
+                                if dt >= 0.008, dt < 0.1 {
+                                    let sample = (value.translation.width - state.prevX) / CGFloat(dt)
+                                    if abs(sample) > abs(state.peakVelocity) {
+                                        state.peakVelocity = sample
+                                    }
+                                }
+                            }
                             // horizontal lock: once a drag turns
                             // horizontal-dominant it stays locked;
                             // height is never re-judged, so a
@@ -193,18 +207,18 @@ struct HeroCarouselView: View {
                             let travel = value.translation.width - startX
                             var next = start - Double(travel / step)
                             // while the gesture could still be a
-                            // flick (<250ms), soft-clamp the
+                            // flick (<350ms), soft-clamp the
                             // visual position to start ±1 so the
                             // cover never runs ahead of the
                             // one-cover landing; excess movement
                             // is damped, not hard-stopped, so
                             // there's no stuck feeling. A held
-                            // slow drag passes 250ms and the
+                            // slow drag passes 350ms and the
                             // clamp lifts for continuous
                             // multi-cover dragging
                             let elapsed = dragState.startTime
                                 .map { value.time.timeIntervalSince($0) } ?? 1
-                            if elapsed < 0.25 {
+                            if elapsed < 0.35 {
                                 let delta = next - start
                                 if abs(delta) > 1 {
                                     next = start + (delta > 0 ? 1 : -1)
@@ -220,15 +234,19 @@ struct HeroCarouselView: View {
                             // 5s from release
                             timerResetID += 1
                             guard dragState.locked,
-                                  let startX = dragState.startX,
+                                  dragState.startX != nil,
                                   let start = dragState.startPosition,
                                   step > 0 else {
-                                withAnimation(.easeOut(duration: 0.42)) {
+                                withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.42)) {
                                     position = position.rounded()
                                 }
                                 return
                             }
-                            let travel = value.translation.width - startX
+                            // full travel from touch-down, not
+                            // from the lock point: subtracting the
+                            // lock offset (~8-12pt) shrank a real
+                            // ~25pt flick below every threshold
+                            let travel = value.translation.width
                             let duration = dragState.startTime
                                 .map { value.time.timeIntervalSince($0) } ?? 1
                             // release velocity from the last two
@@ -241,24 +259,41 @@ struct HeroCarouselView: View {
                                     velocity = (dragState.lastX - dragState.prevX) / CGFloat(dt)
                                 }
                             }
-                            if velocity == 0, duration > 0 {
-                                velocity = travel / CGFloat(duration)
+                            let averageVelocity = duration > 0
+                                ? travel / CGFloat(duration) : 0
+                            if velocity == 0 {
+                                velocity = averageVelocity
                             }
+                            // system velocity projection: how far
+                            // the finger would coast past release
+                            let predictedDelta = value.predictedEndTranslation.width
+                                - value.translation.width
+                            // flick = short gesture with any one
+                            // clear signal (peak speed, average
+                            // speed, coast projection, or plain
+                            // distance). The old AND of <250ms
+                            // with >500pt/s end velocity or
+                            // >30pt post-lock travel missed real
+                            // flicks: the finger decelerates
+                            // before lifting, so end velocity
+                            // reads near zero (glak, 8/9 bounce)
+                            let isFlick = abs(travel) >= 10 && (
+                                (duration < 0.35 && (
+                                    abs(dragState.peakVelocity) > 250
+                                        || abs(averageVelocity) > 100
+                                        || abs(predictedDelta) > 15
+                                        || abs(travel) > 24
+                                )) || abs(velocity) > 350
+                            )
                             let target: Double
-                            if duration < 0.25,
-                               abs(velocity) > 500 || abs(travel) > 30 {
+                            if isFlick {
                                 // quick flick: exactly one cover
                                 // in the flick direction, however
                                 // far/fast it was — and no
                                 // distance threshold, a light
                                 // flick still advances instead of
                                 // bouncing back (glak)
-                                let direction: Double
-                                if abs(travel) > 1 {
-                                    direction = travel < 0 ? 1 : -1
-                                } else {
-                                    direction = velocity < 0 ? 1 : -1
-                                }
+                                let direction: Double = travel < 0 ? 1 : -1
                                 target = start.rounded() + direction
                             } else if abs(velocity) > 150 {
                                 // slow drag released with some
@@ -276,9 +311,14 @@ struct HeroCarouselView: View {
                                 // settle on the nearest cover
                                 target = position.rounded()
                             }
-                            // one shared settle: ~0.42s ease-out,
-                            // no overshoot (measured tail)
-                            withAnimation(.easeOut(duration: 0.42)) {
+                            // one shared settle: strong ease-out
+                            // decay, no overshoot, no uniform
+                            // drift back (measured reference
+                            // tail ~0.35s, velocity decaying
+                            // every frame)
+                            let settleDistance = abs(target - position)
+                            let settleDuration = min(0.45, max(0.32, 0.32 + settleDistance * 0.13))
+                            withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: settleDuration)) {
                                 position = target
                             }
                         }
@@ -299,11 +339,11 @@ struct HeroCarouselView: View {
                         // one-line synopsis like the reference;
                         // filled by the detail backfill in
                         // SourceHomeContentView (home list data
-                        // carries no real description)
-                        if let description = current.description?
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-                           !description.isEmpty {
-                            Text(description)
+                        // carries no real description). Page
+                        // count prefix stripped here and shown
+                        // in the subtitle instead (glak)
+                        if let synopsis = Self.parsedDescription(current.description).synopsis {
+                            Text(synopsis)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -396,6 +436,7 @@ struct HeroCarouselView: View {
         return coverHeight + 18 + 72 + 18 + 24 + 7
     }
 
+    // status · author · page count on one line (glak)
     private func subtitleText(for manga: AidokuRunner.Manga) -> String {
         var parts: [String] = []
         if manga.status != .unknown {
@@ -404,7 +445,54 @@ struct HeroCarouselView: View {
         if let authors = manga.authors, !authors.isEmpty {
             parts.append(authors.joined(separator: ", "))
         }
+        if let pages = Self.parsedDescription(manga.description).pages {
+            parts.append(pages)
+        }
         return parts.joined(separator: " · ")
+    }
+
+    // zh.wnacg detail description mixes page count with the
+    // synopsis ("頁數：74P" plus "簡介：…" in either order,
+    // newline separated); home list data is date + page count
+    // only. Split them: pages go to the subtitle, the cleaned
+    // synopsis gets its own line, absent synopsis = no line
+    static func parsedDescription(
+        _ description: String?
+    ) -> (pages: String?, synopsis: String?) {
+        guard let description else { return (nil, nil) }
+        var pages: String?
+        var lines: [String] = []
+        for rawLine in description.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            // page count segment, wherever it sits in the line
+            if let range = line.range(
+                of: #"(頁數|页数)[:：]\s*([0-9]+)\s*(P|頁|页|張照片|张照片)?"#,
+                options: .regularExpression
+            ) {
+                let segment = String(line[range])
+                if let digits = segment.range(of: "[0-9]+", options: .regularExpression) {
+                    pages = "\(segment[digits])P"
+                }
+                line.removeSubrange(range)
+                line = line.trimmingCharacters(in: .whitespaces)
+            }
+            // synopsis label
+            for label in ["簡介：", "簡介:", "简介：", "简介:"] where line.hasPrefix(label) {
+                line = String(line.dropFirst(label.count))
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            // home-list leftovers that aren't a synopsis:
+            // creation date lines
+            if line.hasPrefix("創建於") || line.hasPrefix("创建于") {
+                continue
+            }
+            if !line.isEmpty {
+                lines.append(line)
+            }
+        }
+        let synopsis = lines.first
+        return (pages, synopsis)
     }
 
     private func reportTint(animated: Bool = true) {
