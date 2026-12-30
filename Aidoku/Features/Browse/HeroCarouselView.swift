@@ -161,7 +161,7 @@ struct HeroCarouselView: View {
                     // (local height grew with scroll and flipped
                     // the horizontal test mid-drag, freezing the
                     // carousel after one cover — glak)
-                    DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
                         .updating($dragState) { value, state, _ in
                             if state.startTime == nil {
                                 state.startTime = value.time
@@ -277,13 +277,13 @@ struct HeroCarouselView: View {
                             // flicks: the finger decelerates
                             // before lifting, so end velocity
                             // reads near zero (glak, 8/9 bounce)
-                            let isFlick = abs(travel) >= 4 && (
+                            let isFlick = abs(travel) >= 1 && (
                                 (duration < 0.5 && (
-                                    abs(dragState.peakVelocity) > 80
-                                        || abs(averageVelocity) > 40
-                                        || abs(predictedDelta) > 6
-                                        || abs(travel) > 10
-                                )) || abs(velocity) > 120
+                                    abs(dragState.peakVelocity) > 40
+                                        || abs(averageVelocity) > 20
+                                        || abs(predictedDelta) > 3
+                                        || abs(travel) > 5
+                                )) || abs(velocity) > 60
                             )
                             let target: Double
                             if isFlick {
@@ -295,16 +295,16 @@ struct HeroCarouselView: View {
                                 // bouncing back (glak)
                                 let direction: Double = travel < 0 ? 1 : -1
                                 target = start.rounded() + direction
-                            } else if abs(velocity) > 150 {
+                            } else if abs(velocity) > 75 {
                                 // slow drag released with some
                                 // speed: direction wins early —
-                                // past a tenth of a cover in the
+                                // past a twentieth of a cover in the
                                 // release direction advances,
                                 // instead of needing half
                                 if velocity < 0 {
-                                    target = (position + 0.9).rounded(.down)
+                                    target = (position + 0.95).rounded(.down)
                                 } else {
-                                    target = (position - 0.9).rounded(.up)
+                                    target = (position - 0.95).rounded(.up)
                                 }
                             } else {
                                 // slow drag, gentle release:
