@@ -40,6 +40,14 @@ struct HeroCarouselView: View {
         var startX: CGFloat?
         var startPosition: Double?
         var locked = false
+        // for flick detection (frame-measured from the
+        // reference: a quick flick always lands exactly one
+        // cover over, ~0.45s ease-out settle, no bounce)
+        var startTime: Date?
+        var lastTime: Date?
+        var lastX: CGFloat = 0
+        var prevTime: Date?
+        var prevX: CGFloat = 0
     }
     @GestureState private var dragState = DragState()
     @State private var isDragging = false
@@ -129,7 +137,7 @@ struct HeroCarouselView: View {
                                 ))
                             } else {
                                 timerResetID += 1
-                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                withAnimation(.easeOut(duration: 0.42)) {
                                     position += Double(wrappedDistance(offset: offset))
                                 }
                             }
@@ -148,8 +156,15 @@ struct HeroCarouselView: View {
                     // (local height grew with scroll and flipped
                     // the horizontal test mid-drag, freezing the
                     // carousel after one cover — glak)
-                    DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                    DragGesture(minimumDistance: 8, coordinateSpace: .global)
                         .updating($dragState) { value, state, _ in
+                            if state.startTime == nil {
+                                state.startTime = value.time
+                            }
+                            state.prevTime = state.lastTime
+                            state.prevX = state.lastX
+                            state.lastTime = value.time
+                            state.lastX = value.translation.width
                             // horizontal lock: once a drag turns
                             // horizontal-dominant it stays locked;
                             // height is never re-judged, so a
@@ -171,13 +186,32 @@ struct HeroCarouselView: View {
                                 isDragging = true
                                 isDraggingBinding?.wrappedValue = true
                             }
-                            // small finger travel per cover
-                            // (~0.55 step) and NO clamp: holding
-                            // and dragging continuously walks
-                            // through as many covers as the
-                            // finger travels (glak)
+                            // 1:1 finger tracking (frame-measured:
+                            // the old 0.55-step gain moved covers
+                            // ~1.8x the finger, so a flick itself
+                            // dragged past several covers)
                             let travel = value.translation.width - startX
-                            position = start - Double(travel / (step * 0.55))
+                            var next = start - Double(travel / step)
+                            // while the gesture could still be a
+                            // flick (<250ms), soft-clamp the
+                            // visual position to start ±1 so the
+                            // cover never runs ahead of the
+                            // one-cover landing; excess movement
+                            // is damped, not hard-stopped, so
+                            // there's no stuck feeling. A held
+                            // slow drag passes 250ms and the
+                            // clamp lifts for continuous
+                            // multi-cover dragging
+                            let elapsed = dragState.startTime
+                                .map { value.time.timeIntervalSince($0) } ?? 1
+                            if elapsed < 0.25 {
+                                let delta = next - start
+                                if abs(delta) > 1 {
+                                    next = start + (delta > 0 ? 1 : -1)
+                                        + (delta - (delta > 0 ? 1 : -1)) * 0.12
+                                }
+                            }
+                            position = next
                         }
                         .onEnded { value in
                             isDragging = false
@@ -185,25 +219,66 @@ struct HeroCarouselView: View {
                             // manual swipe: auto-advance re-times
                             // 5s from release
                             timerResetID += 1
-                            guard dragState.locked, step > 0 else {
-                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                            guard dragState.locked,
+                                  let startX = dragState.startX,
+                                  let start = dragState.startPosition,
+                                  step > 0 else {
+                                withAnimation(.easeOut(duration: 0.42)) {
                                     position = position.rounded()
                                 }
                                 return
                             }
-                            // settle near the predicted landing
-                            // spot, but inertia adds at most ONE
-                            // cover past where the finger let go
-                            // (glak: fast flicks skipped one);
-                            // the drag distance itself is
-                            // unlimited. Prediction subtracts the
-                            // lock offset like onChanged does
-                            let predicted = position
-                                - Double((value.predictedEndTranslation.width
-                                    - value.translation.width) / (step * 0.55))
-                            let base = position.rounded()
-                            let target = min(max(predicted.rounded(), base - 1), base + 1)
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                            let travel = value.translation.width - startX
+                            let duration = dragState.startTime
+                                .map { value.time.timeIntervalSince($0) } ?? 1
+                            // release velocity from the last two
+                            // samples (pt/s, finger space)
+                            var velocity: CGFloat = 0
+                            if let lastTime = dragState.lastTime,
+                               let prevTime = dragState.prevTime {
+                                let dt = lastTime.timeIntervalSince(prevTime)
+                                if dt > 0.005 {
+                                    velocity = (dragState.lastX - dragState.prevX) / CGFloat(dt)
+                                }
+                            }
+                            if velocity == 0, duration > 0 {
+                                velocity = travel / CGFloat(duration)
+                            }
+                            let target: Double
+                            if duration < 0.25,
+                               abs(velocity) > 500 || abs(travel) > 30 {
+                                // quick flick: exactly one cover
+                                // in the flick direction, however
+                                // far/fast it was — and no
+                                // distance threshold, a light
+                                // flick still advances instead of
+                                // bouncing back (glak)
+                                let direction: Double
+                                if abs(travel) > 1 {
+                                    direction = travel < 0 ? 1 : -1
+                                } else {
+                                    direction = velocity < 0 ? 1 : -1
+                                }
+                                target = start.rounded() + direction
+                            } else if abs(velocity) > 150 {
+                                // slow drag released with some
+                                // speed: direction wins early —
+                                // past a quarter cover in the
+                                // release direction advances,
+                                // instead of needing half
+                                if velocity < 0 {
+                                    target = (position + 0.75).rounded(.down)
+                                } else {
+                                    target = (position - 0.75).rounded(.up)
+                                }
+                            } else {
+                                // slow drag, gentle release:
+                                // settle on the nearest cover
+                                target = position.rounded()
+                            }
+                            // one shared settle: ~0.42s ease-out,
+                            // no overshoot (measured tail)
+                            withAnimation(.easeOut(duration: 0.42)) {
                                 position = target
                             }
                         }
