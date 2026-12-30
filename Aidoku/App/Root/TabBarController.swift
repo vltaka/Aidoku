@@ -40,6 +40,10 @@ class TabBarController: UITabBarController {
     // set while the browse page's in-page search overlay is up: the
     // capsule would float over the search results
     private var tabCapsuleSuppressed = false
+    // capsule drag (reference effect): finger drags the pill
+    // across the cells, release selects the landing cell
+    private var tabCapsuleDragging = false
+    private var tabCapsuleDragTarget: Int?
     private var browseBadgeLabel: UILabel?
     private var searchTabObject: AnyObject?
     // the five fixed tabs (iOS 26), kept so the search tab can be
@@ -336,11 +340,12 @@ class TabBarController: UITabBarController {
         } else {
             effect = UIBlurEffect(style: .systemThinMaterial)
         }
-        // reference capsule density: ~46pt per item, ~45-50pt
-        // tall (4 items ~185pt); five items at the same density
-        // is ~232pt wide. Same capsule on iPad and iPhone.
-        let buttonWidth: CGFloat = 44
-        let buttonHeight: CGFloat = 42
+        // reference capsule size (glak: the 232x50 version read
+        // too small next to the reference): ~52pt per item,
+        // 58pt tall, five items ~272pt wide. Same capsule on
+        // iPad and iPhone; narrow windows shrink the cells
+        let buttonWidth: CGFloat = 52
+        let buttonHeight: CGFloat = 50
         let capsule = UIVisualEffectView(effect: effect)
         capsule.layer.cornerRadius = (buttonHeight + 8) / 2
         capsule.clipsToBounds = true
@@ -396,17 +401,17 @@ class TabBarController: UITabBarController {
             configuration.image = UIImage(systemName: tab.image)
             configuration.title = tab.title
             configuration.imagePlacement = .top
-            configuration.imagePadding = 3
+            configuration.imagePadding = 4
             configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-                pointSize: 17,
+                pointSize: 19,
                 weight: .medium
             )
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
                 var attributes = attributes
-                attributes.font = .systemFont(ofSize: 10, weight: .medium)
+                attributes.font = .systemFont(ofSize: 11, weight: .medium)
                 return attributes
             }
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 4, bottom: 5, trailing: 4)
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4)
             let button = UIButton(configuration: configuration)
             button.tag = index
             // width is adjusted in layoutTabCapsuleCells when the
@@ -442,18 +447,26 @@ class TabBarController: UITabBarController {
             }
         }
 
+        // drag the pill across the cells like the system tab
+        // bar; a plain tap never moves far enough to begin the
+        // pan, so button taps keep working as before. When the
+        // pan does begin it cancels the buttons' touches, so a
+        // drag can't also fire a tap on release
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(tabCapsulePanned(_:)))
+        capsule.addGestureRecognizer(pan)
+
         view.addSubview(capsule)
         tabCapsule = capsule
 
         if UIDevice.current.userInterfaceIdiom == .pad {
             // bottom-left floating capsule; trailing cap keeps it
             // clear of the browse page's aggregate-search button
-            // (48pt at a 20pt margin) even in a narrow split window
+            // (56pt at a 20pt margin) even in a narrow split window
             NSLayoutConstraint.activate([
                 capsule.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
                 capsule.trailingAnchor.constraint(
                     lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
-                    constant: -80
+                    constant: -88
                 ),
                 capsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
             ])
@@ -490,6 +503,67 @@ class TabBarController: UITabBarController {
         handleTabSelection()
     }
 
+    @objc private func tabCapsulePanned(_ gesture: UIPanGestureRecognizer) {
+        guard let capsule = tabCapsule, !tabCapsuleButtons.isEmpty else { return }
+        let cellStep = tabCapsuleButtonWidth + 1
+        let minLeading: CGFloat = 4
+        let maxLeading = minLeading + CGFloat(tabCapsuleButtons.count - 1) * cellStep
+        switch gesture.state {
+            case .began, .changed:
+                tabCapsuleDragging = true
+                // pill center follows the finger, clamped to the
+                // first/last cell centers
+                let x = gesture.location(in: capsule.contentView).x
+                let leading = min(max(x - tabCapsuleButtonWidth / 2, minLeading), maxLeading)
+                tabCapsuleIndicatorLeading?.constant = leading
+                let target = Int(((leading - minLeading) / cellStep).rounded())
+                tabCapsuleDragTarget = target
+                // liquid-glass magnification: pill and capsule
+                // swell slightly while held, nearest cell turns
+                // blue ahead of the actual switch
+                tabCapsuleIndicator?.alpha = 1
+                tabCapsuleIndicator?.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+                capsule.transform = CGAffineTransform(scaleX: 1.03, y: 1.03)
+                for (offset, button) in tabCapsuleButtons.enumerated() {
+                    button.isHighlighted = false
+                    button.tintColor = offset == target ? .systemBlue : .label
+                    button.transform = offset == target
+                        ? CGAffineTransform(scaleX: 1.08, y: 1.08)
+                        : .identity
+                }
+                capsule.layoutIfNeeded()
+            case .ended, .cancelled, .failed:
+                let target = tabCapsuleDragTarget
+                tabCapsuleDragging = false
+                tabCapsuleDragTarget = nil
+                UIView.animate(
+                    withDuration: 0.35,
+                    delay: 0,
+                    usingSpringWithDamping: 0.82,
+                    initialSpringVelocity: 0.4,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.tabCapsuleIndicator?.transform = .identity
+                    capsule.transform = .identity
+                    for button in self.tabCapsuleButtons {
+                        button.transform = .identity
+                    }
+                }
+                if gesture.state == .ended, let target,
+                   let button = tabCapsuleButtons[safe: target],
+                   (tabCapsuleTabIndices[safe: target] ?? target) != selectedIndex {
+                    // landing on another cell switches; landing
+                    // back on the current one just snaps home
+                    // (no reselect pop from a drag)
+                    tabCapsuleButtonTapped(button)
+                } else {
+                    updateTabCapsuleSelection(animated: true)
+                }
+            default:
+                break
+        }
+    }
+
     // shrink the capsule cells when the window can't fit them at
     // full size (iPad split view / narrow window, iPhone SE), so
     // the capsule never overflows or runs under the browse page's
@@ -497,13 +571,13 @@ class TabBarController: UITabBarController {
     private func layoutTabCapsuleCells() {
         guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let preferredWidth: CGFloat = 44
+        let preferredWidth: CGFloat = 52
         // capsule chrome: 4pt insets each side + 1pt between cells
         let chrome: CGFloat = 8 + CGFloat(tabCapsuleButtons.count - 1)
         let available: CGFloat
         if isPad {
-            // leading 20 + aggregate button reserve 80
-            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 20 - 80
+            // leading 20 + aggregate button reserve 88
+            available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 20 - 88
         } else {
             available = view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right - 32
         }
@@ -521,7 +595,9 @@ class TabBarController: UITabBarController {
     }
 
     private func updateTabCapsuleSelection(animated: Bool = false) {
-        guard !tabCapsuleButtons.isEmpty else { return }
+        // while the pill is being dragged it follows the finger;
+        // layout passes must not snap it back mid-drag
+        guard !tabCapsuleButtons.isEmpty, !tabCapsuleDragging else { return }
         // reverse-map the real selectedIndex to a capsule cell;
         // nil when a tab with no cell is selected (the search tab,
         // reached programmatically) — then nothing is highlighted
@@ -771,7 +847,19 @@ extension TabBarController {
         }
         let toolbarUp = (selectedViewController as? UINavigationController)
             .map { !$0.isToolbarHidden } ?? false
-        tabCapsule?.isHidden = tabCapsuleSuppressed || toolbarUp
+        // manga detail / reader: the capsule floats over the
+        // page bottom if left up (detail pages don't hide the
+        // system bar themselves, and ours is an overlay sibling
+        // of the navigation stack, so pushing doesn't cover
+        // it). Checked on every layout pass, so it hides as the
+        // detail slides in and returns on pop. The reader is
+        // normally presented full-screen over everything; the
+        // type check covers pushed-reader flows too
+        let topViewController = (selectedViewController as? UINavigationController)?
+            .topViewController
+        let onDetailOrReader = topViewController is MangaViewController
+            || topViewController is ReaderViewController
+        tabCapsule?.isHidden = tabCapsuleSuppressed || toolbarUp || onDetailOrReader
     }
 
     // bookkeeping shared by the delegate callbacks and capsule

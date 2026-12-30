@@ -17,6 +17,10 @@ struct SourceHomeContentView: View {
     // new browse home layout (glak): hero carousel above the home
     // sections, and a callback for the page background tint
     var showsCarousel: Bool = false
+    // browse-home: scroll-content top inset clearing the
+    // container's glass top bar, which the content scrolls
+    // under; 0 in the old layout (no-op)
+    var topContentInset: CGFloat = 0
     var onTintChange: ((UIColor?, Bool) -> Void)?
 
     @State private var carouselItems: [AidokuRunner.Manga] = []
@@ -71,12 +75,14 @@ struct SourceHomeContentView: View {
         listings: Binding<[AidokuRunner.Listing]>,
         headerListingSelection: Binding<Int>,
         showsCarousel: Bool = false,
+        topContentInset: CGFloat = 0,
         onTintChange: ((UIColor?, Bool) -> Void)? = nil
     ) {
         self.source = source
         self._listings = listings
         self._headerListingSelection = headerListingSelection
         self.showsCarousel = showsCarousel
+        self.topContentInset = topContentInset
         self.onTintChange = onTintChange
         self._path = StateObject(wrappedValue: NavigationCoordinator(rootViewController: holdingViewController))
     }
@@ -87,13 +93,25 @@ struct SourceHomeContentView: View {
                 ScrollView {
                     VStack {}.id(0) // indicator to scroll to the top
 
-                    scrollContent(containerSize: geometry.size)
+                    // height net of the top safe area: the
+                    // viewport reaches the page top in
+                    // browse-home mode, and downstream sizing
+                    // (carousel) expects the old content height
+                    scrollContent(containerSize: CGSize(
+                        width: geometry.size.width,
+                        height: max(0, geometry.size.height - geometry.safeAreaInsets.top)
+                    ))
                         .frame(maxWidth: .infinity)
                         .opacity(error != nil ? 0 : 1)
                 }
                 // in browse-home mode the container paints the
                 // carousel-tinted background behind us
                 .scrollBackgroundHiddenPlease()
+                // first row rests below the glass top bar while
+                // scrolled content passes under it; 0 (old
+                // layout) is a no-op. Scroll-content margin, not
+                // a safe-area inset, so nothing else shifts
+                .contentMarginsPlease(.top, topContentInset)
                 .overlay {
                     if let error {
                         ErrorView(
@@ -104,6 +122,9 @@ struct SourceHomeContentView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .transition(.opacity)
                         .padding()
+                        // viewport now reaches the page top;
+                        // keep the error centered where it was
+                        .padding(.top, topContentInset)
                     }
                 }
                 .refreshable {
@@ -232,7 +253,10 @@ struct SourceHomeContentView: View {
                         HeroCarouselView(
                             source: source,
                             items: carouselItems,
-                            containerSize: containerSize,
+                            // viewport reaches the page top now;
+                            // deduct the top inset so the carousel
+                            // sizes exactly as before (iPhone cap)
+                            containerSize: carouselContainerSize(containerSize),
                             onTintChange: onTintChange
                         )
                         .padding(.top, 8)
@@ -276,6 +300,13 @@ struct SourceHomeContentView: View {
         }
     }
 
+    private func carouselContainerSize(_ containerSize: CGSize) -> CGSize {
+        CGSize(
+            width: containerSize.width,
+            height: max(0, containerSize.height - topContentInset)
+        )
+    }
+
     @ContentBuilder
     private func loadingView(width: CGFloat) -> some View {
         Group {
@@ -299,7 +330,7 @@ struct SourceHomeContentView: View {
                 HeroCarouselView(
                     source: source,
                     items: carouselItems,
-                    containerSize: containerSize,
+                    containerSize: carouselContainerSize(containerSize),
                     onTintChange: onTintChange
                 )
                 .padding(.top, 8)

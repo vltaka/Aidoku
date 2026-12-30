@@ -38,6 +38,17 @@ class BrowseHomeViewController: UIViewController {
     private let emptyLabel = UILabel()
 
     private var topBarHeightConstraint: NSLayoutConstraint?
+    // how far the scrolling content must be inset from the top
+    // so its first row starts below the glass top bar (8pt gap
+    // above the bar + bar height + 4pt below it). Single source
+    // of truth: derived from the bar's height constraint, pushed
+    // into the embedded source page whenever it changes. The
+    // content view itself extends to the page top so covers
+    // scroll under the glass instead of being cut off at the
+    // bar's bottom edge (the white/grey band glak kept seeing)
+    private var topContentInset: CGFloat {
+        8 + (topBarHeightConstraint?.constant ?? 40) + 4
+    }
     private var searchPillWidthConstraints: [NSLayoutConstraint] = []
     // iPad narrow window (split view): search pill drops to its
     // own row under the buttons, like iPhone
@@ -124,6 +135,9 @@ class BrowseHomeViewController: UIViewController {
             searchPillWidthConstraints.forEach { $0.isActive = true }
             topBarHeightConstraint?.constant = 40
         }
+        // narrow-window second row changes the bar height; the
+        // content inset follows from the same constraint
+        sourceController?.topContentInset = topContentInset
     }
 
     // MARK: Configure
@@ -224,7 +238,9 @@ class BrowseHomeViewController: UIViewController {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
 
-        styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 48)
+        // diameter matches the tab capsule's height (58) so the
+        // two share a row at the same visual size (reference)
+        styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 56, symbolSize: 20)
         aggregateButton.addTarget(self, action: #selector(openAggregateSearch), for: .touchUpInside)
         view.addSubview(aggregateButton)
     }
@@ -245,8 +261,8 @@ class BrowseHomeViewController: UIViewController {
 
             aggregateButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
             // center-aligned with the self-drawn tab capsule
-            // (50pt tall, bottom at safe-area -10 iPad / -9
-            // iPhone; this button is 48pt) so they share a row
+            // (58pt tall, bottom at safe-area -10 iPad / -9
+            // iPhone; this button is 56pt) so they share a row
             UIDevice.current.userInterfaceIdiom == .pad
                 ? aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -11)
                 : aggregateButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
@@ -333,11 +349,16 @@ class BrowseHomeViewController: UIViewController {
         return view
     }
 
-    private func styleCircle(_ button: UIButton, systemName: String, diameter: CGFloat = 40) {
+    private func styleCircle(
+        _ button: UIButton,
+        systemName: String,
+        diameter: CGFloat = 40,
+        symbolSize: CGFloat = 16
+    ) {
         var configuration = glassConfiguration()
         configuration.image = UIImage(systemName: systemName)
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-            pointSize: 16,
+            pointSize: symbolSize,
             weight: .medium
         )
         configuration.contentInsets = .zero
@@ -462,6 +483,7 @@ class BrowseHomeViewController: UIViewController {
         controller.onTintChange = { [weak self] color, animated in
             self?.applyTint(color, animated: animated)
         }
+        controller.topContentInset = topContentInset
         sourceController = controller
         addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = false
@@ -470,9 +492,13 @@ class BrowseHomeViewController: UIViewController {
         controller.view.setContentHuggingPriority(.defaultLow, for: .vertical)
         controller.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         view.insertSubview(controller.view, aboveSubview: tintView)
-        // content starts below the top bar; the tint shows behind both
+        // content extends to the page top and scrolls under the
+        // glass top bar; topContentInset keeps the first row
+        // below the bar at rest. Pinning the content below the
+        // bar instead cut covers off at its bottom edge and left
+        // the pale tint band above them (the white occlusion)
         NSLayoutConstraint.activate([
-            controller.view.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 4),
+            controller.view.topAnchor.constraint(equalTo: view.topAnchor),
             controller.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             controller.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)

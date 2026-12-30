@@ -23,6 +23,16 @@ class NewSourceViewController: UIViewController {
     let browseHome: Bool
     var onListingsChange: (([AidokuRunner.Listing], Int) -> Void)?
     var onTintChange: ((UIColor?, Bool) -> Void)?
+    // browse-home only: height of the container's glass top bar
+    // the scrolling content must clear at rest (the content view
+    // extends under the bar; see BrowseHomeViewController)
+    var topContentInset: CGFloat = 0 {
+        didSet {
+            if oldValue != topContentInset, isViewLoaded {
+                updateHostingControllers()
+            }
+        }
+    }
 
     private let searchController: UISearchController = .init(searchResultsController: nil)
 
@@ -167,6 +177,7 @@ class NewSourceViewController: UIViewController {
             listings: listingsBinding,
             headerListingSelection: headerListingSelectionBinding,
             showsCarousel: browseHome,
+            topContentInset: browseHome ? topContentInset : 0,
             onTintChange: onTintChange
         )
     }

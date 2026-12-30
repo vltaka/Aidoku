@@ -144,10 +144,18 @@ struct HeroCarouselView: View {
                                 }
                                 // small finger travel per cover
                                 // (~0.55 step) so a light swipe
-                                // carries to the next cover
+                                // carries to the next cover, but
+                                // one swipe moves at most one
+                                // cover (glak: fast swipes skipped
+                                // one) — clamp the drag itself so
+                                // the covers never travel two steps
+                                // and snap back
                                 let travel = value.translation.width - (dragStartX ?? 0)
-                                position = (dragStartPosition ?? position)
-                                    - Double(travel / (step * 0.55))
+                                let start = dragStartPosition ?? position
+                                position = min(
+                                    max(start - Double(travel / (step * 0.55)), start - 1),
+                                    start + 1
+                                )
                             }
                         }
                         .onEnded { value in
@@ -163,13 +171,14 @@ struct HeroCarouselView: View {
                                 return
                             }
                             // settle on the nearest cover to the
-                            // predicted landing spot, at most two
-                            // covers per swipe; seamless loop via
+                            // predicted landing spot, at most ONE
+                            // cover per swipe however hard the
+                            // flick; seamless loop via
                             // wrappedDistance
                             let predicted = start
                                 - Double(value.predictedEndTranslation.width / (step * 0.55))
-                            let target = min(max(predicted.rounded(), start.rounded() - 2),
-                                             start.rounded() + 2)
+                            let target = min(max(predicted.rounded(), start.rounded() - 1),
+                                             start.rounded() + 1)
                             withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                                 position = target
                             }
