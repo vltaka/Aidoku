@@ -128,7 +128,7 @@ class AggregateSearchViewController: UIViewController {
         // keep the last result row clear of the floating tab
         // capsule in the new layout (the system tab bar already
         // provides this inset in the old layout)
-        additionalSafeAreaInsets.bottom = AppSettings.appearance.browseHomeLayout.get() ? 96 : 0
+        additionalSafeAreaInsets.bottom = AppSettings.appearance.browseHomeLayoutEnabled ? 96 : 0
     }
 
     private func configure() {

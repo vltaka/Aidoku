@@ -46,6 +46,11 @@ enum Settings {
                 key: AppSettings.general.incognitoMode.key,
                 title: NSLocalizedString("INCOGNITO_MODE"),
                 value: .toggle(.init(subtitle: NSLocalizedString("INCOGNITO_MODE_TEXT")))
+            ),
+            .init(
+                key: AppSettings.appearance.oldLayout.key,
+                title: NSLocalizedString("旧版布局"),
+                value: .toggle(.init(subtitle: NSLocalizedString("开启后恢复旧版浏览页（源列表）和原来的标签栏位置")))
             )
         ]))),
         .init(value: .group(.init(items: [
@@ -224,19 +229,7 @@ extension Settings {
                     value: .custom
                 )
             ]))
-        ),
-        .init(
-            title: NSLocalizedString("浏览页布局"),
-            value: .group(.init(
-                footer: NSLocalizedString("关闭后恢复旧版浏览页（源列表）和原来的标签栏位置"),
-                items: [
-                    .init(
-                        key: AppSettings.appearance.browseHomeLayout.key,
-                        title: NSLocalizedString("浏览页新布局"),
-                        value: .toggle(.init())
-                    )
-                ]
-            )))
+        )
     ]
 
     private static let librarySettings: [Setting] = [

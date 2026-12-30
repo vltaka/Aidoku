@@ -26,6 +26,10 @@ struct SourceHomeContentView: View {
     @State private var carouselItems: [AidokuRunner.Manga] = []
     @State private var carouselFingerprint: Int = 0
     @State private var carouselSeed: Int = 0
+    // horizontal carousel drag in flight: lock page scrolling
+    // so the two gestures don't fight (glak)
+    @State private var carouselDragging = false
+    @State private var carouselDetailTask: Task<(), Never>?
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -112,6 +116,7 @@ struct SourceHomeContentView: View {
                 // layout) is a no-op. Scroll-content margin, not
                 // a safe-area inset, so nothing else shifts
                 .contentMarginsPlease(.top, topContentInset)
+                .scrollDisabledPlease(carouselDragging)
                 .overlay {
                     if let error {
                         ErrorView(
@@ -225,6 +230,9 @@ struct SourceHomeContentView: View {
             .onAppear {
                 containerWidth = geometry.size.width
             }
+            .onDisappear {
+                carouselDetailTask?.cancel()
+            }
             .onChange(of: geometry.size.width) { width in
                 containerWidth = width
             }
@@ -257,7 +265,8 @@ struct SourceHomeContentView: View {
                             // deduct the top inset so the carousel
                             // sizes exactly as before (iPhone cap)
                             containerSize: carouselContainerSize(containerSize),
-                            onTintChange: onTintChange
+                            onTintChange: onTintChange,
+                            isDraggingBinding: $carouselDragging
                         )
                         .padding(.top, 8)
                     }
@@ -331,7 +340,8 @@ struct SourceHomeContentView: View {
                     source: source,
                     items: carouselItems,
                     containerSize: carouselContainerSize(containerSize),
-                    onTintChange: onTintChange
+                    onTintChange: onTintChange,
+                    isDraggingBinding: $carouselDragging
                 )
                 .padding(.top, 8)
             }
@@ -588,6 +598,38 @@ extension SourceHomeContentView {
         guard force || fingerprint != carouselFingerprint else { return }
         carouselFingerprint = fingerprint
         carouselItems = Array(pool.prefix(40).shuffled().prefix(8))
+        backfillCarouselDetails(fingerprint: fingerprint)
+    }
+
+    /// Home list entries carry no real status/authors/synopsis
+    /// (zh.wnacg fills description with date+page count), so the
+    /// carousel backfills each of its (at most 8) items from the
+    /// detail endpoint, asynchronously and without blocking the
+    /// home page; failures keep the title-only item. A new pool
+    /// (source switch, pull-to-refresh) cancels the old fetch,
+    /// and results only land if the pool is still current.
+    private func backfillCarouselDetails(fingerprint: Int) {
+        carouselDetailTask?.cancel()
+        let items = carouselItems
+        guard !items.isEmpty else { return }
+        let source = source
+        carouselDetailTask = Task {
+            for item in items {
+                if Task.isCancelled { return }
+                guard let fetched = try? await source.getMangaUpdate(
+                    manga: item,
+                    needsDetails: true,
+                    needsChapters: false
+                ) else { continue }
+                if Task.isCancelled { return }
+                guard carouselFingerprint == fingerprint,
+                      let index = carouselItems.firstIndex(where: { $0.key == item.key })
+                else { continue }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    carouselItems[index] = carouselItems[index].copy(from: fetched)
+                }
+            }
+        }
     }
 
     private func carouselPool() -> [AidokuRunner.Manga] {

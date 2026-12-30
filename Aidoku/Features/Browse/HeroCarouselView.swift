@@ -23,27 +23,36 @@ struct HeroCarouselView: View {
     // (color, animated): animated=false while dragging so the
     // tint tracks the finger frame by frame
     var onTintChange: ((UIColor?, Bool) -> Void)?
+    // true while a horizontal drag is locked, so the page can
+    // disable its own scrolling for the duration
+    var isDraggingBinding: Binding<Bool>?
 
     // continuous scroll position: integer = a cover centered,
     // fraction = mid-swipe. Offset/scale/tilt/title/tint are
     // all functions of it, so a small swipe moves everything
     // together instead of dragging then snapping (glak)
     @State private var position: Double = 0
-    @State private var dragStartPosition: Double?
+    // drag state lives in @GestureState so the system resets it
+    // when the gesture ends OR is cancelled (page scroll or a
+    // cover tap stealing it); plain @State left a stale start
+    // behind and the next swipe froze (glak)
+    struct DragState: Equatable {
+        var startX: CGFloat?
+        var startPosition: Double?
+        var locked = false
+    }
+    @GestureState private var dragState = DragState()
     @State private var isDragging = false
-    // translation.x where the drag turned horizontal-dominant;
-    // subtracting it stops the covers jumping when a diagonal
-    // swipe crosses into horizontal territory
-    @State private var dragStartX: CGFloat?
-    @State private var autoAdvancePausedUntil: Date = .distantPast
+    // bumped on manual swipe/tap to restart the 5s auto-advance
+    // timer from that moment (glak: fixed 5s, manual swipe
+    // pauses and re-times, no long pause)
+    @State private var timerResetID = 0
     @State private var isVisible = false
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
     @EnvironmentObject private var path: NavigationCoordinator
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-
-    private let timer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     private var clampedIndex: Int {
         guard items.count > 0 else { return 0 }
@@ -119,7 +128,7 @@ struct HeroCarouselView: View {
                                     parent: path.rootViewController
                                 ))
                             } else {
-                                autoAdvancePausedUntil = Date().addingTimeInterval(15)
+                                timerResetID += 1
                                 withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                                     position += Double(wrappedDistance(offset: offset))
                                 }
@@ -134,51 +143,66 @@ struct HeroCarouselView: View {
                 // page can't scroll when the finger starts on the
                 // carousel
                 .simultaneousGesture(
-                    DragGesture(minimumDistance: 12)
-                        .onChanged { value in
-                            if abs(value.translation.width) > abs(value.translation.height) {
-                                if dragStartX == nil {
-                                    dragStartX = value.translation.width
-                                    dragStartPosition = position
-                                    isDragging = true
-                                }
-                                // small finger travel per cover
-                                // (~0.55 step) so a light swipe
-                                // carries to the next cover, but
-                                // one swipe moves at most one
-                                // cover (glak: fast swipes skipped
-                                // one) — clamp the drag itself so
-                                // the covers never travel two steps
-                                // and snap back
-                                let travel = value.translation.width - (dragStartX ?? 0)
-                                let start = dragStartPosition ?? position
-                                position = min(
-                                    max(start - Double(travel / (step * 0.55)), start - 1),
-                                    start + 1
-                                )
+                    // global coordinates: the page scrolling under
+                    // the finger must not pollute the translation
+                    // (local height grew with scroll and flipped
+                    // the horizontal test mid-drag, freezing the
+                    // carousel after one cover — glak)
+                    DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                        .updating($dragState) { value, state, _ in
+                            // horizontal lock: once a drag turns
+                            // horizontal-dominant it stays locked;
+                            // height is never re-judged, so a
+                            // slight vertical drift can't kill a
+                            // continuous multi-cover drag
+                            if !state.locked,
+                               abs(value.translation.width) > abs(value.translation.height) {
+                                state.locked = true
+                                state.startX = value.translation.width
+                                state.startPosition = position
                             }
                         }
+                        .onChanged { value in
+                            guard dragState.locked,
+                                  let startX = dragState.startX,
+                                  let start = dragState.startPosition,
+                                  step > 0 else { return }
+                            if !isDragging {
+                                isDragging = true
+                                isDraggingBinding?.wrappedValue = true
+                            }
+                            // small finger travel per cover
+                            // (~0.55 step) and NO clamp: holding
+                            // and dragging continuously walks
+                            // through as many covers as the
+                            // finger travels (glak)
+                            let travel = value.translation.width - startX
+                            position = start - Double(travel / (step * 0.55))
+                        }
                         .onEnded { value in
-                            dragStartX = nil
                             isDragging = false
-                            autoAdvancePausedUntil = Date().addingTimeInterval(15)
-                            let start = dragStartPosition ?? position
-                            dragStartPosition = nil
-                            guard abs(value.translation.width) > abs(value.translation.height) else {
+                            isDraggingBinding?.wrappedValue = false
+                            // manual swipe: auto-advance re-times
+                            // 5s from release
+                            timerResetID += 1
+                            guard dragState.locked, step > 0 else {
                                 withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                                    position = start.rounded()
+                                    position = position.rounded()
                                 }
                                 return
                             }
-                            // settle on the nearest cover to the
-                            // predicted landing spot, at most ONE
-                            // cover per swipe however hard the
-                            // flick; seamless loop via
-                            // wrappedDistance
-                            let predicted = start
-                                - Double(value.predictedEndTranslation.width / (step * 0.55))
-                            let target = min(max(predicted.rounded(), start.rounded() - 1),
-                                             start.rounded() + 1)
+                            // settle near the predicted landing
+                            // spot, but inertia adds at most ONE
+                            // cover past where the finger let go
+                            // (glak: fast flicks skipped one);
+                            // the drag distance itself is
+                            // unlimited. Prediction subtracts the
+                            // lock offset like onChanged does
+                            let predicted = position
+                                - Double((value.predictedEndTranslation.width
+                                    - value.translation.width) / (step * 0.55))
+                            let base = position.rounded()
+                            let target = min(max(predicted.rounded(), base - 1), base + 1)
                             withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                                 position = target
                             }
@@ -197,9 +221,22 @@ struct HeroCarouselView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        // one-line synopsis like the reference;
+                        // filled by the detail backfill in
+                        // SourceHomeContentView (home list data
+                        // carries no real description)
+                        if let description = current.description?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !description.isEmpty {
+                            Text(description)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 40)
+                        }
                     }
                     .padding(.horizontal, 24)
-                    .frame(minHeight: 52, alignment: .top)
+                    .frame(minHeight: 72, alignment: .top)
                     // title cross-fades with swipe progress
                     .opacity(max(0, 1 - abs(position - position.rounded()) * 1.6))
                 }
@@ -220,13 +257,28 @@ struct HeroCarouselView: View {
         // geometry height: cover + title block + dots; the inner
         // geometry reader needs a fixed height from outside
         .frame(height: carouselHeight)
-        .onReceive(timer) { _ in
-            // don't advance (or burn tint reports) while off screen:
-            // another tab, a pushed detail page, or backgrounded
-            guard isVisible, scenePhase == .active,
-                  items.count > 1, Date() >= autoAdvancePausedUntil else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
-                position += 1
+        // fixed 5s auto-advance; a manual swipe/tap bumps
+        // timerResetID, restarting this task so the next
+        // advance lands a full 5s after release (glak)
+        .task(id: timerResetID) {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { return }
+                // don't advance while off screen, backgrounded,
+                // or mid-drag
+                guard isVisible, scenePhase == .active,
+                      items.count > 1, !isDragging else { continue }
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    position += 1
+                }
+            }
+        }
+        .onChange(of: dragState.locked) { locked in
+            // gesture cancelled without onEnded: GestureState
+            // reset flips locked back, releasing the page scroll
+            if !locked, isDragging {
+                isDragging = false
+                isDraggingBinding?.wrappedValue = false
             }
         }
         .onChange(of: position) { _ in
@@ -261,12 +313,12 @@ struct HeroCarouselView: View {
     }
 
     static func totalHeight(containerSize: CGSize) -> CGFloat {
-        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 52 + 18 + 24 + 7
+        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 72 + 18 + 24 + 7
     }
 
     private var carouselHeight: CGFloat {
         let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 18 + 52 + 18 + 24 + 7
+        return coverHeight + 18 + 72 + 18 + 24 + 7
     }
 
     private func subtitleText(for manga: AidokuRunner.Manga) -> String {

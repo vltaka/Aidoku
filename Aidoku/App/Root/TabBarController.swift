@@ -29,6 +29,9 @@ class TabBarController: UITabBarController {
     // floating tab capsule for the new browse layout (glak):
     // bottom-left on iPad, bottom on iPhone, liquid glass; replaces
     // the system tab bar while the new layout is on
+    // selected pill extends this far past its cell on each
+    // side (flat wide slab like the reference)
+    private static let capsulePillOverhang: CGFloat = 8
     private var tabCapsule: UIView?
     private var tabCapsuleButtons: [UIButton] = []
     private var tabCapsuleIndicator: UIView?
@@ -146,7 +149,7 @@ class TabBarController: UITabBarController {
         }
 
         let libraryViewController = NavigationController(rootViewController: LibraryViewController())
-        let browseRoot: UIViewController = AppSettings.appearance.browseHomeLayout.get()
+        let browseRoot: UIViewController = AppSettings.appearance.browseHomeLayoutEnabled
             ? BrowseHomeViewController()
             : BrowseViewController()
         let browseViewController = NavigationController(rootViewController: browseRoot)
@@ -308,7 +311,7 @@ class TabBarController: UITabBarController {
 
         applyBrowseLayout()
 
-        NotificationCenter.default.publisher(for: .init(AppSettings.appearance.browseHomeLayout.key))
+        NotificationCenter.default.publisher(for: .init(AppSettings.appearance.oldLayout.key))
             .sink { [weak self] _ in
                 self?.applyBrowseLayout(rebuildBrowseRoot: true)
             }
@@ -325,26 +328,29 @@ class TabBarController: UITabBarController {
 
     private func setupTabCapsule() {
         let tabs: [(title: String, image: String)] = [
-            (NSLocalizedString("LIBRARY"), "books.vertical.fill"),
+            (NSLocalizedString("LIBRARY"), "books.vertical"),
             (NSLocalizedString("BROWSE"), "globe"),
-            (NSLocalizedString("FAVORITES"), "heart.fill"),
-            (NSLocalizedString("HISTORY"), "clock.fill"),
-            (NSLocalizedString("SETTINGS"), "gear")
+            (NSLocalizedString("FAVORITES"), "heart"),
+            (NSLocalizedString("HISTORY"), "clock"),
+            (NSLocalizedString("SETTINGS"), "gearshape")
         ]
 
         let effect: UIVisualEffect
         if #available(iOS 26.0, *) {
-            let glass = UIGlassEffect(style: .regular)
+            // clear glass: cover colors show through like the
+            // reference; regular read too solid/white (glak)
+            let glass = UIGlassEffect(style: .clear)
             glass.isInteractive = true
             effect = glass
         } else {
-            effect = UIBlurEffect(style: .systemThinMaterial)
+            effect = UIBlurEffect(style: .systemUltraThinMaterial)
         }
-        // reference capsule size (glak: the 232x50 version read
-        // too small next to the reference): ~52pt per item,
-        // 58pt tall, five items ~272pt wide. Same capsule on
-        // iPad and iPhone; narrow windows shrink the cells
-        let buttonWidth: CGFloat = 52
+        // reference capsule (glak, measured against reference
+        // screenshot): items breathe — ~56pt per item with the
+        // icon a size smaller, 58pt tall, five items ~292pt
+        // wide. Same capsule on iPad and iPhone; narrow
+        // windows shrink the cells
+        let buttonWidth: CGFloat = 56
         let buttonHeight: CGFloat = 50
         let capsule = UIVisualEffectView(effect: effect)
         capsule.layer.cornerRadius = (buttonHeight + 8) / 2
@@ -359,27 +365,33 @@ class TabBarController: UITabBarController {
         // blue (the old black pill with black content was one of
         // the hand-drawn version's failures)
         let indicator = UIView()
+        // flat, clearly visible pill (glak: reference pill is
+        // a flat light slab, ours was barely visible): wider
+        // than one cell, shorter than the capsule, stronger
+        // fill; selected icon/label turn blue
         indicator.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.20)
-                : UIColor.black.withAlphaComponent(0.08)
+                ? UIColor.white.withAlphaComponent(0.28)
+                : UIColor.black.withAlphaComponent(0.14)
         }
-        indicator.layer.cornerRadius = buttonHeight / 2
+        indicator.layer.cornerRadius = 22
         indicator.isUserInteractionEnabled = false
         indicator.translatesAutoresizingMaskIntoConstraints = false
         capsule.contentView.addSubview(indicator)
         tabCapsuleIndicator = indicator
         tabCapsuleIndicatorLeading = indicator.leadingAnchor.constraint(
             equalTo: capsule.contentView.leadingAnchor,
-            constant: 4
+            constant: 4 - Self.capsulePillOverhang
         )
-        tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(equalToConstant: buttonWidth)
+        tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(
+            equalToConstant: buttonWidth + Self.capsulePillOverhang * 2
+        )
         tabCapsuleButtonWidth = buttonWidth
         NSLayoutConstraint.activate([
             tabCapsuleIndicatorLeading!,
             tabCapsuleIndicatorWidth!,
-            indicator.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 4),
-            indicator.heightAnchor.constraint(equalToConstant: buttonHeight)
+            indicator.centerYAnchor.constraint(equalTo: capsule.contentView.centerYAnchor),
+            indicator.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         let stack = UIStackView()
@@ -403,12 +415,12 @@ class TabBarController: UITabBarController {
             configuration.imagePlacement = .top
             configuration.imagePadding = 4
             configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-                pointSize: 19,
-                weight: .medium
+                pointSize: 16,
+                weight: .regular
             )
             configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
                 var attributes = attributes
-                attributes.font = .systemFont(ofSize: 11, weight: .medium)
+                attributes.font = .systemFont(ofSize: 11, weight: .regular)
                 return attributes
             }
             configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4)
@@ -506,7 +518,7 @@ class TabBarController: UITabBarController {
     @objc private func tabCapsulePanned(_ gesture: UIPanGestureRecognizer) {
         guard let capsule = tabCapsule, !tabCapsuleButtons.isEmpty else { return }
         let cellStep = tabCapsuleButtonWidth + 1
-        let minLeading: CGFloat = 4
+        let minLeading: CGFloat = 4 - Self.capsulePillOverhang
         let maxLeading = minLeading + CGFloat(tabCapsuleButtons.count - 1) * cellStep
         switch gesture.state {
             case .began, .changed:
@@ -514,7 +526,8 @@ class TabBarController: UITabBarController {
                 // pill center follows the finger, clamped to the
                 // first/last cell centers
                 let x = gesture.location(in: capsule).x
-                let leading = min(max(x - tabCapsuleButtonWidth / 2, minLeading), maxLeading)
+                let pillWidth = tabCapsuleButtonWidth + Self.capsulePillOverhang * 2
+                let leading = min(max(x - pillWidth / 2, minLeading), maxLeading)
                 tabCapsuleIndicatorLeading?.constant = leading
                 let target = Int(((leading - minLeading) / cellStep).rounded())
                 tabCapsuleDragTarget = target
@@ -571,7 +584,7 @@ class TabBarController: UITabBarController {
     private func layoutTabCapsuleCells() {
         guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let preferredWidth: CGFloat = 52
+        let preferredWidth: CGFloat = 56
         // capsule chrome: 4pt insets each side + 1pt between cells
         let chrome: CGFloat = 8 + CGFloat(tabCapsuleButtons.count - 1)
         let available: CGFloat
@@ -590,7 +603,7 @@ class TabBarController: UITabBarController {
         for constraint in tabCapsuleButtonWidthConstraints {
             constraint.constant = cellWidth
         }
-        tabCapsuleIndicatorWidth?.constant = cellWidth
+        tabCapsuleIndicatorWidth?.constant = cellWidth + Self.capsulePillOverhang * 2
         updateTabCapsuleSelection()
     }
 
@@ -605,7 +618,8 @@ class TabBarController: UITabBarController {
         let index = tabCapsuleTabIndices.firstIndex(of: selectedIndex)
         if let index {
             // indicator slides to the selected cell (6pt inset + cells)
-            tabCapsuleIndicatorLeading?.constant = 4 + CGFloat(index) * (tabCapsuleButtonWidth + 1)
+            tabCapsuleIndicatorLeading?.constant = 4 - Self.capsulePillOverhang
+                + CGFloat(index) * (tabCapsuleButtonWidth + 1)
         }
         let applyColors = { [self] in
             tabCapsuleIndicator?.alpha = index == nil ? 0 : 1
@@ -645,7 +659,7 @@ class TabBarController: UITabBarController {
     /// tab bar in favor of the floating capsule and swaps the browse
     /// root to the source-home page; old layout restores both.
     private func applyBrowseLayout(rebuildBrowseRoot: Bool = false) {
-        let newLayout = AppSettings.appearance.browseHomeLayout.get()
+        let newLayout = AppSettings.appearance.browseHomeLayoutEnabled
         // swap the browse root first, without animation, and only
         // when it actually needs swapping: rebuilding under a bar
         // transition is what left both bars and page ghosts on
@@ -837,7 +851,7 @@ extension TabBarController {
         // hides only for the browse in-page search overlay and
         // while a navigation toolbar is up (editing), mirroring
         // when those pages hid the system bar.
-        guard AppSettings.appearance.browseHomeLayout.get() else { return }
+        guard AppSettings.appearance.browseHomeLayoutEnabled else { return }
         if #available(iOS 18.0, *) {
             if !isTabBarHidden {
                 isTabBarHidden = true
@@ -875,7 +889,7 @@ extension TabBarController {
         } else if let settingsContentController {
             settingsWasSelected = selectedViewController === settingsContentController
         }
-        if AppSettings.appearance.browseHomeLayout.get(),
+        if AppSettings.appearance.browseHomeLayoutEnabled,
            #available(iOS 26.0, *),
            let searchTab = searchTabObject as? UITab,
            selectedTab !== searchTab,

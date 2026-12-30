@@ -108,6 +108,14 @@ extension View {
         }
     }
 
+    func scrollDisabledPlease(_ disabled: Bool) -> some View {
+        if #available(iOS 16.0, macOS 13.0, *) {
+            return self.scrollDisabled(disabled)
+        } else {
+            return self
+        }
+    }
+
     func scrollPositionPlease(id: Binding<(some Hashable)?>, anchor: UnitPoint? = nil) -> some View {
         if #available(iOS 17.0, *) {
             return self.scrollPosition(id: id, anchor: anchor)
