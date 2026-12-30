@@ -207,18 +207,18 @@ struct HeroCarouselView: View {
                             let travel = value.translation.width - startX
                             var next = start - Double(travel / step)
                             // while the gesture could still be a
-                            // flick (<350ms), soft-clamp the
+                            // flick (<500ms), soft-clamp the
                             // visual position to start ±1 so the
                             // cover never runs ahead of the
                             // one-cover landing; excess movement
                             // is damped, not hard-stopped, so
                             // there's no stuck feeling. A held
-                            // slow drag passes 350ms and the
+                            // slow drag passes 500ms and the
                             // clamp lifts for continuous
                             // multi-cover dragging
                             let elapsed = dragState.startTime
                                 .map { value.time.timeIntervalSince($0) } ?? 1
-                            if elapsed < 0.35 {
+                            if elapsed < 0.5 {
                                 let delta = next - start
                                 if abs(delta) > 1 {
                                     next = start + (delta > 0 ? 1 : -1)
@@ -277,13 +277,13 @@ struct HeroCarouselView: View {
                             // flicks: the finger decelerates
                             // before lifting, so end velocity
                             // reads near zero (glak, 8/9 bounce)
-                            let isFlick = abs(travel) >= 10 && (
-                                (duration < 0.35 && (
-                                    abs(dragState.peakVelocity) > 250
-                                        || abs(averageVelocity) > 100
-                                        || abs(predictedDelta) > 15
-                                        || abs(travel) > 24
-                                )) || abs(velocity) > 350
+                            let isFlick = abs(travel) >= 4 && (
+                                (duration < 0.5 && (
+                                    abs(dragState.peakVelocity) > 80
+                                        || abs(averageVelocity) > 40
+                                        || abs(predictedDelta) > 6
+                                        || abs(travel) > 10
+                                )) || abs(velocity) > 120
                             )
                             let target: Double
                             if isFlick {
@@ -298,13 +298,13 @@ struct HeroCarouselView: View {
                             } else if abs(velocity) > 150 {
                                 // slow drag released with some
                                 // speed: direction wins early —
-                                // past a quarter cover in the
+                                // past a tenth of a cover in the
                                 // release direction advances,
                                 // instead of needing half
                                 if velocity < 0 {
-                                    target = (position + 0.75).rounded(.down)
+                                    target = (position + 0.9).rounded(.down)
                                 } else {
-                                    target = (position - 0.75).rounded(.up)
+                                    target = (position - 0.9).rounded(.up)
                                 }
                             } else {
                                 // slow drag, gentle release:
