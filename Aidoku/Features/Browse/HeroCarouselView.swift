@@ -228,29 +228,23 @@ struct HeroCarouselView: View {
         switch event {
         case .began:
             panStartPosition = position
-        case .changed(let translation, _, let elapsed):
+        case .changed(let translation, _, _):
             guard let start = panStartPosition, step > 0 else { return }
             if !isDragging {
                 isDragging = true
                 isDraggingBinding?.wrappedValue = true
             }
             // 1:1 finger tracking (frame-measured: the old
-            // 0.55-step gain moved covers ~1.8x the finger)
-            var next = start - Double(translation.x / step)
-            // while the gesture could still be a flick
-            // (<500ms), soft-clamp the visual position to
-            // start ±1 so the cover never runs ahead of the
-            // one-cover landing; excess is damped, not
-            // hard-stopped. A held slow drag passes 500ms
-            // and the clamp lifts for continuous dragging
-            if elapsed < 0.5 {
-                let delta = next - start
-                if abs(delta) > 1 {
-                    let sign: Double = delta > 0 ? 1 : -1
-                    next = start + sign + (delta - sign) * 0.12
-                }
-            }
-            position = next
+            // 0.55-step gain moved covers ~1.8x the finger).
+            // No visual clamp: the old start ±1 soft clamp
+            // (excess damped x0.12 inside the 500ms flick
+            // window) made a continuous finger-held drag
+            // stall passing the first cover into the second
+            // (glak, 2026-12-31). A light flick only travels
+            // ~25pt against a ~179pt step, so its visual
+            // position never nears ±1 anyway; the one-cover
+            // flick landing is enforced at release below.
+            position = start - Double(translation.x / step)
         case .ended(let translation, let velocity, let elapsed):
             isDragging = false
             isDraggingBinding?.wrappedValue = false
@@ -267,7 +261,13 @@ struct HeroCarouselView: View {
             // light flick: >=5pt travel or >=50pt/s release
             // velocity with a clear direction advances exactly
             // one cover (glak: light swipe must get through)
+            // ...but a finger-held drag that already carried
+            // the carousel past 1.5 covers is a continuous
+            // drag, not a flick, even if released inside
+            // 500ms: locking it to start ±1 would snap it
+            // back. It settles on the nearest cover instead
             let isFlick = elapsed < 0.5
+                && abs(position - start) < 1.5
                 && (abs(travel) >= 5 || abs(velocity.x) >= 50)
             let target: Double
             if isFlick {

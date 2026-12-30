@@ -19,6 +19,9 @@ class SourceSearchViewModel: ObservableObject {
     @Published var bookmarkedItems: Set<String> = .init()
 
     private(set) var hasAppeared = false
+    // search-overlay mode: an empty query shows nothing instead
+    // of auto-searching the whole catalogue; typing starts it
+    var requiresQuery = false
     private(set) var hasMore = true
     private(set) var nextPage = 1
 
@@ -46,6 +49,16 @@ class SourceSearchViewModel: ObservableObject {
         delay: Bool = false,
         force: Bool = false
     ) {
+        if requiresQuery && searchText.isEmpty {
+            searchTask?.cancel()
+            loadMoreTask?.cancel()
+            currentSearch = searchText
+            entries = []
+            error = nil
+            hasMore = false
+            loadingInitial = false
+            return
+        }
         guard force || currentSearch != searchText else { return }
         error = nil
         nextPage = 1

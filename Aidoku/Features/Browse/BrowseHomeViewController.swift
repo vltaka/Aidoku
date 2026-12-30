@@ -72,6 +72,9 @@ class BrowseHomeViewController: UIViewController {
     private var enabledSearchFilters: [FilterValue] = []
     private var searchText: String = ""
     private var searchResultsBottomConstraint: NSLayoutConstraint?
+    // recent searches shown while the query is empty (same store
+    // as aggregate search)
+    private var searchHistoryHostingController: UIHostingController<SearchHistoryView>?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -473,6 +476,10 @@ class BrowseHomeViewController: UIViewController {
         sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
         guard let source else { return }
 
+        // warm the search filter cache so opening search does
+        // not wait on the source fetching its filter definition
+        SearchFilterCache.prefetch(source: source)
+
         let controller = NewSourceViewController(source: source, browseHome: true)
         controller.onListingsChange = { [weak self] listings, selection in
             guard let self else { return }
@@ -705,7 +712,7 @@ class BrowseHomeViewController: UIViewController {
         } else {
             enabledSearchFilters = []
         }
-        searchFilters = nil
+        searchFilters = SearchFilterCache.cached(for: currentSource.key)
         searchText = ""
 
         let overlay = UIView()
@@ -744,6 +751,7 @@ class BrowseHomeViewController: UIViewController {
         searchFilterHostingController = filterHeader
 
         let results = SourceSearchViewController(source: currentSource)
+        results.viewModel.requiresQuery = true
         results.enabledFilters = enabledSearchFilters
         searchResultsController = results
         addChild(results)
@@ -751,6 +759,16 @@ class BrowseHomeViewController: UIViewController {
         overlay.addSubview(results.view)
         results.didMove(toParent: self)
         results.onAppear()
+
+        // blank state: recent searches instead of an empty page;
+        // hidden as soon as a query is typed
+        let history = UIHostingController(rootView: searchHistoryView())
+        history.view.backgroundColor = .clear
+        history.view.translatesAutoresizingMaskIntoConstraints = false
+        addChild(history)
+        overlay.addSubview(history.view)
+        history.didMove(toParent: self)
+        searchHistoryHostingController = history
 
         NSLayoutConstraint.activate([
             overlay.topAnchor.constraint(equalTo: view.topAnchor),
@@ -780,7 +798,14 @@ class BrowseHomeViewController: UIViewController {
 
             results.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
             results.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
-            results.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor)
+            results.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+
+            history.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
+            history.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            history.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+            // bottom tracks the results view, so the keyboard
+            // constraint below moves both together
+            history.view.bottomAnchor.constraint(equalTo: results.view.bottomAnchor)
         ])
         // bottom follows the keyboard (see keyboardWillChangeFrame)
         searchResultsBottomConstraint = results.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor)
@@ -811,6 +836,7 @@ class BrowseHomeViewController: UIViewController {
                     guard let self else { return }
                     self.searchText = $0
                     self.searchField?.text = $0
+                    self.updateSearchHistoryVisibility()
                     self.searchResultsController?.searchText = $0
                     self.searchResultsController?.viewModel.loadManga(
                         searchText: $0,
@@ -866,8 +892,36 @@ class BrowseHomeViewController: UIViewController {
         }
     }
 
+    private func searchHistoryView() -> SearchHistoryView {
+        SearchHistoryView { [weak self] query in
+            guard let self else { return }
+            self.searchText = query
+            self.searchField?.text = query
+            self.searchResultsController?.searchText = query
+            SearchHistoryStore.record(query)
+            self.updateSearchHistoryVisibility()
+            self.searchResultsController?.viewModel.loadManga(
+                searchText: query,
+                filters: self.enabledSearchFilters,
+                force: true
+            )
+        }
+    }
+
+    private func updateSearchHistoryVisibility() {
+        guard let history = searchHistoryHostingController else { return }
+        let show = searchText.isEmpty
+        if show && history.view.isHidden {
+            // reload: entries may have been recorded since the
+            // overlay opened
+            history.rootView = searchHistoryView()
+        }
+        history.view.isHidden = !show
+    }
+
     @objc private func searchFieldChanged(_ field: UITextField) {
         searchText = field.text ?? ""
+        updateSearchHistoryVisibility()
         searchResultsController?.searchText = searchText
         searchResultsController?.viewModel.loadManga(
             searchText: searchText,
@@ -890,6 +944,10 @@ class BrowseHomeViewController: UIViewController {
             self.searchFilterHostingController?.view.removeFromSuperview()
             self.searchFilterHostingController?.removeFromParent()
             self.searchFilterHostingController = nil
+            self.searchHistoryHostingController?.willMove(toParent: nil)
+            self.searchHistoryHostingController?.view.removeFromSuperview()
+            self.searchHistoryHostingController?.removeFromParent()
+            self.searchHistoryHostingController = nil
             overlay.removeFromSuperview()
             self.searchOverlay = nil
             self.searchField = nil
@@ -901,6 +959,7 @@ class BrowseHomeViewController: UIViewController {
 
 extension BrowseHomeViewController: UITextFieldDelegate {
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        SearchHistoryStore.record(searchText)
         searchResultsController?.viewModel.loadManga(
             searchText: searchText,
             filters: enabledSearchFilters,
@@ -949,4 +1008,83 @@ extension UIImage {
 
 extension Notification.Name {
     static let browseUpdateCountChanged = Self("browseUpdateCountChanged")
+}
+
+/// Recent searches for the current-source search overlay's blank
+/// state; mirrors the aggregate search history list (same store,
+/// swipe to delete, clear all in the header).
+struct SearchHistoryView: View {
+    let onSelect: (String) -> Void
+
+    @State private var history: [String] = SearchHistoryStore.load()
+
+    var body: some View {
+        if history.isEmpty {
+            UnavailableView(
+                NSLocalizedString("NO_RECENT_SEARCHES"),
+                systemImage: "magnifyingglass",
+                description: Text(NSLocalizedString("NO_RECENT_SEARCHES_TEXT"))
+            )
+            .ignoresSafeArea(.all)
+        } else {
+            List {
+                Section {
+                    ForEach(history.reversed(), id: \.self) { item in
+                        VStack(spacing: 0) {
+                            Button {
+                                onSelect(item)
+                            } label: {
+                                HStack {
+                                    let imageName = if #available(iOS 18.0, *) {
+                                        "clock.arrow.trianglehead.counterclockwise.rotate.90"
+                                    } else {
+                                        "clock.arrow.circlepath"
+                                    }
+                                    Image(systemName: imageName)
+                                        .foregroundStyle(.tint)
+                                        .imageScale(.small)
+                                    Text(item)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(ListButtonStyle(tint: false))
+
+                            Divider().padding(.horizontal)
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                withAnimation {
+                                    history = SearchHistoryStore.remove(item)
+                                }
+                            } label: {
+                                Label(NSLocalizedString("DELETE"), systemImage: "trash")
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(.zero)
+                    }
+                } header: {
+                    HStack {
+                        Text(NSLocalizedString("RECENTLY_SEARCHED"))
+                        Spacer()
+                        Button(NSLocalizedString("CLEAR")) {
+                            SearchHistoryStore.clear()
+                            withAnimation {
+                                history = []
+                            }
+                        }
+                    }
+                    .font(.body)
+                    .textCase(nil)
+                }
+            }
+            .scrollBackgroundHiddenPlease()
+            .scrollDismissesKeyboardImmediately()
+            .listStyle(.grouped)
+            .environment(\.defaultMinListRowHeight, 10)
+        }
+    }
 }

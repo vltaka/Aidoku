@@ -8,6 +8,49 @@
 import AidokuRunner
 import SwiftUI
 
+/// Shared search-history storage ("Search.history"), used by the
+/// aggregate search and the browse page's current-source search so
+/// both show and record the same recent searches.
+enum SearchHistoryStore {
+    static let maxEntries = 20
+    private static let key = "Search.history"
+
+    static func load() -> [String] {
+        UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    /// Move/insert the query to the newest end; returns the updated
+    /// history.
+    @discardableResult
+    static func record(_ query: String) -> [String] {
+        var history = load()
+        guard !query.isEmpty else { return history }
+        if let index = history.firstIndex(of: query) {
+            history.remove(at: index)
+        }
+        history.append(query)
+        if history.count > maxEntries {
+            history.remove(at: 0)
+        }
+        UserDefaults.standard.set(history, forKey: key)
+        return history
+    }
+
+    @discardableResult
+    static func remove(_ item: String) -> [String] {
+        var history = load()
+        if let index = history.firstIndex(of: item) {
+            history.remove(at: index)
+            UserDefaults.standard.set(history, forKey: key)
+        }
+        return history
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
 extension SearchContentView {
     @MainActor
     class ViewModel: ObservableObject {
@@ -32,8 +75,6 @@ extension SearchContentView {
         @Published var history: [String] = []
         @Published var isLoading: Bool = false
 
-        static let maxHistoryEntries = 20
-
         private var searchQuery: String = ""
         private var requestedQuery: String = ""
         private var fetchInProgress = false
@@ -44,7 +85,7 @@ extension SearchContentView {
         }
 
         init() {
-            history = UserDefaults.standard.stringArray(forKey: "Search.history") ?? []
+            history = SearchHistoryStore.load()
         }
     }
 }
@@ -87,18 +128,15 @@ extension SearchContentView.ViewModel {
     }
 
     func clearHistory() {
-        UserDefaults.standard.removeObject(forKey: "Search.history")
+        SearchHistoryStore.clear()
         withAnimation {
             history = []
         }
     }
 
     func removeHistory(item: String) {
-        if let index = history.firstIndex(of: item) {
-            withAnimation {
-                _ = history.remove(at: index)
-            }
-            UserDefaults.standard.set(history, forKey: "Search.history")
+        withAnimation {
+            history = SearchHistoryStore.remove(item)
         }
     }
 
@@ -154,21 +192,8 @@ extension SearchContentView.ViewModel {
 extension SearchContentView.ViewModel {
     private func updateHistory(query: String) {
         guard !query.isEmpty else { return }
-
-        var newHistory = history
-
-        if let index = newHistory.firstIndex(of: query) {
-            newHistory.remove(at: index)
-        }
-        newHistory.append(query)
-
-        if newHistory.count > Self.maxHistoryEntries {
-            newHistory.remove(at: 0)
-        }
-
-        UserDefaults.standard.set(newHistory, forKey: "Search.history")
         withAnimation {
-            history = newHistory
+            history = SearchHistoryStore.record(query)
         }
     }
 

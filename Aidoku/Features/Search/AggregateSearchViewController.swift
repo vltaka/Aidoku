@@ -215,7 +215,8 @@ class AggregateSearchViewController: UIViewController {
                 enabledSourceFilters = []
             }
             viewModel.searchFilters = enabledSourceFilters
-            sourceFilters = nil
+            sourceFilters = SearchFilterCache.cached(for: scopeSource.key)
+            SearchFilterCache.prefetch(source: scopeSource)
         } else {
             viewModel.sources = allSources
             viewModel.searchFilters = []
