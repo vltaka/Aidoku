@@ -28,9 +28,12 @@ class TabBarController: UITabBarController {
 
     // floating tab capsule (glak): bottom-left on iPad,
     // bottom on iPhone, liquid glass; replaces the system tab bar
-    // selected pill extends this far past its cell on each
-    // side (flat wide slab like the reference)
+    // selected pill overhangs its cell by this much on each
+    // side (flat, clearly visible slab, glak); the capsule
+    // carries extra end padding so first/last pills sit
+    // inside it symmetrically instead of overflowing
     private static let capsulePillOverhang: CGFloat = 8
+    private static let capsuleSideInset: CGFloat = 14
     private var tabCapsule: UIView?
     private var tabCapsuleButtons: [UIButton] = []
     private var tabCapsuleIndicator: UIView?
@@ -338,8 +341,9 @@ class TabBarController: UITabBarController {
         }
         // reference capsule (glak, measured against reference
         // screenshot): items breathe — ~56pt per item with the
-        // icon a size smaller, 58pt tall, five items ~292pt
-        // wide. Same capsule on iPad and iPhone; narrow
+        // icon a size smaller, 58pt tall, five items ~312pt
+        // wide (extra end padding houses the pill overhang).
+        // Same capsule on iPad and iPhone; narrow
         // windows shrink the cells
         let buttonWidth: CGFloat = 56
         let buttonHeight: CGFloat = 50
@@ -358,8 +362,8 @@ class TabBarController: UITabBarController {
         let indicator = UIView()
         // flat, clearly visible pill (glak: reference pill is
         // a flat light slab, ours was barely visible): wider
-        // than one cell, shorter than the capsule, stronger
-        // fill; selected icon/label turn blue
+        // than its cell, shorter than the capsule,
+        // stronger fill; selected icon/label turn blue
         indicator.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor.white.withAlphaComponent(0.28)
@@ -372,7 +376,7 @@ class TabBarController: UITabBarController {
         tabCapsuleIndicator = indicator
         tabCapsuleIndicatorLeading = indicator.leadingAnchor.constraint(
             equalTo: capsule.contentView.leadingAnchor,
-            constant: 4 - Self.capsulePillOverhang
+            constant: Self.capsuleSideInset - Self.capsulePillOverhang
         )
         tabCapsuleIndicatorWidth = indicator.widthAnchor.constraint(
             equalToConstant: buttonWidth + Self.capsulePillOverhang * 2
@@ -395,8 +399,8 @@ class TabBarController: UITabBarController {
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: capsule.contentView.topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: capsule.contentView.bottomAnchor, constant: -4),
-            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -4)
+            stack.leadingAnchor.constraint(equalTo: capsule.contentView.leadingAnchor, constant: Self.capsuleSideInset),
+            stack.trailingAnchor.constraint(equalTo: capsule.contentView.trailingAnchor, constant: -Self.capsuleSideInset)
         ])
 
         for (index, tab) in tabs.enumerated() {
@@ -509,7 +513,7 @@ class TabBarController: UITabBarController {
     @objc private func tabCapsulePanned(_ gesture: UIPanGestureRecognizer) {
         guard let capsule = tabCapsule, !tabCapsuleButtons.isEmpty else { return }
         let cellStep = tabCapsuleButtonWidth + 1
-        let minLeading: CGFloat = 4 - Self.capsulePillOverhang
+        let minLeading: CGFloat = Self.capsuleSideInset - Self.capsulePillOverhang
         let maxLeading = minLeading + CGFloat(tabCapsuleButtons.count - 1) * cellStep
         switch gesture.state {
             case .began, .changed:
@@ -576,8 +580,8 @@ class TabBarController: UITabBarController {
         guard !tabCapsuleButtons.isEmpty, view.bounds.width > 0 else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         let preferredWidth: CGFloat = 56
-        // capsule chrome: 4pt insets each side + 1pt between cells
-        let chrome: CGFloat = 8 + CGFloat(tabCapsuleButtons.count - 1)
+        // capsule chrome: side insets + 1pt between cells
+        let chrome: CGFloat = Self.capsuleSideInset * 2 + CGFloat(tabCapsuleButtons.count - 1)
         let available: CGFloat
         if isPad {
             // leading 20 + aggregate button reserve 88
@@ -608,8 +612,9 @@ class TabBarController: UITabBarController {
         // rather than highlighting the wrong cell
         let index = tabCapsuleTabIndices.firstIndex(of: selectedIndex)
         if let index {
-            // indicator slides to the selected cell (6pt inset + cells)
-            tabCapsuleIndicatorLeading?.constant = 4 - Self.capsulePillOverhang
+            // indicator slides to the selected cell, centered
+            // on it (side inset minus pill overhang + cells)
+            tabCapsuleIndicatorLeading?.constant = Self.capsuleSideInset - Self.capsulePillOverhang
                 + CGFloat(index) * (tabCapsuleButtonWidth + 1)
         }
         let applyColors = { [self] in

@@ -324,7 +324,6 @@ extension MangaView {
                 }
             )
             .environmentObject(path)
-            .frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         }
         .listRowInsets(.zero)
         .listRowBackground(Color.clear)
@@ -459,7 +458,7 @@ extension MangaView {
             .foregroundStyle(read || locked ? .secondary : .primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 58, alignment: .topLeading)
             .background(Color(UIColor.secondarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())

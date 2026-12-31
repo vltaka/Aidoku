@@ -49,9 +49,9 @@ struct MangaDetailsHeaderView: View {
 
     @State private var readButtonText = NSLocalizedString("LOADING_ELLIPSIS")
     @State private var readButtonDisabled = true
-    @State private var animationTrigger = false
     @State private var longHeldBookmark = false
     @State private var longHeldSafari = false
+    @State private var showLinkCopied = false
     @State private var isTracking = false
     @State private var hasAvailableTrackers = false
     @State private var showLibraryRemoveConfirm = false
@@ -63,15 +63,20 @@ struct MangaDetailsHeaderView: View {
     // was showing if the new one fails to load.
     @State private var displayedCover = ""
     @State private var fallbackCover: String?
-    @State private var headerWidth: CGFloat = 1024
+    @State private var headerWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var titleExpanded = false
+    @State private var tagsExpanded = false
 
-    // cover ~1/5 of the width like the reference (glak): ~260 on
-    // iPad, proportionally smaller on iPhone so the title keeps room
-    static func coverWidth(for width: CGFloat) -> CGFloat {
-        if width < 600 {
-            return min(150, max(100, width * 0.32))
-        }
-        return min(260, max(160, width * 0.20))
+    // cover ~15% of the screen width like the reference (glak):
+    // ~200 on iPad, proportionally smaller on iPhone. The header
+    // row is inset from the screen edges on iPad, so the fraction
+    // is taken a touch larger to land near 15% of the screen
+    // fixed cover size like AENHT GalleryDetailView (glak)
+    static var coverWidth: CGFloat {
+        UIDevice.current.userInterfaceIdiom == .pad ? 200 : 132
+    }
+    static var heroHeight: CGFloat {
+        UIDevice.current.userInterfaceIdiom == .pad ? 420 : 320
     }
 
     init(
@@ -131,8 +136,8 @@ struct MangaDetailsHeaderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let coverWidth = Self.coverWidth(for: headerWidth)
-            HStack(alignment: .top, spacing: 12) {
+            let coverWidth = Self.coverWidth
+            HStack(alignment: .bottom, spacing: 16) {
                 VStack(spacing: 0) {
                     Button {
                         coverPressed = true
@@ -156,20 +161,21 @@ struct MangaDetailsHeaderView: View {
                         }
                     }
                     .buttonStyle(DarkOverlayButtonStyle())
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
                     .matchedTransitionSourcePlease(id: manga.identifier, in: transitionNamespace)
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
-                    // stretched to the cover's full height (glak):
-                    // title flush with the cover's top, subtitle right
-                    // under it, then the spacer pushes the translate
-                    // entry and author to the cover's bottom edge
+                    // the whole text block sits at the cover's bottom
+                    // edge like the reference (glak): title, subtitle,
+                    // translate entry and author stacked together,
+                    // author flush with the cover's bottom
                     Button {
-                        onTitlePressed?()
+                        withAnimation { titleExpanded.toggle() }
                     } label: {
                         Text(titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga))
-                            .lineLimit(4)
+                            .lineLimit(titleExpanded ? nil : 3)
                             .font(.system(.title2).weight(.semibold))
                             .foregroundStyle(.primary)
                             .minimumScaleFactor(0.75)
@@ -178,6 +184,7 @@ struct MangaDetailsHeaderView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .layoutPriority(1)
                     .padding(.bottom, 4)
 
                     // original title as the grey subtitle under the
@@ -189,13 +196,12 @@ struct MangaDetailsHeaderView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
+                            .layoutPriority(2)
                             .padding(.bottom, 4)
                     }
 
-                    Spacer(minLength: 0)
-
-                    // translate entry pinned with the author at the
-                    // cover's bottom edge, red (glak); same toggle as
+                    // translate entry with the author at the bottom
+                    // of the text block, red (glak); same toggle as
                     // the old A文 badge
                     Button {
                         TitleTranslator.toggle(
@@ -232,7 +238,7 @@ struct MangaDetailsHeaderView: View {
                             sourceKey: manga.sourceKey,
                             name: authors.first ?? ""
                         )
-                        .fixedSize()
+                        .layoutPriority(3)
                         .padding(.top, 4)
                         .transition(.opacity)
 
@@ -256,32 +262,32 @@ struct MangaDetailsHeaderView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .bottomLeading)
+                .frame(height: coverWidth * 3 / 2, alignment: .bottom)
             }
-            .frame(height: coverWidth * 3 / 2)
-            .padding(.vertical, 14)
+            .frame(minHeight: coverWidth * 3 / 2, alignment: .bottom)
+            // cover sits well below the top bar like the reference,
+            // with the blurred background filling everything above it
+            .padding(.top, headerWidth < 600 ? 56 : 84)
+            .padding(.bottom, 14)
             .padding(.horizontal, 20)
-            .background(heroBackground(coverWidth: coverWidth))
+            .background(heroBackground(coverWidth: coverWidth).allowsHitTesting(false))
             .background(
                 GeometryReader { geo in
                     Color.clear
-                        .onAppear { headerWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { headerWidth = $0 }
+                        .onAppear {
+                            if abs(headerWidth - geo.size.width) > 0.5 {
+                                headerWidth = geo.size.width
+                            }
+                        }
+                        .onChange(of: geo.size.width) { width in
+                            if abs(headerWidth - width) > 0.5 {
+                                headerWidth = width
+                            }
+                        }
                 }
             )
             .padding(.bottom, 14)
-
-            dataRow
-
-            if let description = manga.description, !description.isEmpty {
-                ExpandableTextView(text: description, expanded: $descriptionExpanded)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 12)
-                    .padding(.horizontal, 20)
-                    .foregroundStyle(.secondary)
-            }
-
-            tagsView
 
             // read button row: read fills the row, bookmark and
             // browser sit beside it as circles; download stays in
@@ -298,7 +304,7 @@ struct MangaDetailsHeaderView: View {
                 .font(.system(size: 14, weight: .medium))
                 .padding(11)
                 .foregroundStyle(.white)
-                .background(Color.accentColor)
+                .background(Color.accentColor.opacity(readButtonDisabled ? 0.45 : 1))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .allowsHitTesting(!readButtonDisabled)
 
@@ -307,6 +313,18 @@ struct MangaDetailsHeaderView: View {
             }
             .padding(.bottom, 12)
             .padding(.horizontal, 20)
+
+            dataRow
+
+            if let description = manga.description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ExpandableTextView(text: description, expanded: $descriptionExpanded)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 12)
+                    .padding(.horizontal, 20)
+                    .foregroundStyle(.secondary)
+            }
+
+            tagsView
 
             secondaryButtonsView
 
@@ -332,13 +350,13 @@ struct MangaDetailsHeaderView: View {
                 ListDivider()
             }
         }
-        .animation(.default, value: animationTrigger)
+        // no whole-header animation on manga updates: details,
+        // chapters and history land in several steps, and animating
+        // every layout change made the tag row jump around while
+        // loading (glak)
         .animation(.default, value: descriptionExpanded)
         .foregroundStyle(.primary)
         .textCase(.none)
-        .onChange(of: manga) { _ in
-            animationTrigger.toggle()
-        }
         .onChange(of: nextChapter) { _ in
             updateReadButtonText()
         }
@@ -354,6 +372,9 @@ struct MangaDetailsHeaderView: View {
         .onChange(of: source != nil) { _ in
             updateReadButtonText()
         }
+        .onChange(of: chapterTitleDisplayMode) { _ in
+            updateReadButtonText()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .updateTrackers)) { _ in
             isTracking = TrackerManager.shared.isTracking(mangaId: manga.identifier)
         }
@@ -363,29 +384,60 @@ struct MangaDetailsHeaderView: View {
         }
     }
 
-    // blurred cover behind the hero block, fading into the page
-    // background at the bottom so text stays readable (glak)
+    // blurred cover behind the hero block, bleeding to the screen
+    // edges and up under the top bar like the reference — no white
+    // margins, no inset rectangle (glak). The header row itself is
+    // inset by the list's readable content guide on iPad, so the
+    // background is sized to the screen and shifted up past the
+    // navigation bar; it still ends at the hero's bottom edge,
+    // above the read button. Fades into the page background at
+    // the bottom so text stays readable
     func heroBackground(coverWidth: CGFloat) -> some View {
-        ZStack {
-            MangaCoverView(
-                source: source,
-                coverImage: displayedCover,
-                width: 1200,
-                height: coverWidth * 3 / 2 + 28,
-                downsampleWidth: 200
-            )
-            .blur(radius: 40)
+        GeometryReader { geo in
+            // distance from the top of the screen: pulling down grows
+            // the background upward so it stays glued to the top,
+            // like AENHT GalleryDetailView (glak)
+            let extra = max(0, geo.frame(in: .global).minY)
+            let height = Self.heroHeight + extra
+            ZStack {
+                if !displayedCover.isEmpty {
+                    MangaCoverView(
+                        source: source,
+                        coverImage: displayedCover,
+                        width: UIScreen.main.bounds.width,
+                        height: height,
+                        downsampleWidth: 200
+                    )
+                    .blur(radius: 40)
+                    .clipped()
+                }
+                Color.black.opacity(0.18)
+                LinearGradient(
+                    colors: [
+                        Color(UIColor.systemBackground).opacity(0),
+                        Color(UIColor.systemBackground).opacity(0.55),
+                        Color(UIColor.systemBackground).opacity(0.98)
+                    ],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+            }
+            .frame(width: UIScreen.main.bounds.width, height: height)
             .clipped()
-            LinearGradient(
-                colors: [
-                    Color(UIColor.systemBackground).opacity(0.35),
-                    Color(UIColor.systemBackground).opacity(0.92)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.82),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             )
+            .offset(x: (geo.size.width - UIScreen.main.bounds.width) / 2,
+                    y: -extra + (Self.heroHeight - geo.size.height))
         }
-        .clipped()
     }
 
     // only facts the source actually gave us; nothing invented
@@ -393,16 +445,21 @@ struct MangaDetailsHeaderView: View {
     var dataRow: some View {
         let items = dataItems
         if !items.isEmpty {
-            TagFlowView(spacing: 16) {
-                ForEach(items, id: \.label) { item in
-                    HStack(spacing: 4) {
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    if index > 0 {
+                        Divider().frame(height: 28)
+                    }
+                    VStack(spacing: 2) {
                         Text(item.label)
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         Text(item.value)
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
                     }
-                    .font(.system(size: 13))
-                    .fixedSize()
+                    .frame(maxWidth: .infinity)
                 }
             }
             .padding(.horizontal, 20)
@@ -411,49 +468,12 @@ struct MangaDetailsHeaderView: View {
     }
 
     private var dataItems: [(label: String, value: String)] {
-        var items: [(String, String)] = []
-        if manga.status != .unknown {
-            items.append(("状态", manga.status.title))
-        }
-        if manga.contentRating != .unknown && manga.contentRating != .safe {
-            items.append(("分级", manga.contentRating.title))
-        }
-        let count = (manga.chapters ?? chapters).count
-        if count > 0 {
-            items.append(("章节", "\(count)"))
-        }
-        if let source {
-            items.append(("来源", source.name))
-        }
-        return items
-    }
-
-    @ContentBuilder
-    var labelsView: some View {
-        if manga.status != .unknown || (manga.contentRating != .unknown && manga.contentRating != .safe) || (bookmarked && source != nil) {
-            HStack(spacing: 6) {
-                if manga.status != .unknown {
-                    LabelView(text: manga.status.title)
-                }
-                if manga.contentRating != .unknown && manga.contentRating != .safe {
-                    LabelView(
-                        text: manga.contentRating.title,
-                        background: manga.contentRating == .suggestive
-                            ? .orange.opacity(0.3)
-                            : .red.opacity(0.3)
-                    )
-                }
-                if let source, bookmarked {
-                    LabelView(
-                        text: source.name,
-                        background: Color(red: 0.25, green: 0.55, blue: 1).opacity(0.3)
-                    )
-                }
-            }
-            .padding(.bottom, 8)
-            .animation(.default, value: manga.status)
-            .animation(.default, value: bookmarked)
-        }
+        [
+            ("状态", manga.status == .unknown ? "—" : manga.status.title),
+            ("分级", manga.contentRating == .unknown ? "—" : manga.contentRating.title),
+            ("章节", "\((manga.chapters ?? chapters).count)"),
+            ("来源", source?.name ?? "—")
+        ]
     }
 
     var bookmarkButton: some View {
@@ -511,6 +531,10 @@ struct MangaDetailsHeaderView: View {
     var safariButton: some View {
         if let url = manga.url {
             Button {
+                if longHeldSafari {
+                    longHeldSafari = false
+                    return
+                }
                 guard url.scheme == "http" || url.scheme == "https" else { return }
                 path.present(SFSafariViewController(url: url))
             } label: {
@@ -524,12 +548,13 @@ struct MangaDetailsHeaderView: View {
                         if finished {
                             UIPasteboard.general.string = url.absoluteString
                             longHeldSafari = true
+                            showLinkCopied = true
                         }
                     }
             )
             .alert(
                 NSLocalizedString("LINK_COPIED"),
-                isPresented: $longHeldSafari
+                isPresented: $showLinkCopied
             ) {
                 Button(NSLocalizedString("OK"), role: .cancel) {}
             } message: {
@@ -555,10 +580,10 @@ struct MangaDetailsHeaderView: View {
     }
 
     @ContentBuilder
-    var tagsView: some View {
-        if let tags = manga.tags, !tags.isEmpty {
-            TagFlowView(spacing: 8) {
-                    ForEach(manga.tags ?? [], id: \.self) { tag in
+    @ContentBuilder
+    var tagChips: some View {
+        if let tags = manga.tags {
+                    ForEach(Array(NSOrderedSet(array: tags)) as? [String] ?? tags, id: \.self) { tag in
                         // shown translated when a name translation is
                         // stored; the long-press menu (favorite /
                         // translate) works on the original tag (glak)
@@ -582,10 +607,35 @@ struct MangaDetailsHeaderView: View {
                             } label: {
                                 label
                             }
+                            .buttonStyle(.plain)
                         } else {
                             label
                         }
                     }
+        }
+    }
+
+    @ContentBuilder
+    var tagsView: some View {
+        if let tags = manga.tags, !tags.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                if tagsExpanded {
+                    TagFlowView(spacing: 8) { tagChips }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) { tagChips }
+                    }
+                }
+                Button {
+                    withAnimation { tagsExpanded.toggle() }
+                } label: {
+                    Image(systemName: tagsExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(Color(UIColor.tertiarySystemFill))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 16)
@@ -662,7 +712,7 @@ struct MangaDetailsHeaderView: View {
             } else {
                 title = NSLocalizedString("NO_CHAPTERS_AVAILABLE")
             }
-            readButtonDisabled = false
+            readButtonDisabled = nextChapter == nil
         }
         readButtonText = title
     }
@@ -734,6 +784,8 @@ private struct NameMenuLabel: UIViewRepresentable {
         let label = MenuLabel()
         label.isUserInteractionEnabled = true
         label.adjustsFontForContentSizeCategory = true
+        label.lineBreakMode = .byTruncatingTail
+        label.numberOfLines = 1
         // keep the label at its text size: left flexible, the header
         // column stretches it into a full-width slab (which then also
         // rendered black on device)
@@ -753,23 +805,46 @@ private struct NameMenuLabel: UIViewRepresentable {
         apply(to: uiView)
     }
 
+    // deterministic size from the text itself, so the flow layout
+    // never measures a half-configured label and reflows the row
+    // when the real intrinsic size lands (glak: tag row jumping)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MenuLabel, context: Context) -> CGSize? {
+        let font: UIFont = style == .author
+            ? .preferredFont(forTextStyle: .callout)
+            : .preferredFont(forTextStyle: .footnote)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let horizontalInset: CGFloat = style == .tag ? 12 : 0
+        let verticalInset: CGFloat = style == .tag ? 5 : 0
+        let width = ceil(textSize.width) + horizontalInset * 2
+        return CGSize(
+            width: proposal.width.map { min(width, $0) } ?? width,
+            height: ceil(textSize.height) + verticalInset * 2
+        )
+    }
+
     private func apply(to label: MenuLabel) {
+        // only touch the label when something actually changed:
+        // invalidating the intrinsic size on every update fed a
+        // measure-place-update loop in the tag flow layout
+        let font: UIFont = style == .author
+            ? .preferredFont(forTextStyle: .callout)
+            : .preferredFont(forTextStyle: .footnote)
+        let horizontalInset: CGFloat = style == .tag ? 12 : 0
+        let verticalInset: CGFloat = style == .tag ? 5 : 0
+        let rounded = style == .tag
+        guard label.text != text
+            || label.font != font
+            || label.horizontalInset != horizontalInset
+            || label.verticalInset != verticalInset
+            || label.rounded != rounded
+        else { return }
         label.text = text
         label.textColor = style == .author ? .systemRed : .secondaryLabel
-        switch style {
-            case .author:
-                label.font = .preferredFont(forTextStyle: .callout)
-                label.backgroundColor = .clear
-                label.horizontalInset = 0
-                label.verticalInset = 0
-                label.rounded = false
-            case .tag:
-                label.font = .preferredFont(forTextStyle: .footnote)
-                label.backgroundColor = .tertiarySystemFill
-                label.horizontalInset = 12
-                label.verticalInset = 5
-                label.rounded = true
-        }
+        label.font = font
+        label.backgroundColor = style == .tag ? .tertiarySystemFill : .clear
+        label.horizontalInset = horizontalInset
+        label.verticalInset = verticalInset
+        label.rounded = rounded
         label.invalidateIntrinsicContentSize()
         label.setNeedsLayout()
     }
@@ -972,14 +1047,33 @@ private struct TagFlowView<Content: View>: View {
 private struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    // measured once per layout pass and shared between sizing and
+    // placement, so the two can never disagree and bounce a chip
+    // between rows (glak: tag row jumping)
+    struct Cache {
+        var sizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.sizes = subviews.map { subview in
+            let size = subview.sizeThatFits(.unspecified)
+            return CGSize(width: ceil(size.width), height: ceil(size.height))
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > maxWidth {
+        var widest: CGFloat = 0
+        for size in cache.sizes {
+            if x > 0, x + size.width > maxWidth + 0.5 {
+                widest = max(widest, x - spacing)
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
@@ -987,16 +1081,19 @@ private struct FlowLayout: Layout {
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
-        return CGSize(width: maxWidth == .infinity ? x : maxWidth, height: y + rowHeight)
+        widest = max(widest, x > 0 ? x - spacing : 0)
+        return CGSize(
+            width: maxWidth == .infinity ? widest : maxWidth,
+            height: y + rowHeight
+        )
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX {
+        for (subview, size) in zip(subviews, cache.sizes) {
+            if x > bounds.minX, x + size.width > bounds.maxX + 0.5 {
                 x = bounds.minX
                 y += rowHeight + spacing
                 rowHeight = 0
