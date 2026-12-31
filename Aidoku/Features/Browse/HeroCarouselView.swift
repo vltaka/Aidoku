@@ -264,7 +264,12 @@ struct HeroCarouselView: View {
 
     private func handleTap(relativeX: CGFloat, step: CGFloat, coverWidth: CGFloat) {
         guard step > 0, items.count > 0 else { return }
-        let delta = Int((relativeX / step).rounded())
+        // the center cover is on top and wider than one
+        // step, so its whole visible width counts as a
+        // center tap; beyond it, nearest cover center wins
+        let delta = abs(relativeX) <= coverWidth / 2
+            ? 0
+            : Int((relativeX / step).rounded())
         // only the visible covers (center ±3) are tappable,
         // and only within that cover's own width
         guard abs(delta) <= 3,
@@ -585,16 +590,19 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let scrollView else { return }
-            // window coordinates against the scroll view's
-            // own center: contentOffset makes scroll-view
-            // coordinates meaningless for "which cover was
-            // tapped", and the hosting superview is only one
-            // page wide, not the carousel width
-            let center = scrollView.convert(
-                CGPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY),
-                to: nil
-            )
-            onTap(gesture.location(in: nil).x - center.x)
+            // both points in the scroll view's own (content)
+            // coordinate system: the visible center sits at
+            // contentOffset + half the frame width, and the
+            // tap location extrapolates fine outside the
+            // one-page-wide frame. Do NOT mix window
+            // conversions here: convert(_:to: nil) yields
+            // window *base* coordinates (unrotated), whose x
+            // axis is the interface's vertical axis in
+            // landscape, so a side-cover tap at the same
+            // height as the center computed relativeX ≈ 0
+            // and every tap opened the centered manga
+            let centerX = scrollView.contentOffset.x + scrollView.bounds.width / 2
+            onTap(gesture.location(in: scrollView).x - centerX)
         }
 
         // MARK: UIScrollViewDelegate

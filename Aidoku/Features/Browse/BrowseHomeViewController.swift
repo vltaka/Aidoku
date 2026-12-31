@@ -595,13 +595,8 @@ class BrowseHomeViewController: UIViewController {
         }
         let currentKey = currentSource?.key
         var children: [UIMenuElement] = sources.map { info in
-            // match the old source list, all on one line:
-            // name + version + 18+ badge + language
+            // name + version only; 18+/language made the menu too crowded
             var title = "\(info.name) v\(info.version)"
-            if info.contentRating == .primarilyNsfw {
-                title += " 18+"
-            }
-            title += " \(SourceLanguage.displayName(for: SourceLanguage.primaryCode(for: info.languages)))"
             if updateSourceIds.contains(info.sourceId) {
                 title += " •"
             }
