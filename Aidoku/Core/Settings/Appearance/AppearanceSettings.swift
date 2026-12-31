@@ -20,8 +20,7 @@ struct AppearanceSettings: Sendable {
             listCoverFit,
             verticalTitleSize,
             gridTitleSize,
-            scrollerTitleSize,
-            oldLayout
+            scrollerTitleSize
         ]
     }
 
@@ -45,33 +44,4 @@ struct AppearanceSettings: Sendable {
     // title font size for home scroller entries (the subtitle line scales
     // along with it); default matches the inherited body size
     let scrollerTitleSize = SettingsKey<Double>("Appearance.scrollerTitleSize", default: 17)
-    // old layout (glak): settings main page, under incognito
-    // mode, named 旧版布局. ON restores the old source-list
-    // browse page and the system tab bar position; OFF (the
-    // default) is the new browse-home layout with the hero
-    // carousel and floating tab capsule. This replaces the
-    // inverted Appearance.browseHomeLayout toggle that lived
-    // in Appearance; the requires closure migrates an existing
-    // value once (old ON = new layout = oldLayout OFF) so the
-    // user's current layout never flips on upgrade.
-    let oldLayout = SettingsKey<Bool>(
-        "Appearance.oldLayout",
-        default: false,
-        requires: {
-            let defaults = UserDefaults.standard
-            // persistent domain only: registered defaults make
-            // object(forKey:) non-nil even when never set
-            let persisted = defaults.persistentDomain(
-                forName: Bundle.main.bundleIdentifier ?? ""
-            ) ?? [:]
-            guard persisted["Appearance.oldLayout"] == nil,
-                  let legacy = persisted["Appearance.browseHomeLayout"] as? Bool
-            else { return nil }
-            defaults.set(!legacy, forKey: "Appearance.oldLayout")
-            defaults.removeObject(forKey: "Appearance.browseHomeLayout")
-            return !legacy
-        }
-    )
-    /// new browse-home layout is active when old layout is off
-    var browseHomeLayoutEnabled: Bool { !oldLayout.get() }
 }

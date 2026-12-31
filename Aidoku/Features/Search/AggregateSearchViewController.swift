@@ -125,10 +125,8 @@ class AggregateSearchViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(false, animated: animated)
-        // keep the last result row clear of the floating tab
-        // capsule in the new layout (the system tab bar already
-        // provides this inset in the old layout)
-        additionalSafeAreaInsets.bottom = AppSettings.appearance.browseHomeLayoutEnabled ? 96 : 0
+        // keep the last result row clear of the floating tab capsule
+        additionalSafeAreaInsets.bottom = 96
     }
 
     private func configure() {

@@ -46,11 +46,6 @@ enum Settings {
                 key: AppSettings.general.incognitoMode.key,
                 title: NSLocalizedString("INCOGNITO_MODE"),
                 value: .toggle(.init(subtitle: NSLocalizedString("INCOGNITO_MODE_TEXT")))
-            ),
-            .init(
-                key: AppSettings.appearance.oldLayout.key,
-                title: NSLocalizedString("旧版布局"),
-                value: .toggle(.init(subtitle: NSLocalizedString("开启后恢复旧版浏览页（源列表）和原来的标签栏位置")))
             )
         ]))),
         .init(value: .group(.init(items: [

@@ -26,9 +26,8 @@ class TabBarController: UITabBarController {
     private weak var searchNavigationController: UINavigationController?
     private weak var browseNavigationController: UINavigationController?
 
-    // floating tab capsule for the new browse layout (glak):
-    // bottom-left on iPad, bottom on iPhone, liquid glass; replaces
-    // the system tab bar while the new layout is on
+    // floating tab capsule (glak): bottom-left on iPad,
+    // bottom on iPhone, liquid glass; replaces the system tab bar
     // selected pill extends this far past its cell on each
     // side (flat wide slab like the reference)
     private static let capsulePillOverhang: CGFloat = 8
@@ -149,9 +148,7 @@ class TabBarController: UITabBarController {
         }
 
         let libraryViewController = NavigationController(rootViewController: LibraryViewController())
-        let browseRoot: UIViewController = AppSettings.appearance.browseHomeLayoutEnabled
-            ? BrowseHomeViewController()
-            : BrowseViewController()
+        let browseRoot: UIViewController = BrowseHomeViewController()
         let browseViewController = NavigationController(rootViewController: browseRoot)
         browseNavigationController = browseViewController
         let searchViewController = NavigationController(rootViewController: searchController)
@@ -310,12 +307,6 @@ class TabBarController: UITabBarController {
             .store(in: &cancellables)
 
         applyBrowseLayout()
-
-        NotificationCenter.default.publisher(for: .init(AppSettings.appearance.oldLayout.key))
-            .sink { [weak self] _ in
-                self?.applyBrowseLayout(rebuildBrowseRoot: true)
-            }
-            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .browseUpdateCountChanged)
             .sink { [weak self] notification in
                 let count = notification.object as? Int ?? 0
@@ -655,42 +646,19 @@ class TabBarController: UITabBarController {
         browseNavigationController?.tabBarItem.badgeValue = count > 0 ? String(count) : nil
     }
 
-    /// Applies the browse layout setting: new layout hides the system
-    /// tab bar in favor of the floating capsule and swaps the browse
-    /// root to the source-home page; old layout restores both.
-    private func applyBrowseLayout(rebuildBrowseRoot: Bool = false) {
-        let newLayout = AppSettings.appearance.browseHomeLayoutEnabled
-        // swap the browse root first, without animation, and only
-        // when it actually needs swapping: rebuilding under a bar
-        // transition is what left both bars and page ghosts on
-        // screen when toggling the setting
-        if rebuildBrowseRoot, let browseNavigationController {
-            let currentIsHome = browseNavigationController.viewControllers.first
-                is BrowseHomeViewController
-            if currentIsHome != newLayout {
-                let root: UIViewController = newLayout
-                    ? BrowseHomeViewController()
-                    : BrowseViewController()
-                UIView.performWithoutAnimation {
-                    browseNavigationController.setViewControllers([root], animated: false)
-                    browseNavigationController.setNavigationBarHidden(!newLayout, animated: false)
-                    browseNavigationController.view.layoutIfNeeded()
-                }
-            }
-        }
-        // New layout: self-drawn liquid-glass capsule (glak's
-        // call — the system bar centers itself on iPad with no
-        // public API to move it bottom-left or shrink it, and
-        // five fixed tabs overflow into More while a hidden
-        // search tab still occupies a slot). The capsule uses
-        // the system UIGlassEffect material, so the rendering
-        // is the system's; only the layout is ours: bottom-left
-        // on iPad, bottom-center on iPhone, same size both.
-        // Old layout removes the capsule and restores the system
-        // bar (top on iPad, bottom on iPhone) untouched.
+    /// New browse layout, always: hide the system tab bar in
+    /// favor of the self-drawn liquid-glass capsule (glak's
+    /// call — the system bar centers itself on iPad with no
+    /// public API to move it bottom-left or shrink it, and
+    /// five fixed tabs overflow into More while a hidden
+    /// search tab still occupies a slot). The capsule uses
+    /// the system UIGlassEffect material, so the rendering
+    /// is the system's; only the layout is ours: bottom-left
+    /// on iPad, bottom-center on iPhone, same size both.
+    private func applyBrowseLayout() {
         if #available(iOS 18.0, *) {
-            // no compact-size-class forcing anymore: page layouts
-            // keep their natural traits in both layouts
+            // no compact-size-class forcing: page layouts keep
+            // their natural traits
             if UIDevice.current.userInterfaceIdiom == .pad {
                 traitOverrides.horizontalSizeClass = .unspecified
                 for child in children {
@@ -698,53 +666,28 @@ class TabBarController: UITabBarController {
                 }
             }
             // the browse page has its own aggregate-search button;
-            // remove the search tab in the new layout so exactly
-            // the five fixed tabs exist (programmatic search(for:)
-            // puts it back, leaving the search tab removes it
-            // again). Old layout restores it.
+            // remove the search tab so exactly the five fixed
+            // tabs exist (programmatic search(for:) puts it back,
+            // leaving the search tab removes it again)
             if #available(iOS 26.0, *),
                let searchTab = searchTabObject as? UITab,
                let fixedTabs = fixedTabObjects as? [UITab] {
-                if newLayout {
-                    if selectedTab === searchTab {
-                        if let browseTab = fixedTabs[safe: 1] {
-                            selectedTab = browseTab
-                        }
-                    }
-                    tabs = fixedTabs
-                } else {
-                    tabs = fixedTabs + [searchTab]
+                if selectedTab === searchTab, let browseTab = fixedTabs[safe: 1] {
+                    selectedTab = browseTab
                 }
+                tabs = fixedTabs
             }
-            // old layout: system bar back where the system puts
-            // it (top floating bar on iPad, bottom on iPhone).
-            // Without pinning the mode, restoring the search tab
-            // (6 tabs total) left the system bar as a bottom-left
-            // capsule with a detached search button on iPad —
-            // glak read it as our capsule + aggregate button
-            // never leaving. New layout keeps the plain tab bar
-            // mode (hidden behind our capsule anyway)
             if UIDevice.current.userInterfaceIdiom == .pad {
-                mode = newLayout ? .tabBar : .tabSidebar
+                mode = .tabBar
             }
-            isTabBarHidden = newLayout
+            isTabBarHidden = true
         } else {
-            tabBar.isHidden = newLayout
+            tabBar.isHidden = true
         }
-        if newLayout {
-            if tabCapsule == nil {
-                setupTabCapsule()
-            }
-            updateTabCapsuleSelection()
-        } else {
-            tabCapsule?.removeFromSuperview()
-            tabCapsule = nil
-            tabCapsuleButtons = []
-            tabCapsuleButtonWidthConstraints = []
-            tabCapsuleIndicator = nil
-            tabCapsuleIndicatorPlaced = false
-            browseBadgeLabel = nil
+        if tabCapsule == nil {
+            setupTabCapsule()
         }
+        updateTabCapsuleSelection()
         updateTabCapsuleVisibility()
         view.setNeedsLayout()
     }
@@ -781,7 +724,7 @@ class TabBarController: UITabBarController {
 extension TabBarController {
     func search(for query: String) {
         if #available(iOS 26.0, *) {
-            // search tab is removed in the new layout; put it
+            // search tab is removed; put it
             // back so programmatic selection lands on it. It is
             // removed again when the user leaves the search tab
             // (didSelectTab), so the capsule never overflows.
@@ -855,45 +798,13 @@ extension TabBarController {
     // manga detail (which hides the system tab bar itself) and while
     // a navigation toolbar is up (editing), shown elsewhere
     private func updateTabCapsuleVisibility() {
-        // New layout: the system bar stays hidden (detail/editing
-        // pages toggle isTabBarHidden themselves; re-assert here
-        // on every layout pass so their "show" doesn't resurrect
+        // the system bar stays hidden (detail/editing pages
+        // toggle isTabBarHidden themselves; re-assert here on
+        // every layout pass so their "show" doesn't resurrect
         // the system bar next to the capsule) and the capsule
         // hides only for the browse in-page search overlay and
         // while a navigation toolbar is up (editing), mirroring
         // when those pages hid the system bar.
-        guard AppSettings.appearance.browseHomeLayoutEnabled else {
-            // old layout, enforced on every layout pass (the
-            // setting notification is debounced 500ms and a
-            // missed/racing apply left the capsule up over the
-            // old source list): no self-drawn capsule, system
-            // bar visible, search tab present. The aggregate
-            // button lives in BrowseHomeViewController, whose
-            // root applyBrowseLayout swaps out in old layout
-            if tabCapsule != nil {
-                tabCapsule?.removeFromSuperview()
-                tabCapsule = nil
-                tabCapsuleButtons = []
-                tabCapsuleButtonWidthConstraints = []
-                tabCapsuleIndicator = nil
-                tabCapsuleIndicatorPlaced = false
-                browseBadgeLabel = nil
-            }
-            if #available(iOS 18.0, *) {
-                if isTabBarHidden {
-                    isTabBarHidden = false
-                }
-                if #available(iOS 26.0, *),
-                   let searchTab = searchTabObject as? UITab,
-                   let fixedTabs = fixedTabObjects as? [UITab],
-                   !tabs.contains(where: { $0 === searchTab }) {
-                    tabs = fixedTabs + [searchTab]
-                }
-            } else if tabBar.isHidden {
-                tabBar.isHidden = false
-            }
-            return
-        }
         if #available(iOS 18.0, *) {
             if !isTabBarHidden {
                 isTabBarHidden = true
@@ -921,7 +832,7 @@ extension TabBarController {
     // bookkeeping shared by the delegate callbacks and capsule
     // taps (programmatic selection doesn't fire the delegate):
     // track settings selection for reselection-pop, drop the
-    // search tab again after leaving it in the new layout, and
+    // search tab again after leaving it, and
     // move the capsule pill. Never pops settings on the way in —
     // that fought the tab transition and bounced settings back
     // to browse.
@@ -931,8 +842,7 @@ extension TabBarController {
         } else if let settingsContentController {
             settingsWasSelected = selectedViewController === settingsContentController
         }
-        if AppSettings.appearance.browseHomeLayoutEnabled,
-           #available(iOS 26.0, *),
+        if #available(iOS 26.0, *),
            let searchTab = searchTabObject as? UITab,
            selectedTab !== searchTab,
            tabs.contains(where: { $0 === searchTab }),
