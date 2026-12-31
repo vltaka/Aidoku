@@ -63,8 +63,16 @@ struct MangaDetailsHeaderView: View {
     // was showing if the new one fails to load.
     @State private var displayedCover = ""
     @State private var fallbackCover: String?
+    @State private var headerWidth: CGFloat = 1024
 
-    static let coverWidth: CGFloat = 114
+    // cover ~1/5 of the width like the reference (glak): ~260 on
+    // iPad, proportionally smaller on iPhone so the title keeps room
+    static func coverWidth(for width: CGFloat) -> CGFloat {
+        if width < 600 {
+            return min(150, max(100, width * 0.32))
+        }
+        return min(260, max(160, width * 0.20))
+    }
 
     init(
         source: Binding<AidokuRunner.Source?>,
@@ -123,6 +131,7 @@ struct MangaDetailsHeaderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            let coverWidth = Self.coverWidth(for: headerWidth)
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 0) {
                     Button {
@@ -132,8 +141,8 @@ struct MangaDetailsHeaderView: View {
                         MangaCoverView(
                             source: source,
                             coverImage: displayedCover,
-                            width: Self.coverWidth,
-                            height: Self.coverWidth * 3/2,
+                            width: coverWidth,
+                            height: coverWidth * 3/2,
                             onLoadFailure: { failedUrl in
                                 if failedUrl == displayedCover,
                                    let fallbackCover,
@@ -249,10 +258,17 @@ struct MangaDetailsHeaderView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .frame(height: Self.coverWidth * 3 / 2)
+            .frame(height: coverWidth * 3 / 2)
             .padding(.vertical, 14)
             .padding(.horizontal, 20)
-            .background(heroBackground)
+            .background(heroBackground(coverWidth: coverWidth))
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { headerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { headerWidth = $0 }
+                }
+            )
             .padding(.bottom, 14)
 
             dataRow
@@ -349,13 +365,13 @@ struct MangaDetailsHeaderView: View {
 
     // blurred cover behind the hero block, fading into the page
     // background at the bottom so text stays readable (glak)
-    var heroBackground: some View {
+    func heroBackground(coverWidth: CGFloat) -> some View {
         ZStack {
             MangaCoverView(
                 source: source,
                 coverImage: displayedCover,
                 width: 1200,
-                height: Self.coverWidth * 3 / 2 + 28,
+                height: coverWidth * 3 / 2 + 28,
                 downsampleWidth: 200
             )
             .blur(radius: 40)
