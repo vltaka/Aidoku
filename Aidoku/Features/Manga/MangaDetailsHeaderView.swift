@@ -399,7 +399,10 @@ struct MangaDetailsHeaderView: View {
             // the background upward so it stays glued to the top,
             // like AENHT GalleryDetailView (glak)
             let extra = max(0, geo.frame(in: .global).minY)
-            let height = Self.heroHeight + extra
+            // height reaches from the very top of the screen to the
+            // hero's bottom edge; the old heroHeight-based height
+            // left a status-bar-height white band at the top (glak)
+            let height = geo.size.height + extra
             ZStack {
                 if !displayedCover.isEmpty {
                     MangaCoverView(
@@ -437,7 +440,7 @@ struct MangaDetailsHeaderView: View {
                 )
             )
             .offset(x: (geo.size.width - UIScreen.main.bounds.width) / 2,
-                    y: -extra + (Self.heroHeight - geo.size.height))
+                    y: -extra)
         }
     }
 

@@ -422,7 +422,7 @@ extension MangaWaterfallCell {
         if !cached {
             if let fileUrl = url.toAidokuFileUrl() {
                 urlRequest = URLRequest(url: fileUrl)
-            } else if let source {
+            } else if let source, !url.isFileURL {
                 urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
             }
         }

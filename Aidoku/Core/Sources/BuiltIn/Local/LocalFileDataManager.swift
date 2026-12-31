@@ -428,25 +428,38 @@ extension LocalFileDataManager {
         let dbMangaIds = Set(coreDataManga.map { $0.id })
         let toRemove = dbMangaIds.subtracting(folderMangaIds)
 
-        // find manga with invalid covers
+        // find manga with invalid covers. A stored cover is
+        // valid only as an aidoku-image url whose file exists:
+        // checking URL(string: cover).exists on an aidoku-image
+        // url always failed (its path is not on disk), so every
+        // scan "fixed" the cover by writing the absolute file
+        // url — which embeds the app container path and dies on
+        // re-sign/reinstall, leaving white covers (glak)
         let toFixCovers = coreDataManga
             .filter {
                 // if we're removing it anyways, skip it
                 guard !toRemove.contains($0.id) else { return false }
-                // check if cover url is nil or doesn't exist on disk
-                guard let coverUrl = $0.cover, let url = URL(string: coverUrl) else { return true }
-                return !url.exists
+                guard let coverUrl = $0.cover, let url = URL(string: coverUrl),
+                      let fileUrl = url.toAidokuFileUrl()
+                else { return true }
+                return !fileUrl.exists
             }
+        var coversChanged = false
         for manga in toFixCovers {
             // try to find a cover image in the manga folder
             for ext in LocalFileManager.allowedImageExtensions {
-                let coverPath = mangaFolders.first(where: { $0.lastPathComponent == manga.id })?
-                    .appendingPathComponent("cover.\(ext)")
+                let coverPath = mangaFolders.first(
+                    where: { $0.lastPathComponent.normalized == manga.id.normalized }
+                )?.appendingPathComponent("cover.\(ext)")
                 if let coverPath, coverPath.exists {
-                    manga.cover = coverPath.absoluteString
+                    manga.cover = coverPath.toAidokuImageUrl()?.absoluteString
+                    coversChanged = true
                     break
                 }
             }
+        }
+        if coversChanged {
+            try? context.save()
         }
 
         return (

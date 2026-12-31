@@ -47,6 +47,10 @@ class MangaViewController: UIHostingController<MangaView> {
             openAction: openAction
         ))
 
+        // backdrop bleeds to the very top of the screen (glak)
+        edgesForExtendedLayout = .all
+        extendedLayoutIncludesOpaqueBars = true
+
         navigationItem.title = manga.title
         navigationItem.titleView = UIView() // hide navigation bar title
         navigationItem.largeTitleDisplayMode = .never

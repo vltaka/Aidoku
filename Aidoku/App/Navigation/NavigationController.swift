@@ -77,6 +77,24 @@ class NavigationController: UINavigationController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         hideTopScrollEdgeEffects()
+        extendUnderTopBars()
+    }
+
+    /// Content must reach the very top of the screen on every page
+    /// (glak): without this, pages whose scroll view stops at the
+    /// safe area leave a white status-bar band above their content
+    /// (detail backdrop, list covers) even with a transparent bar.
+    private func extendUnderTopBars() {
+        func apply(_ viewController: UIViewController) {
+            viewController.edgesForExtendedLayout = .all
+            viewController.extendedLayoutIncludesOpaqueBars = true
+            for child in viewController.children {
+                apply(child)
+            }
+        }
+        if let topViewController {
+            apply(topViewController)
+        }
     }
 
     /// iOS 26 draws a progressive white blur (scroll edge effect)

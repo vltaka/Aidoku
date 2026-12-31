@@ -70,7 +70,11 @@ struct HeroCarouselView: View {
     // from the last cover to the first slides one step instead
     // of sweeping the whole row backwards
     private func wrappedDistance(offset: Int) -> CGFloat {
-        guard items.count > 1 else { return CGFloat(Double(offset) - position) }
+        // a single cover is always centered: position can hold
+        // a stale value from a previous multi-cover source, and
+        // offset - position then parked the only cover one step
+        // left and shrunk it (local files, glak)
+        guard items.count > 1 else { return 0 }
         var raw = Double(offset) - position
         let count = Double(items.count)
         raw = raw.truncatingRemainder(dividingBy: count)
@@ -239,6 +243,9 @@ struct HeroCarouselView: View {
         }
         .onChange(of: position) { _ in
             reportTint(animated: !isDragging)
+        }
+        .onChange(of: items.count) { count in
+            if count <= 1 { position = 0 }
         }
         .onChange(of: items.map { $0.key }) { _ in
             position = 0
@@ -571,7 +578,10 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         }
 
         func execute(_ action: Command.Action, in scrollView: PagingScrollView) {
-            guard configured, step > 0, itemCount > 1 else { return }
+            // reset must also run for a single item, or the
+            // overlay keeps the previous source's offset
+            guard configured, step > 0, itemCount > 0 else { return }
+            if itemCount == 1, case .advance(_) = action { return }
             switch action {
             case .advance(let delta):
                 let page = Int((scrollView.contentOffset.x / step).rounded()) + delta

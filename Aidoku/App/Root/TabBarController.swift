@@ -179,7 +179,10 @@ class TabBarController: UITabBarController {
                 rootView: NavigationStack {
                     SettingsView()
                         .environmentObject(settingsPath)
-                }.introspect(.navigationStack, on: .iOS(.v26, .v27)) { entity in
+                        .topBarTransparentPlease()
+                }
+                .topBarTransparentPlease()
+                .introspect(.navigationStack, on: .iOS(.v26, .v27)) { entity in
                     settingsPath.rootViewController = entity
                 }
             )
@@ -799,9 +802,9 @@ extension TabBarController {
         updateTabCapsuleVisibility()
     }
 
-    // the capsule follows the old tab bar's hide behavior: hidden on
-    // manga detail (which hides the system tab bar itself) and while
-    // a navigation toolbar is up (editing), shown elsewhere
+    // the capsule stays up on manga detail (glak); it hides only in
+    // the reader, while a navigation toolbar is up (editing), and
+    // for the browse in-page search overlay
     private func updateTabCapsuleVisibility() {
         // the system bar stays hidden (detail/editing pages
         // toggle isTabBarHidden themselves; re-assert here on
@@ -819,19 +822,18 @@ extension TabBarController {
         }
         let toolbarUp = (selectedViewController as? UINavigationController)
             .map { !$0.isToolbarHidden } ?? false
-        // manga detail / reader: the capsule floats over the
-        // page bottom if left up (detail pages don't hide the
-        // system bar themselves, and ours is an overlay sibling
-        // of the navigation stack, so pushing doesn't cover
-        // it). Checked on every layout pass, so it hides as the
-        // detail slides in and returns on pop. The reader is
-        // normally presented full-screen over everything; the
-        // type check covers pushed-reader flows too
+        // reader only: the capsule floats over the page bottom
+        // if left up (ours is an overlay sibling of the
+        // navigation stack, so pushing doesn't cover it).
+        // Manga detail keeps the capsule (glak). Checked on
+        // every layout pass, so it hides as the reader slides
+        // in and returns on pop. The reader is normally
+        // presented full-screen over everything; the type
+        // check covers pushed-reader flows too
         let topViewController = (selectedViewController as? UINavigationController)?
             .topViewController
-        let onDetailOrReader = topViewController is MangaViewController
-            || topViewController is ReaderViewController
-        tabCapsule?.isHidden = tabCapsuleSuppressed || toolbarUp || onDetailOrReader
+        let onReader = topViewController is ReaderViewController
+        tabCapsule?.isHidden = tabCapsuleSuppressed || toolbarUp || onReader
     }
 
     // bookkeeping shared by the delegate callbacks and capsule

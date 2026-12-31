@@ -115,6 +115,12 @@ struct MangaView: View {
             .environment(\.defaultMinListRowHeight, 10)
             .transition(.opacity)
             .listStyle(.plain)
+            // the tab capsule floats over the detail page bottom
+            // (glak); reserve scroll room so the last chapter row
+            // can clear it
+            .safeAreaInset(edge: .bottom) {
+                Color.clear.frame(height: 76)
+            }
             .refreshable {
                 await viewModel.refresh()
             }

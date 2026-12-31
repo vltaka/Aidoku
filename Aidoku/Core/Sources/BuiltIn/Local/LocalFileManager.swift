@@ -371,8 +371,13 @@ extension LocalFileManager {
             } catch {
                 throw LocalFileManagerError.fileCopyFailed
             }
-        } else if mangaId == nil {
-            // copy first page image to use as cover image
+        } else if mangaId == nil || !Self.allowedImageExtensions.contains(where: {
+            mangaFolder.appendingPathComponent("cover.\($0)").exists
+        }) {
+            // copy first page image to use as cover image; also
+            // when adding to an existing series whose folder has
+            // no cover file yet (scan-added series never got one
+            // extracted, so their covers stayed white)
             let firstImageEntry = pageEntries.first(where: { LocalFileManager.allowedImageExtensions.contains($0.path.pathExtension().lowercased()) })
             if let firstImageEntry {
                 let coverExt = (firstImageEntry.path as NSString).pathExtension
@@ -564,6 +569,14 @@ extension LocalFileManager {
             // get all manga folders
             let mangaFolders = localFolder.contents.filter { $0.isDirectory }
 
+            // heal folders with no cover file before the db
+            // check below, so it can point the db at the cover
+            // in the same scan (existing series with no new
+            // chapters never pass through uploadFile again)
+            for folder in mangaFolders {
+                extractCoverIfMissing(in: folder)
+            }
+
             let (toRemove, toAdd) = await LocalFileDataManager.shared.findMangaDiskChanges(mangaFolders: mangaFolders)
 
             // remove manga from db that no longer exist on disk
@@ -619,6 +632,32 @@ extension LocalFileManager {
             scanTask = nil
         }
         await scanTask?.value
+    }
+
+    // extract the first page of the first archive as cover.*
+    // when the manga folder has no cover file
+    func extractCoverIfMissing(in folder: URL) {
+        let hasCover = Self.allowedImageExtensions.contains {
+            folder.appendingPathComponent("cover.\($0)").exists
+        }
+        guard !hasCover else { return }
+        let archives = folder.contents
+            .filter { Self.allowedFileExtensions.contains($0.pathExtension.lowercased()) }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        guard let firstArchive = archives.first,
+              let archive = try? Archive(url: firstArchive, accessMode: .read)
+        else { return }
+        let firstImage = archive
+            .filter {
+                !$0.path.lastPathComponent().hasPrefix(".")
+                    && Self.allowedImageExtensions.contains($0.path.pathExtension().lowercased())
+            }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            .first
+        guard let firstImage else { return }
+        let coverExt = (firstImage.path as NSString).pathExtension
+        let coverURL = folder.appendingPathComponent("cover.\(coverExt)")
+        _ = try? archive.extract(firstImage, to: coverURL)
     }
 }
 
