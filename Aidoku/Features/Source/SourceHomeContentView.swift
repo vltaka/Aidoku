@@ -30,6 +30,11 @@ struct SourceHomeContentView: View {
     // so the two gestures don't fight (glak)
     @State private var carouselDragging = false
     @State private var carouselDetailTask: Task<(), Never>?
+    // the full pool the current 8 were drawn from, kept so a
+    // cover that definitively fails to load can be swapped for
+    // another pool item instead of sitting white (glak)
+    @State private var carouselPoolItems: [AidokuRunner.Manga] = []
+    @State private var carouselFailedCoverKeys: Set<String> = []
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -266,6 +271,7 @@ struct SourceHomeContentView: View {
                             // sizes exactly as before (iPhone cap)
                             containerSize: carouselContainerSize(containerSize),
                             onTintChange: onTintChange,
+                            onCoverFailure: handleCarouselCoverFailure,
                             isDraggingBinding: $carouselDragging
                         )
                         .padding(.top, 8)
@@ -341,6 +347,7 @@ struct SourceHomeContentView: View {
                     items: carouselItems,
                     containerSize: carouselContainerSize(containerSize),
                     onTintChange: onTintChange,
+                    onCoverFailure: handleCarouselCoverFailure,
                     isDraggingBinding: $carouselDragging
                 )
                 .padding(.top, 8)
@@ -586,6 +593,19 @@ extension SourceHomeContentView {
 
     // MARK: Hero carousel (new browse home layout)
 
+    /// A cover the carousel can actually load: present, non-blank
+    /// and a parseable URL. Pool entries failing this (some home
+    /// sections carry manga with no cover at all, and enlarging
+    /// the pool across sections pulled those in) rendered as
+    /// white placeholders in the middle of the carousel (glak).
+    static func hasUsableCover(_ manga: AidokuRunner.Manga) -> Bool {
+        guard let cover = manga.cover?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cover.isEmpty,
+              URL(string: cover) != nil
+        else { return false }
+        return true
+    }
+
     /// Picks the carousel pool: sections named like 今日热门/今日排行
     /// first, then any 热门/排行 section, then the remaining
     /// sections in home order, filled across sections up to 100
@@ -595,7 +615,13 @@ extension SourceHomeContentView {
     /// (pull-to-refresh).
     func updateCarousel(force: Bool = false) {
         guard showsCarousel else { return }
-        let pool = carouselPool()
+        // only manga with a loadable cover enter the pool, on
+        // every path (home sections and listing entries alike),
+        // de-duplicated by key
+        var seen: Set<String> = []
+        let pool = carouselPool().filter {
+            Self.hasUsableCover($0) && seen.insert($0.key).inserted
+        }
         var hasher = Hasher()
         hasher.combine(carouselSeed)
         for manga in pool {
@@ -604,8 +630,30 @@ extension SourceHomeContentView {
         let fingerprint = hasher.finalize()
         guard force || fingerprint != carouselFingerprint else { return }
         carouselFingerprint = fingerprint
-        carouselItems = Array(pool.prefix(100).shuffled().prefix(8))
+        carouselPoolItems = Array(pool.prefix(100))
+        carouselFailedCoverKeys = []
+        carouselItems = Array(carouselPoolItems.shuffled().prefix(8))
         backfillCarouselDetails(fingerprint: fingerprint)
+    }
+
+    /// A carousel cover definitively failed to load (after the
+    /// image view's own retry): swap that item for another pool
+    /// item with a cover, so the carousel never keeps a white
+    /// placeholder. Failed keys are remembered so a replacement
+    /// is never another known-bad cover; when the pool runs out
+    /// the item stays (nothing better to show).
+    private func handleCarouselCoverFailure(key: String) {
+        guard let index = carouselItems.firstIndex(where: { $0.key == key }) else { return }
+        carouselFailedCoverKeys.insert(key)
+        let currentKeys = Set(carouselItems.map { $0.key })
+        let candidates = carouselPoolItems.filter {
+            !currentKeys.contains($0.key)
+                && !carouselFailedCoverKeys.contains($0.key)
+                && Self.hasUsableCover($0)
+        }
+        guard let replacement = candidates.randomElement() else { return }
+        carouselItems[index] = replacement
+        backfillCarouselDetails(fingerprint: carouselFingerprint)
     }
 
     /// Home list entries carry no real status/authors/synopsis
@@ -694,10 +742,17 @@ extension SourceHomeContentView {
             if lhsTier != rhsTier { return lhsTier < rhsTier }
             return lhs.offset < rhs.offset
         }
-        var seen: Set<String> = []
+        // Only entries with a loadable cover count toward the
+        // pool: sections beyond the first (which the enlarged
+        // pool now draws from) can carry coverless manga, and
+        // those showed as white placeholders. A manga seen
+        // first without a cover doesn't block its later
+        // occurrence with one.
         var pool: [AidokuRunner.Manga] = []
+        var pooledKeys: Set<String> = []
         for section in ordered {
-            for manga in section.element.manga where seen.insert(manga.key).inserted {
+            for manga in section.element.manga
+            where hasUsableCover(manga) && pooledKeys.insert(manga.key).inserted {
                 pool.append(manga)
                 if pool.count >= 100 { return pool }
             }

@@ -23,6 +23,10 @@ struct HeroCarouselView: View {
     // (color, animated): animated=false while dragging so the
     // tint tracks the finger frame by frame
     var onTintChange: ((UIColor?, Bool) -> Void)?
+    // called with the manga key when a cover definitively
+    // failed to load, so the owner can swap in another item
+    // instead of leaving a white placeholder (glak)
+    var onCoverFailure: ((String) -> Void)?
     // true while a horizontal drag is locked, so the page can
     // disable its own scrolling for the duration
     var isDraggingBinding: Binding<Bool>?
@@ -102,15 +106,21 @@ struct HeroCarouselView: View {
 
             VStack(spacing: 18) {
                 ZStack {
-                    ForEach(items.indices, id: \.self) { offset in
+                    // identity by manga key, not position: a
+                    // redrawn/replaced item gets a fresh cover
+                    // view whose onAppear actually starts its
+                    // load, instead of reusing the previous
+                    // item's view state at that offset
+                    ForEach(Array(items.enumerated()), id: \.element.key) { offset, item in
                         let distance = wrappedDistance(offset: offset)
                         let scale = max(0.50, 1 - abs(distance) * 0.145)
                         MangaCoverView(
                             source: source,
-                            coverImage: items[offset].cover ?? "",
+                            coverImage: item.cover ?? "",
                             width: coverWidth,
                             height: coverHeight,
                             downsampleWidth: 500,
+                            onLoadFailure: { _ in onCoverFailure?(item.key) },
                             languageBadgeText: CoverLanguageBadge.text(for: source)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
