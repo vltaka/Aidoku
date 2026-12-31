@@ -664,7 +664,7 @@ extension NewSourceViewController {
                 rootView: SourceSettingsView(source: self.source)
                     .environmentObject(coordinator)
             )
-            let navigationController = UINavigationController(rootViewController: hostingController)
+            let navigationController = NavigationController(rootViewController: hostingController)
             navigationController.navigationBar.prefersLargeTitles = true
 
             // update navigation coordinator
@@ -808,33 +808,10 @@ extension NewSourceViewController {
 
     // toggles the navigation bar background to opaque or transparent
     private func setNavigationBarOpaque(_ opaque: Bool) {
-        if #available(iOS 26.0, *) {
-            // navigation bar should remain clear on ios 26
-            return
-        }
-
-        guard
-            !onlySearch,
-            let navigationBar = navigationController?.navigationBar
-        else { return }
-
-        if opaque {
-            let appearance = UINavigationBarAppearance()
-            appearance.configureWithOpaqueBackground()
-            appearance.backgroundColor = .systemBackground
-            appearance.shadowColor = .clear
-
-            navigationBar.standardAppearance = appearance
-            navigationBar.scrollEdgeAppearance = appearance
-        } else {
-            if let originalNavbarAppearance {
-                navigationBar.standardAppearance = originalNavbarAppearance
-                // bug fix: there's a second separator view that appears when animating
-                // here, we hide it, then when the animation resets in hideSearchView, we fully restore the appearance
-                navigationBar.standardAppearance.shadowColor = .clear
-            }
-            navigationBar.scrollEdgeAppearance = originalNavbarEdgeAppearance
-        }
+        // the bar stays transparent in every state (glak): the
+        // search overlay has its own background, and an opaque
+        // bar here was a white band across the top
+        navigationController?.navigationBar.makeTransparent()
     }
 
     private func handleFilterHeaderVisibility() {

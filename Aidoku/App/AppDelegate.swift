@@ -107,6 +107,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // no white/material band at the top of any page (glak):
+        // every navigation bar transparent, content under it
+        UINavigationBar.makeAllTransparent()
+
         UserDefaults.standard.register(
             defaults: [
                 "History.lockHistoryTab": false,

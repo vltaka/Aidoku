@@ -14,11 +14,12 @@ struct PlatformNavigationStack<Content: View>: View {
     var body: some View {
         if #available(iOS 16.0, macOS 13.0, *) {
             NavigationStack {
-                content
+                content.topBarTransparentPlease()
             }
+            .topBarTransparentPlease()
         } else {
             NavigationView {
-                content
+                content.topBarTransparentPlease()
             }
             .navigationViewStyle(.stack)
         }

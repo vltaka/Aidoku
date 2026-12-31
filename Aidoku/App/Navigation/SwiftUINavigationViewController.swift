@@ -7,7 +7,7 @@
 
 import SwiftUI
 
-class SwiftUINavigationViewController<Content: View>: UINavigationController {
+class SwiftUINavigationViewController<Content: View>: NavigationController {
     let path = NavigationCoordinator(rootViewController: nil)
 
     init(rootView: Content, addDismissButton: Bool = true) {

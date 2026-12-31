@@ -108,6 +108,23 @@ extension View {
         }
     }
 
+    /// No white band at the top (glak): transparent navigation
+    /// bar background and no iOS 26 scroll-edge blur where
+    /// content passes under it. For SwiftUI navigation stacks
+    /// and sheets that sit outside NavigationController, which
+    /// handles the UIKit side centrally.
+    func topBarTransparentPlease() -> some View {
+        if #available(iOS 26.0, *) {
+            return self
+                .toolbarBackground(.hidden, for: .navigationBar)
+                .scrollEdgeEffectHidden(true, for: .top)
+        } else if #available(iOS 16.0, *) {
+            return self.toolbarBackground(.hidden, for: .navigationBar)
+        } else {
+            return self
+        }
+    }
+
     func scrollDisabledPlease(_ disabled: Bool) -> some View {
         if #available(iOS 16.0, macOS 13.0, *) {
             return self.scrollDisabled(disabled)

@@ -172,6 +172,7 @@ struct MangaView: View {
                 }
             )
             .scrollBackgroundHiddenPlease()
+            .topBarTransparentPlease()
             .navigationBarBackButtonHidden(editMode == .active)
             .fullScreenCover(isPresented: $showingCoverView) {
                 MangaCoverPageView(
@@ -661,7 +662,7 @@ extension MangaView {
             },
             editCategories: {
                 path.present(
-                    UINavigationController(
+                    NavigationController(
                         rootViewController: CategorySelectViewController(
                             manga: viewModel.manga
                         )

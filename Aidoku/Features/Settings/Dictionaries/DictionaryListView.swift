@@ -308,6 +308,7 @@ private struct DictionaryInfoView: View {
                 }.value
             }
         }
+        .topBarTransparentPlease()
         .presentationDetents([.medium])
     }
 
@@ -405,6 +406,7 @@ private struct DictionaryRecommendedListView: View {
                 SafariView(url: $safariUrl)
             }
         }
+        .topBarTransparentPlease()
         .presentationDetents([.medium])
     }
 

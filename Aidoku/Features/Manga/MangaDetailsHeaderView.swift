@@ -137,7 +137,7 @@ struct MangaDetailsHeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             let coverWidth = Self.coverWidth
-            HStack(alignment: .bottom, spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 VStack(spacing: 0) {
                     Button {
                         coverPressed = true
@@ -167,10 +167,9 @@ struct MangaDetailsHeaderView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
-                    // the whole text block sits at the cover's bottom
-                    // edge like the reference (glak): title, subtitle,
-                    // translate entry and author stacked together,
-                    // author flush with the cover's bottom
+                    // title flush with the cover's top, subtitle under
+                    // it; translate entry and author flush with the
+                    // cover's bottom, spacer between (glak)
                     Button {
                         withAnimation { titleExpanded.toggle() }
                     } label: {
@@ -199,6 +198,8 @@ struct MangaDetailsHeaderView: View {
                             .layoutPriority(2)
                             .padding(.bottom, 4)
                     }
+
+                    Spacer(minLength: 8)
 
                     // translate entry with the author at the bottom
                     // of the text block, red (glak); same toggle as
@@ -262,10 +263,10 @@ struct MangaDetailsHeaderView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .bottomLeading)
-                .frame(height: coverWidth * 3 / 2, alignment: .bottom)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(height: coverWidth * 3 / 2, alignment: .top)
             }
-            .frame(minHeight: coverWidth * 3 / 2, alignment: .bottom)
+            .frame(minHeight: coverWidth * 3 / 2, alignment: .top)
             // cover sits well below the top bar like the reference,
             // with the blurred background filling everything above it
             .padding(.top, headerWidth < 600 ? 56 : 84)
@@ -502,7 +503,7 @@ struct MangaDetailsHeaderView: View {
                         if bookmarked && hasCategories {
                             longHeldBookmark = true
                             path.present(
-                                UINavigationController(
+                                NavigationController(
                                     rootViewController: CategorySelectViewController(
                                         manga: manga
                                     )
@@ -655,7 +656,7 @@ struct MangaDetailsHeaderView: View {
             bookmarked = false
         } else {
             if await MangaManager.shouldAskForCategories() { // open category select view
-                let viewController = UINavigationController(rootViewController: CategorySelectViewController(manga: manga))
+                let viewController = NavigationController(rootViewController: CategorySelectViewController(manga: manga))
                 path.present(viewController)
             } else { // add to library
                 bookmarked = true

@@ -195,6 +195,7 @@ struct DictionaryVocabDetailsView: View {
                 await loadSource()
             }
         }
+        .topBarTransparentPlease()
         .introspect(.navigationStack, on: .iOS(.v18, .v26, .v27)) { entity in
             path = NavigationCoordinator(rootViewController: entity)
         }
