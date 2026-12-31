@@ -322,6 +322,54 @@ final class WaterfallDistributionCache {
     private var distributions: [String: [[Int]]] = [:]
     private var signatures: [String: String] = [:]
     private var storedValues: [String: [String: CGFloat]] = [:]
+    private var pinnedColumns: [String: [String: Int]] = [:]
+    private var pinnedSignatures: [String: String] = [:]
+
+    /// Distribute items into columns, pinning each item (by key) to the
+    /// column it first lands in. Later calls — a cover's real aspect
+    /// ratio arriving, another page appending — keep every pinned item
+    /// in its column and only place new items into the currently
+    /// shortest column, so nothing on screen ever swaps places; a
+    /// revised height only shifts items within their own column. The
+    /// signature scopes the pins: when it changes (column count or
+    /// item width), items are redistributed from scratch.
+    func pinnedDistribution(
+        key: String,
+        signature: String,
+        itemKeys: [String],
+        columns: Int,
+        heightForItem: (Int) -> CGFloat
+    ) -> [[Int]] {
+        guard columns > 0 else { return [] }
+        if pinnedSignatures[key] != signature {
+            pinnedColumns[key] = [:]
+            pinnedSignatures[key] = signature
+        }
+        var pins = pinnedColumns[key] ?? [:]
+        if pins.count > 20000 { pins = [:] }
+        var result = [[Int]](repeating: [], count: columns)
+        var heights = [CGFloat](repeating: 0, count: columns)
+        // pinned items first, so new items balance against real totals
+        for (index, itemKey) in itemKeys.enumerated() {
+            guard let column = pins[itemKey], column < columns else { continue }
+            result[column].append(index)
+            heights[column] += heightForItem(index)
+        }
+        for (index, itemKey) in itemKeys.enumerated() where pins[itemKey] == nil {
+            var column = 0
+            for candidate in 1..<columns where heights[candidate] < heights[column] {
+                column = candidate
+            }
+            pins[itemKey] = column
+            result[column].append(index)
+            heights[column] += heightForItem(index)
+        }
+        // pinned items were collected before new ones; restore the
+        // original order inside each column
+        for column in result.indices { result[column].sort() }
+        pinnedColumns[key] = pins
+        return result
+    }
 
     func distribution(key: String, signature: String, compute: () -> [[Int]]) -> [[Int]] {
         if signatures[key] == signature, let cached = distributions[key] {

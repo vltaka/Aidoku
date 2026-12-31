@@ -2,10 +2,14 @@
 //  MangaWaterfallLayout.swift
 //  Aidoku
 //
-//  A masonry (waterfall) collection view layout: items keep the aspect
-//  ratio of their cover image instead of being cropped into a uniform
-//  grid. Frames for every item are computed once per layout pass and
-//  cached, so scrolling performs no per-frame work.
+//  A masonry (waterfall) collection view layout: items keep the real
+//  aspect ratio of their cover, so heights stagger like a waterfall.
+//  Source data carries no cover size, so a cover first lays out at the
+//  default 2:3 and its height is revised once the image loads and the
+//  real ratio is known. Each item is pinned to the column it first
+//  lands in, so that revision only shifts items within their own
+//  column — nothing ever swaps columns or places. Frames are cached
+//  per layout pass, so scrolling performs no per-frame work.
 //
 
 import UIKit
@@ -25,15 +29,10 @@ protocol MangaWaterfallLayoutDelegate: AnyObject {
     ) -> CGFloat
 
     /// A stable identifier for the item, if the data source has one.
-    /// When provided, the layout pins the height it computes for that
-    /// item (per column width) and keeps serving the pin while the
-    /// inputs stay the same, so an unrelated relayout can't move items
-    /// that are already placed. When the inputs genuinely change —
-    /// the cover's real aspect ratio arriving after the first layout
-    /// measured with the default, or the displayed title changing —
-    /// the pin is revised to match, because the cell renders from the
-    /// current inputs and a frozen height leaves its title tucked
-    /// under the next cover or spilling over it.
+    /// When provided, the layout pins the item to the column it first
+    /// lands in (per column count): when the cover's real aspect ratio
+    /// arrives and heights are revised, the item only moves within
+    /// that column, never swaps places with another item.
     func waterfallLayout(
         _ layout: MangaWaterfallLayout,
         itemIdentifierAt indexPath: IndexPath
@@ -41,6 +40,13 @@ protocol MangaWaterfallLayoutDelegate: AnyObject {
 }
 
 extension MangaWaterfallLayoutDelegate {
+    func waterfallLayout(
+        _ layout: MangaWaterfallLayout,
+        aspectRatioForItemAt indexPath: IndexPath
+    ) -> CGFloat {
+        2.0 / 3.0
+    }
+
     func waterfallLayout(
         _ layout: MangaWaterfallLayout,
         textHeightForItemAt indexPath: IndexPath,
@@ -73,12 +79,10 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
     private var headerAttributes: UICollectionViewLayoutAttributes?
     private var contentHeight: CGFloat = 0
 
-    /// Total item heights pinned by item identifier (and column width),
-    /// revised only when the inputs they were computed from change.
-    /// `pinOrder` tracks insertion order so a full cache evicts its
-    /// oldest entries instead of clearing everything at once.
-    private var pinnedHeights: [AnyHashable: CGFloat] = [:]
-    private var pinOrder: [AnyHashable] = []
+    /// Column each item first landed in, keyed by item identifier and
+    /// column count (rotating or changing the column count reassigns).
+    private var pinnedColumns: [AnyHashable: Int] = [:]
+
 
     override var collectionViewContentSize: CGSize {
         CGSize(width: collectionView?.bounds.width ?? 0, height: contentHeight)
@@ -103,7 +107,13 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
         }
         let columns = max(1, unclampedColumns)
         let contentWidth = width - sectionInset.left - sectionInset.right
-        let columnWidth = (contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns)
+        // AENHT's GalleryList floors the card width to a half point, so
+        // every column is the same width and frames land on exact
+        // half-point boundaries instead of accumulating fractions
+        let columnWidth = max(
+            1,
+            floor(((contentWidth - CGFloat(columns - 1) * itemSpacing) / CGFloat(columns)) * 2) / 2
+        )
 
         var columnHeights = [CGFloat](repeating: sectionInset.top, count: columns)
 
@@ -124,40 +134,35 @@ final class MangaWaterfallLayout: UICollectionViewLayout {
             }
             for item in 0..<collectionView.numberOfItems(inSection: section) {
                 let indexPath = IndexPath(item: item, section: section)
-                let pinKey = delegate?.waterfallLayout(self, itemIdentifierAt: indexPath)
-                    .map { AnyHashable("\($0)|\(Int(columnWidth.rounded()))") }
-                let ratio = delegate?.waterfallLayout(self, aspectRatioForItemAt: indexPath) ?? (2.0 / 3.0)
                 let textHeight = delegate?.waterfallLayout(
                     self,
                     textHeightForItemAt: indexPath,
                     width: columnWidth
                 ) ?? 0
-                let computed = columnWidth / min(max(ratio, 0.2), 5) + textHeight
-                let height: CGFloat
-                if let pinKey, let pinned = pinnedHeights[pinKey], abs(pinned - computed) < 1 {
-                    // inputs unchanged: keep the pin, so this relayout
-                    // doesn't move an already-placed item
-                    height = pinned
-                } else {
-                    height = computed
-                    if let pinKey {
-                        if pinnedHeights[pinKey] == nil {
-                            pinOrder.append(pinKey)
-                        }
-                        pinnedHeights[pinKey] = computed
-                        if pinnedHeights.count > 20000 {
-                            let evictCount = min(5000, pinOrder.count)
-                            for key in pinOrder.prefix(evictCount) {
-                                pinnedHeights.removeValue(forKey: key)
-                            }
-                            pinOrder.removeFirst(evictCount)
-                        }
-                    }
-                }
+                // real cover ratio (default 2:3 until the cover loads)
+                // + the full measured title/tag block, rounded up: the
+                // frame always contains the whole title, and the next
+                // item in the column starts below it
+                let ratio = delegate?.waterfallLayout(self, aspectRatioForItemAt: indexPath) ?? (2.0 / 3.0)
+                let height = ceil(columnWidth / min(max(ratio, 0.2), 5) + textHeight)
 
-                var column = 0
-                for index in 1..<columns where columnHeights[index] < columnHeights[column] {
-                    column = index
+                let pinKey = delegate?.waterfallLayout(self, itemIdentifierAt: indexPath)
+                    .map { AnyHashable("\($0)|\(columns)") }
+                let column: Int
+                if let pinKey, let pinned = pinnedColumns[pinKey], pinned < columns {
+                    // already placed once: stay in this column even if
+                    // a revised height would now fit better elsewhere
+                    column = pinned
+                } else {
+                    var shortest = 0
+                    for index in 1..<columns where columnHeights[index] < columnHeights[shortest] {
+                        shortest = index
+                    }
+                    column = shortest
+                    if let pinKey {
+                        if pinnedColumns.count > 20000 { pinnedColumns.removeAll() }
+                        pinnedColumns[pinKey] = column
+                    }
                 }
 
                 let x = sectionInset.left + CGFloat(column) * (columnWidth + itemSpacing)

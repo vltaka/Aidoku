@@ -213,7 +213,7 @@ struct MangaDetailsHeaderView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "character.bubble")
-                            Text(titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key) ? "翻译中…" : "翻译")
+                            Text(titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key) ? "翻译中…" : (titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga) != manga.title ? "已翻译" : "翻译"))
                         }
                         .font(.subheadline)
                         .foregroundStyle(.red)
@@ -269,7 +269,7 @@ struct MangaDetailsHeaderView: View {
             .frame(minHeight: coverWidth * 3 / 2, alignment: .top)
             // cover sits well below the top bar like the reference,
             // with the blurred background filling everything above it
-            .padding(.top, headerWidth < 600 ? 56 : 84)
+            .padding(.top, headerWidth < 600 ? 40 : 60)
             .padding(.bottom, 14)
             .padding(.horizontal, 20)
             .background(heroBackground(coverWidth: coverWidth).allowsHitTesting(false))

@@ -158,40 +158,33 @@ struct HomeGridView: View {
             0,
             (layoutWidth - horizontalPadding * 2 - CGFloat(columnCount - 1) * Self.spacing) / CGFloat(columnCount)
         )
-        // freeze the distribution (and the ratios it assumed) for a given
-        // set of entries, so covers never change places once shown. the
-        // signature covers every entry key plus the exact item width, and
-        // the cache is shared, so a transient state (a refresh passing
-        // through, the view being rebuilt) can never reshuffle items
-        // that are already on screen
-        var signatureHasher = Hasher()
-        for entry in entries { signatureHasher.combine(entry.key) }
-        // the heights depend on the displayed titles, so the signature
-        // keys on those titles themselves: a translation landing
-        // anywhere else (another source, another page) no longer
-        // redistributes this page, while one landing here still does
-        var titlesHasher = Hasher()
-        for entry in entries {
-            titlesHasher.combine(titleStore.displayTitle(sourceKey: source.key, manga: entry))
+        // pin every entry to the column it first lands in, so covers
+        // never change places once shown: when a cover's real aspect
+        // ratio arrives (or another page appends), heights only revise
+        // within a column. pins reset only when the column count or
+        // item width changes
+        var occurrences: [String: Int] = [:]
+        let itemKeys = entries.map { entry in
+            let occurrence = occurrences[entry.key, default: 0]
+            occurrences[entry.key] = occurrence + 1
+            return "\(entry.key)#\(occurrence)"
         }
-        let signature = "\(entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(gridTitleSize)|\(titlesHasher.finalize())|\(signatureHasher.finalize())"
-        let distribution = distributionCache.distribution(key: "home-\(source.key)", signature: signature) {
-            var ratios: [String: CGFloat] = [:]
-            let result = WaterfallDistributor.distribute(count: entries.count, columns: columnCount) { index in
-                let entry = entries[index]
-                let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
-                ratios[entry.key] = ratio
-                return itemWidth / ratio + WaterfallItemMetrics.textHeight(
-                    title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
-                    tags: entry.tags ?? [],
-                    width: itemWidth,
-                    scale: gridTitleSize / 15
-                )
-            }
-            distributionCache.setValues(ratios, for: "home-\(source.key)")
-            return result
+        let signature = "\(columnCount)|\(Int(itemWidth.rounded()))|\(gridTitleSize)"
+        let distribution = distributionCache.pinnedDistribution(
+            key: "home-\(source.key)",
+            signature: signature,
+            itemKeys: itemKeys,
+            columns: columnCount
+        ) { index in
+            let entry = entries[index]
+            let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
+            return itemWidth / min(max(ratio, 0.2), 5) + WaterfallItemMetrics.textHeight(
+                title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
+                tags: entry.tags ?? [],
+                width: itemWidth,
+                scale: gridTitleSize / 15
+            )
         }
-        let frozenRatios = distributionCache.values(for: "home-\(source.key)") ?? [:]
         return VStack(spacing: Self.spacing) {
             HStack(alignment: .top, spacing: Self.spacing) {
                 ForEach(distribution.indices, id: \.self) { column in
@@ -200,7 +193,7 @@ struct HomeGridView: View {
                             mangaWaterfallItem(
                                 entry: entries[index],
                                 itemWidth: itemWidth,
-                                aspectRatio: frozenRatios[entries[index].key] ?? (2.0 / 3.0)
+                                aspectRatio: CoverAspectCache.shared.aspectRatio(for: entries[index].cover) ?? (2.0 / 3.0)
                             )
                         }
                     }
@@ -265,7 +258,7 @@ struct HomeGridView: View {
                 Button {
                     Task {
                         if await MangaManager.shouldAskForCategories() {
-                            let viewController = UINavigationController(rootViewController: CategorySelectViewController(manga: entry))
+                            let viewController = NavigationController(rootViewController: CategorySelectViewController(manga: entry))
                             path.present(viewController)
                         } else {
                             bookmarkedItems.insert(entry.key)
@@ -339,7 +332,7 @@ struct HomeGridView: View {
                     Task {
                         if await MangaManager.shouldAskForCategories() {
                             // open category select view
-                            let viewController = UINavigationController(rootViewController: CategorySelectViewController(manga: entry))
+                            let viewController = NavigationController(rootViewController: CategorySelectViewController(manga: entry))
                             path.present(viewController)
                         } else {
                             // add to library

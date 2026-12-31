@@ -16,13 +16,15 @@ class MangaCollectionViewController: BaseCollectionViewController {
 
     /// Coalesce cover aspect ratio updates into a single waterfall relayout,
     /// so a page of covers loading at once doesn't cause repeated layout passes.
+    /// The layout pins each item to its column, so the relayout only
+    /// revises heights within a column — items never swap places.
     func scheduleWaterfallRelayout() {
         guard collectionView.collectionViewLayout is MangaWaterfallLayout else { return }
         waterfallRelayoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.collectionView.collectionViewLayout is MangaWaterfallLayout else { return }
             if self.collectionView.isDragging || self.collectionView.isDecelerating {
-                // don't reshuffle cells mid-scroll; retry once scrolling settles
+                // don't shift cells mid-scroll; retry once scrolling settles
                 self.scheduleWaterfallRelayout()
                 return
             }
@@ -147,6 +149,7 @@ class MangaCollectionViewController: BaseCollectionViewController {
                 }
             }
         }
+
         addObserver(forName: CoverAspectCache.didUpdateNotification) { [weak self] _ in
             Task { @MainActor in
                 self?.scheduleWaterfallRelayout()
@@ -514,7 +517,7 @@ extension MangaCollectionViewController {
                     Task {
                         if await MangaManager.shouldAskForCategories() {
                             // open category select view
-                            let viewController = UINavigationController(rootViewController: CategorySelectViewController(manga: entry))
+                            let viewController = NavigationController(rootViewController: CategorySelectViewController(manga: entry))
                             self.present(viewController, animated: true)
                         } else {
                             // add bookmark icon

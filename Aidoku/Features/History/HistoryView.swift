@@ -358,45 +358,40 @@ struct HistoryView: View {
         itemWidth: CGFloat
     ) -> (distribution: [[Int]], ratios: [String: CGFloat]) {
         let cacheKey = "history-\(section.daysAgo)"
-        var signatureHasher = Hasher()
-        for entry in section.entries {
-            signatureHasher.combine(entry.chapterId.mangaIdentifier.mangaKey)
+        // pin every entry to the column it first lands in (occurrence
+        // suffix: one manga can appear several times in a section), so
+        // a cover's real ratio arriving only revises heights within
+        // its column and nothing swaps places
+        var occurrences: [String: Int] = [:]
+        let itemKeys = section.entries.map { entry in
+            let mangaKey = entry.chapterId.mangaIdentifier.mangaKey
+            let occurrence = occurrences[mangaKey, default: 0]
+            occurrences[mangaKey] = occurrence + 1
+            return "\(mangaKey)#\(occurrence)"
         }
-        // the heights depend on the displayed titles, so the
-        // signature keys on those titles themselves: a translation
-        // landing anywhere else no longer redistributes this page
-        var titlesHasher = Hasher()
-        for entry in section.entries {
+        let signature = "\(columnCount)|\(Int(itemWidth.rounded()))"
+        var ratios: [String: CGFloat] = [:]
+        let distribution = distributionCache.pinnedDistribution(
+            key: cacheKey,
+            signature: signature,
+            itemKeys: itemKeys,
+            columns: columnCount
+        ) { index in
+            let entry = section.entries[index]
             let manga = viewModel.mangaCache[entry.chapterId.mangaIdentifier]
-            titlesHasher.combine(
-                manga.map { titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0) } ?? ""
-            )
+            let ratio = CoverAspectCache.shared.aspectRatio(for: manga?.cover) ?? (2.0 / 3.0)
+            ratios[entry.chapterId.mangaIdentifier.mangaKey] = ratio
+            return itemWidth / min(max(ratio, 0.2), 5)
+                + WaterfallItemMetrics.textHeight(
+                    title: manga.map {
+                        titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0)
+                    } ?? "",
+                    tags: manga?.tags ?? [],
+                    width: itemWidth
+                )
+                + 20 // chapter/progress subtitle line
         }
-        let signature = "\(section.entries.count)|\(columnCount)|\(Int(itemWidth.rounded()))|\(titlesHasher.finalize())|\(signatureHasher.finalize())"
-        let distribution = distributionCache.distribution(key: cacheKey, signature: signature) {
-            var ratios: [String: CGFloat] = [:]
-            let result = WaterfallDistributor.distribute(
-                count: section.entries.count,
-                columns: columnCount
-            ) { index in
-                let entry = section.entries[index]
-                let manga = viewModel.mangaCache[entry.chapterId.mangaIdentifier]
-                let ratio = CoverAspectCache.shared.aspectRatio(for: manga?.cover) ?? (2.0 / 3.0)
-                ratios[entry.chapterId.mangaIdentifier.mangaKey] = ratio
-                return itemWidth / ratio
-                    + WaterfallItemMetrics.textHeight(
-                        title: manga.map {
-                            titleStore.displayTitle(sourceKey: entry.chapterId.sourceKey, manga: $0)
-                        } ?? "",
-                        tags: manga?.tags ?? [],
-                        width: itemWidth
-                    )
-                    + 20 // chapter/progress subtitle line
-            }
-            distributionCache.setValues(ratios, for: cacheKey)
-            return result
-        }
-        return (distribution, distributionCache.values(for: cacheKey) ?? [:])
+        return (distribution, ratios)
     }
 
     // grid (mode 1) and waterfall (mode 2) rendering of the history entries,

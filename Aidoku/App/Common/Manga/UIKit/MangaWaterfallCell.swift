@@ -245,7 +245,19 @@ class MangaWaterfallCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         let width = contentView.bounds.width
-        let coverHeight = width / min(max(aspectRatio, 0.2), 5)
+        // the cover takes whatever height the layout gave the cell
+        // minus the full measured title/tag block, so the title always
+        // sits complete inside the cell even when this cell was
+        // configured with the default ratio and the layout has since
+        // revised the height to the cover's real ratio
+        let textHeight = WaterfallItemMetrics.textHeight(
+            title: title ?? "",
+            tags: tags,
+            width: width
+        )
+        let coverHeight = contentView.bounds.height > textHeight
+            ? contentView.bounds.height - textHeight
+            : width / min(max(aspectRatio, 0.2), 5)
         coverContainer.frame = CGRect(x: 0, y: 0, width: width, height: coverHeight)
         imageView.frame = coverContainer.bounds
         // the badge width must come from intrinsicContentSize, which is
