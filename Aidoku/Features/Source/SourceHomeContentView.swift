@@ -6,6 +6,7 @@
 //
 
 import AidokuRunner
+import Nuke
 import SwiftUI
 
 struct SourceHomeContentView: View {
@@ -669,6 +670,20 @@ extension SourceHomeContentView {
         guard !items.isEmpty else { return }
         let source = source
         carouselDetailTask = Task {
+            // covers first, details after: building a cover
+            // request goes through the source's image-request
+            // hook, which shares the source runner's serial
+            // queue with the detail fetches below. When the
+            // backfill ran first, the 8 detail fetches occupied
+            // that queue and the carousel covers' requests were
+            // never built — white placeholders until entering a
+            // detail page cancelled the backfill and freed the
+            // queue, at which point every cover appeared at
+            // once (glak's recording). Prefetching here also
+            // means the cover views find the request and image
+            // already cached instead of relying on their own
+            // onAppear to start the load.
+            await Self.prefetchCarouselCovers(source: source, items: items)
             for item in items {
                 if Task.isCancelled { return }
                 guard let fetched = try? await source.getMangaUpdate(
@@ -690,6 +705,78 @@ extension SourceHomeContentView {
                 }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     carouselItems[index] = merged
+                }
+            }
+        }
+    }
+
+    /// Builds each carousel cover's image request (through the
+    /// source, exactly as SourceImageView would) and loads the
+    /// image into the shared caches, so all 8 covers are
+    /// requested on entry whether or not their views' onAppear
+    /// ever fires. Requests are built one at a time (the source
+    /// runner serializes them anyway); the downloads then run
+    /// through the pipeline. Failures are ignored here — the
+    /// cover view's own retry and the swap-on-failure path
+    /// still handle a definitively bad cover.
+    private static func prefetchCarouselCovers(
+        source: AidokuRunner.Source,
+        items: [AidokuRunner.Manga]
+    ) async {
+        var pending: [(cover: String, request: ImageRequest)] = []
+        for item in items {
+            if Task.isCancelled { return }
+            guard let cover = item.cover, !cover.isEmpty,
+                  let url = URL(string: cover)
+            else { continue }
+            // already in the memory cache the cover view reads:
+            // nothing to request
+            if CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) != nil {
+                continue
+            }
+            let urlRequest: URLRequest
+            if let fileUrl = url.toAidokuFileUrl() {
+                urlRequest = URLRequest(url: fileUrl)
+            } else if url.isFileURL {
+                urlRequest = URLRequest(url: url)
+            } else {
+                urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
+            }
+            if Task.isCancelled { return }
+            // hand the built request to the cover views through
+            // the shared cache, so they don't have to build it
+            // again through the source queue
+            CoverRequestCache.shared.store(
+                ImageRequest(
+                    urlRequest: urlRequest,
+                    userInfo: [.processesKey: source.features.processesCovers]
+                ),
+                sourceKey: source.key,
+                url: cover
+            )
+            var processors: [ImageProcessing] = [DownsampleProcessor(width: 500)]
+            if source.features.processesCovers {
+                processors.append(CoverInterceptorProcessor(source: source))
+            }
+            pending.append((cover, ImageRequest(
+                urlRequest: urlRequest,
+                processors: processors,
+                userInfo: [.processesKey: source.features.processesCovers]
+            )))
+        }
+        // downloads concurrently; only the request building
+        // above had to go through the source queue
+        await withTaskGroup(of: Void.self) { group in
+            for (cover, request) in pending {
+                group.addTask {
+                    guard let image = try? await ImagePipeline.shared.image(for: request)
+                    else { return }
+                    CoverImageMemoryCache.shared.store(
+                        image,
+                        for: cover,
+                        downsampleWidth: 500
+                    )
+                    CoverAspectCache.shared.record(url: cover, size: image.size)
                 }
             }
         }
