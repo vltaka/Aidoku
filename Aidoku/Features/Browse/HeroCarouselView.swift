@@ -438,7 +438,7 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         scrollView.alwaysBounceHorizontal = false
         // vertical page scroll stays with the page: lock to
         // the axis the drag starts on
-        scrollView.directionalLockEnabled = true
+        scrollView.isDirectionalLockEnabled = true
         scrollView.delaysContentTouches = false
         scrollView.delegate = context.coordinator
         let tap = UITapGestureRecognizer(
