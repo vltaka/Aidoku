@@ -125,8 +125,6 @@ struct MangaDetailsHeaderView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-
                     Button {
                         coverPressed = true
                     } label: {
@@ -155,10 +153,9 @@ struct MangaDetailsHeaderView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     // stretched to the cover's full height (glak):
-                    // the title starts flush with the cover's top,
-                    // the author sits right under it, and the spacer
-                    // pins the buttons flush with the cover's bottom
-                    // — the block never sticks out past the cover
+                    // title flush with the cover's top, subtitle right
+                    // under it, then the spacer pushes the translate
+                    // entry and author to the cover's bottom edge
                     Button {
                         onTitlePressed?()
                     } label: {
@@ -173,6 +170,41 @@ struct MangaDetailsHeaderView: View {
                     }
                     .buttonStyle(.borderless)
                     .padding(.bottom, 4)
+
+                    // original title as the grey subtitle under the
+                    // (possibly translated) title, like the reference
+                    let displayTitle = titleStore.displayTitle(sourceKey: manga.sourceKey, manga: manga)
+                    if displayTitle != manga.title {
+                        Text(manga.title)
+                            .lineLimit(2)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .padding(.bottom, 4)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    // translate entry pinned with the author at the
+                    // cover's bottom edge, red (glak); same toggle as
+                    // the old A文 badge
+                    Button {
+                        TitleTranslator.toggle(
+                            sourceKey: manga.sourceKey,
+                            mangaKey: manga.key,
+                            originalTitle: manga.title
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "character.bubble")
+                            Text(titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key) ? "翻译中…" : "翻译")
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key))
 
                     if let authors = manga.authors, !authors.isEmpty {
                         // the first author is shown translated when a
@@ -192,7 +224,7 @@ struct MangaDetailsHeaderView: View {
                             name: authors.first ?? ""
                         )
                         .fixedSize()
-                        .padding(.bottom, 6)
+                        .padding(.top, 4)
                         .transition(.opacity)
 
                         if let source, source.supportsAuthorSearch {
@@ -214,18 +246,16 @@ struct MangaDetailsHeaderView: View {
                             label
                         }
                     }
-
-                    labelsView
-
-                    Spacer(minLength: 0)
-
-                    buttonsView
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(height: Self.coverWidth * 3 / 2)
-            .padding(.bottom, 14)
+            .padding(.vertical, 14)
             .padding(.horizontal, 20)
+            .background(heroBackground)
+            .padding(.bottom, 14)
+
+            dataRow
 
             if let description = manga.description, !description.isEmpty {
                 ExpandableTextView(text: description, expanded: $descriptionExpanded)
@@ -237,23 +267,32 @@ struct MangaDetailsHeaderView: View {
 
             tagsView
 
-            // read button
-            Button {
-                onReadButtonPressed?()
-            } label: {
-                Text(readButtonText)
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
+            // read button row: read fills the row, bookmark and
+            // browser sit beside it as circles; download stays in
+            // the top-right menu (glak)
+            HStack(spacing: 10) {
+                Button {
+                    onReadButtonPressed?()
+                } label: {
+                    Text(readButtonText)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 14, weight: .medium))
+                .padding(11)
+                .foregroundStyle(.white)
+                .background(Color.accentColor)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .allowsHitTesting(!readButtonDisabled)
+
+                bookmarkButton
+                safariButton
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 14, weight: .medium))
-            .padding(11)
-            .foregroundStyle(.white)
-            .background(Color.accentColor)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.bottom, 20)
+            .padding(.bottom, 12)
             .padding(.horizontal, 20)
-            .allowsHitTesting(!readButtonDisabled)
+
+            secondaryButtonsView
 
             // hide the chapter list header if there are no chapters and the other downloads header is shown
             if !(manga.chapters ?? chapters).isEmpty || !hasOtherDownloads {
@@ -281,7 +320,6 @@ struct MangaDetailsHeaderView: View {
         .animation(.default, value: descriptionExpanded)
         .foregroundStyle(.primary)
         .textCase(.none)
-        .padding(.top, 10)
         .onChange(of: manga) { _ in
             animationTrigger.toggle()
         }
@@ -307,6 +345,71 @@ struct MangaDetailsHeaderView: View {
             updateReadButtonText()
             hasAvailableTrackers = await TrackerManager.shared.hasAvailableTrackers(mangaId: manga.identifier)
         }
+    }
+
+    // blurred cover behind the hero block, fading into the page
+    // background at the bottom so text stays readable (glak)
+    var heroBackground: some View {
+        ZStack {
+            MangaCoverView(
+                source: source,
+                coverImage: displayedCover,
+                width: 1200,
+                height: Self.coverWidth * 3 / 2 + 28,
+                downsampleWidth: 200
+            )
+            .blur(radius: 40)
+            .clipped()
+            LinearGradient(
+                colors: [
+                    Color(UIColor.systemBackground).opacity(0.35),
+                    Color(UIColor.systemBackground).opacity(0.92)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .clipped()
+    }
+
+    // only facts the source actually gave us; nothing invented
+    @ContentBuilder
+    var dataRow: some View {
+        let items = dataItems
+        if !items.isEmpty {
+            TagFlowView(spacing: 16) {
+                ForEach(items, id: \.label) { item in
+                    HStack(spacing: 4) {
+                        Text(item.label)
+                            .foregroundStyle(.secondary)
+                        Text(item.value)
+                            .foregroundStyle(.primary)
+                    }
+                    .font(.system(size: 13))
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private var dataItems: [(label: String, value: String)] {
+        var items: [(String, String)] = []
+        if manga.status != .unknown {
+            items.append(("状态", manga.status.title))
+        }
+        if manga.contentRating != .unknown && manga.contentRating != .safe {
+            items.append(("分级", manga.contentRating.title))
+        }
+        let count = (manga.chapters ?? chapters).count
+        if count > 0 {
+            items.append(("章节", "\(count)"))
+        }
+        if let source {
+            items.append(("来源", source.name))
+        }
+        return items
     }
 
     @ContentBuilder
@@ -337,8 +440,7 @@ struct MangaDetailsHeaderView: View {
         }
     }
 
-    var buttonsView: some View {
-        HStack(spacing: 8) {
+    var bookmarkButton: some View {
             Button {
                 // long holding also triggers a press on release, so cancel that
                 if longHeldBookmark {
@@ -356,7 +458,7 @@ struct MangaDetailsHeaderView: View {
             } label: {
                 Image(systemName: "bookmark.fill")
             }
-            .buttonStyle(MangaActionButtonStyle(selected: bookmarked))
+            .buttonStyle(MangaCircleButtonStyle(selected: bookmarked))
             .simultaneousGesture(
                 // on long hold, show category select
                 LongPressGesture()
@@ -385,7 +487,45 @@ struct MangaDetailsHeaderView: View {
                 Text(NSLocalizedString("REMOVE_FROM_LIBRARY_CONFIRM_TEXT"))
             }
 
-            if hasAvailableTrackers {
+    }
+
+    // browser circle beside the read button; long press copies
+    // the link (glak)
+    @ContentBuilder
+    var safariButton: some View {
+        if let url = manga.url {
+            Button {
+                guard url.scheme == "http" || url.scheme == "https" else { return }
+                path.present(SFSafariViewController(url: url))
+            } label: {
+                Image(systemName: "safari")
+            }
+            .buttonStyle(MangaCircleButtonStyle())
+            .transition(.opacity)
+            .simultaneousGesture(
+                LongPressGesture()
+                    .onEnded { finished in
+                        if finished {
+                            UIPasteboard.general.string = url.absoluteString
+                            longHeldSafari = true
+                        }
+                    }
+            )
+            .alert(
+                NSLocalizedString("LINK_COPIED"),
+                isPresented: $longHeldSafari
+            ) {
+                Button(NSLocalizedString("OK"), role: .cancel) {}
+            } message: {
+                Text(NSLocalizedString("LINK_COPIED_TEXT"))
+            }
+        }
+    }
+
+    @ContentBuilder
+    var secondaryButtonsView: some View {
+        if hasAvailableTrackers {
+            HStack(spacing: 8) {
                 Button {
                     onTrackerButtonPressed?()
                 } label: {
@@ -393,54 +533,15 @@ struct MangaDetailsHeaderView: View {
                 }
                 .buttonStyle(MangaActionButtonStyle(selected: isTracking))
             }
-
-            if let url = manga.url {
-                Button {
-                    guard url.scheme == "http" || url.scheme == "https" else { return }
-                    path.present(SFSafariViewController(url: url))
-                } label: {
-                    Image(systemName: "safari")
-                }
-                .buttonStyle(MangaActionButtonStyle())
-                .transition(.opacity)
-                .simultaneousGesture(
-                    LongPressGesture()
-                        .onEnded { finished in
-                            if finished {
-                                UIPasteboard.general.string = url.absoluteString
-                                longHeldSafari = true
-                            }
-                        }
-                )
-                .alert(
-                    NSLocalizedString("LINK_COPIED"),
-                    isPresented: $longHeldSafari
-                ) {
-                    Button(NSLocalizedString("OK"), role: .cancel) {}
-                } message: {
-                    Text(NSLocalizedString("LINK_COPIED_TEXT"))
-                }
-            }
-
-            // the translate button sits in the action row, right
-            // beside the browser button (glak)
-            TitleTranslateButton(
-                sourceKey: manga.sourceKey,
-                mangaKey: manga.key,
-                originalTitle: manga.title,
-                translated: titleStore.isTranslated(sourceKey: manga.sourceKey, mangaKey: manga.key),
-                busy: titleStore.isTranslating(sourceKey: manga.sourceKey, mangaKey: manga.key),
-                hidesWhenAutoTranslating: false
-            )
-            .equatable()
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
         }
     }
 
     @ContentBuilder
     var tagsView: some View {
         if let tags = manga.tags, !tags.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+            TagFlowView(spacing: 8) {
                     ForEach(manga.tags ?? [], id: \.self) { tag in
                         // shown translated when a name translation is
                         // stored; the long-press menu (favorite /
@@ -469,9 +570,8 @@ struct MangaDetailsHeaderView: View {
                             label
                         }
                     }
-                }
-                .padding(.horizontal, 20)
             }
+            .padding(.horizontal, 20)
             .padding(.bottom, 16)
         }
     }
@@ -639,7 +739,7 @@ private struct NameMenuLabel: UIViewRepresentable {
 
     private func apply(to label: MenuLabel) {
         label.text = text
-        label.textColor = .secondaryLabel
+        label.textColor = style == .author ? .systemRed : .secondaryLabel
         switch style {
             case .author:
                 label.font = .preferredFont(forTextStyle: .callout)
@@ -819,6 +919,76 @@ private struct MangaActionButtonStyle: ButtonStyle {
             .frame(width: 40, height: 32)
             .background(selected ? Color.accentColor : Color(UIColor.secondarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
+private struct MangaCircleButtonStyle: ButtonStyle {
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(selected ? Color.white : Color.accentColor)
+            .opacity(configuration.isPressed ? 0.4 : 1)
+            .font(.system(size: 16, weight: .semibold))
+            .frame(width: 40, height: 40)
+            .background(selected ? Color.accentColor : Color(UIColor.secondarySystemFill))
+            .clipShape(Circle())
+    }
+}
+
+/// Wrapping row for tags: chips flow onto the next line instead of
+/// one long horizontal scroll (glak). Falls back to a plain row on
+/// systems without the Layout protocol.
+private struct TagFlowView<Content: View>: View {
+    var spacing: CGFloat = 8
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            FlowLayout(spacing: spacing) { content }
+        } else {
+            HStack(spacing: spacing) { content }
+        }
+    }
+}
+
+@available(iOS 16.0, *)
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth == .infinity ? x : maxWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 

@@ -46,20 +46,18 @@ struct ChapterTableCell: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 8 / 3) {
-                let title = chapter.formattedTitle(forceMode: displayMode)
-                Text(title)
-                    .foregroundStyle(locked || read ? .secondary : .primary)
-                    .font(.system(size: 16))
+            // name left, date/info right on one line (glak)
+            Text(chapter.formattedTitle(forceMode: displayMode))
+                .foregroundStyle(locked || read ? .secondary : .primary)
+                .font(.system(size: 16))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if let subtitle = chapter.formattedSubtitle(page: page, sourceKey: sourceKey) {
+                Text(subtitle)
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 14))
                     .lineLimit(1)
-                if let subtitle = chapter.formattedSubtitle(page: page, sourceKey: sourceKey) {
-                    Text(subtitle)
-                        .foregroundStyle(.secondary)
-                        .font(.system(size: 14))
-                        .lineLimit(1)
-                }
             }
-            Spacer(minLength: 0)
             if downloaded {
                 Image(systemName: "arrow.down.circle.fill")
                     .imageScale(.small)

@@ -74,9 +74,13 @@ struct MangaView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 } else {
-                    ForEach(viewModel.chapters.indices, id: \.self) { index in
-                        let chapter = viewModel.chapters[index]
-                        viewForChapter(chapter, index: index)
+                    if viewModel.chapters.count > 24 && editMode == .inactive {
+                        chapterGrid
+                    } else {
+                        ForEach(viewModel.chapters.indices, id: \.self) { index in
+                            let chapter = viewModel.chapters[index]
+                            viewForChapter(chapter, index: index)
+                        }
                     }
 
                     // hide the separator if there are no chapters, or all the chapters are filtered and the other section is shown
@@ -394,6 +398,88 @@ extension MangaView {
         .id(chapter.key)
         .tag(chapter.key, selectable: !locked)
         .matchedTransitionSourcePlease(id: chapter, in: transitionNamespace)
+    }
+
+    // many chapters: compact grid instead of a long list (glak).
+    // editing falls back to the list above so selection keeps working.
+    var chapterGrid: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 150), spacing: 10)],
+            spacing: 10
+        ) {
+            ForEach(viewModel.chapters.indices, id: \.self) { index in
+                let chapter = viewModel.chapters[index]
+                chapterGridCell(chapter, index: index)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .listRowInsets(.zero)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    @ContentBuilder
+    func chapterGridCell(_ chapter: AidokuRunner.Chapter, index: Int) -> some View {
+        let last = viewModel.chapterSortAscending
+            ? index == 0
+            : index == viewModel.chapters.count - 1
+        let downloadStatus = viewModel.downloadStatus[chapter.key, default: .none]
+        let downloaded = downloadStatus == .finished
+        let locked = chapter.locked && !downloaded
+        let read = viewModel.readingHistory[chapter.key]?.page == -1
+        Button {
+            openChapter = chapter
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text(chapter.formattedTitle(forceMode: viewModel.chapterTitleDisplayMode))
+                        .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if downloaded {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .imageScale(.small)
+                            .foregroundStyle(.tertiary)
+                    } else if locked {
+                        Image(systemName: "lock.fill")
+                            .imageScale(.small)
+                    }
+                }
+                if let subtitle = chapter.formattedSubtitle(
+                    page: viewModel.readingHistory[chapter.key]?.page,
+                    sourceKey: viewModel.manga.sourceKey
+                ) {
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(read || locked ? .secondary : .primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(UIColor.secondarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(locked)
+        .opacity(locked ? 0.5 : 1)
+        .id(chapter.key)
+        .matchedTransitionSourcePlease(id: chapter, in: transitionNamespace)
+        .contextMenu {
+            if !locked {
+                contextMenu(
+                    chapter: chapter,
+                    downloadStatus: downloadStatus,
+                    index: index,
+                    last: last,
+                    secondSection: false
+                )
+            }
+        }
     }
 
     @ContentBuilder
