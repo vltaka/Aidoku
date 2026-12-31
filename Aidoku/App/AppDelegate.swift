@@ -641,14 +641,18 @@ extension AppDelegate {
                     )
                 }
             }
-        } else if
-            SourceManager.shared.store.localSourceInstalled
-                && LocalFileManager.allowedFileExtensions.contains(url.pathExtension.lowercased())
-        {
-            Task {
+        } else if LocalFileManager.allowedFileExtensions.contains(url.pathExtension.lowercased()) {
+            // external open (Files / share sheet "open in Aidoku")
+            // for cbz/zip: import into local files. Not gated on
+            // localSourceInstalled — on a cold launch the source
+            // store may not be loaded yet when the url arrives,
+            // which silently dropped the file; the import view
+            // works regardless and the local source scans the
+            // imported file when it's opened
+            Task { @MainActor in
                 let fileInfo = await LocalFileManager.shared.loadImportFileInfo(url: url)
                 if let fileInfo {
-                    navigationController?.present(
+                    (topViewController ?? navigationController)?.present(
                         UIHostingController(rootView: LocalFileImportView(fileInfo: fileInfo)),
                         animated: true
                     )

@@ -725,7 +725,7 @@ class TabBarController: UITabBarController {
             // never leaving. New layout keeps the plain tab bar
             // mode (hidden behind our capsule anyway)
             if UIDevice.current.userInterfaceIdiom == .pad {
-                tabBarControllerMode = newLayout ? .tabBar : .tabSidebar
+                mode = newLayout ? .tabBar : .tabSidebar
             }
             isTabBarHidden = newLayout
         } else {

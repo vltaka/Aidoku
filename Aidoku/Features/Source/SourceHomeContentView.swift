@@ -399,7 +399,13 @@ extension SourceHomeContentView {
         if !initial {
             // don't fail the entire home screen if listings fail to load
             if let newListings = try? await source.getListings() {
-                listings = newListings
+                // browse-home synthesizes a listing for the
+                // local-files source (it has none of its own);
+                // a reload after importing must not wipe it back
+                // to the blank page
+                if !(showsCarousel && newListings.isEmpty && source.key == LocalSourceRunner.sourceKey) {
+                    listings = newListings
+                }
             }
             guard !Task.isCancelled else { return }
         }

@@ -67,6 +67,12 @@ class NewSourceViewController: UIViewController {
     func selectListing(_ selection: Int) {
         headerListingSelection = selection
     }
+
+    // browse-home top bar's import button (local-files source);
+    // same sheet the old layout's navbar plus opens
+    func presentLocalImport() {
+        importing = true
+    }
     private var importing: Bool = false {
         didSet {
             importHostingController.rootView = importFileView
@@ -274,7 +280,14 @@ class NewSourceViewController: UIViewController {
             // view, which browse mode doesn't show, so load them here
             Task { @MainActor in
                 if let newListings = try? await source.getListings() {
-                    listings = newListings
+                    // the local-files source has no home and no
+                    // listings, so the browse home rendered blank;
+                    // give it one synthetic listing (its runner
+                    // returns the imported series for any listing)
+                    // so imported files show as a grid
+                    listings = newListings.isEmpty && source.id == LocalSourceRunner.sourceKey
+                        ? [AidokuRunner.Listing(id: LocalSourceRunner.sourceKey, name: source.name)]
+                        : newListings
                 }
             }
         } else {

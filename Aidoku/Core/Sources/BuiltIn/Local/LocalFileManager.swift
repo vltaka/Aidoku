@@ -239,8 +239,10 @@ extension LocalFileManager {
 
             // create a temporary url to copy file to
             let tempUrl = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
-            // copy url to temp folder
+            // copy url to temp folder (clear a stale temp copy
+            // first, or re-importing the same file name fails)
             do {
+                try? FileManager.default.removeItem(at: tempUrl)
                 try FileManager.default.copyItem(at: url, to: tempUrl)
             } catch {
                 throw LocalFileManagerError.fileCopyFailed

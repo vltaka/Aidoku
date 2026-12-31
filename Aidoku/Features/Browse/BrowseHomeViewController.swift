@@ -31,6 +31,9 @@ class BrowseHomeViewController: UIViewController {
     private let sourceButton = UIButton(type: .system)
     private let migrateButton = UIButton(type: .system)
     private let addButton = UIButton(type: .system)
+    // local-files source only: import entry (the old layout has
+    // it as a navbar plus; browse-home hides the navbar)
+    private let importButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
     private let listingButton = UIButton(type: .system)
     private let searchPillButton = UIButton(type: .system)
@@ -178,6 +181,10 @@ class BrowseHomeViewController: UIViewController {
         migrateButton.addTarget(self, action: #selector(openMigrateSourcePage), for: .touchUpInside)
         styleCircle(addButton, systemName: "plus")
         addButton.addTarget(self, action: #selector(openAddSourcePage), for: .touchUpInside)
+        styleCircle(importButton, systemName: "square.and.arrow.down")
+        importButton.accessibilityLabel = NSLocalizedString("UPLOAD_FILE")
+        importButton.addTarget(self, action: #selector(openLocalImport), for: .touchUpInside)
+        importButton.isHidden = true
         styleCircle(settingsButton, systemName: "gearshape")
         settingsButton.showsMenuAsPrimaryAction = true
         styleCircle(listingButton, systemName: "list.bullet")
@@ -206,6 +213,7 @@ class BrowseHomeViewController: UIViewController {
         topRow.addArrangedSubview(spacer)
         topRow.addArrangedSubview(migrateButton)
         topRow.addArrangedSubview(addButton)
+        topRow.addArrangedSubview(importButton)
         topRow.addArrangedSubview(settingsButton)
         topRow.addArrangedSubview(listingButton)
         if UIDevice.current.userInterfaceIdiom == .pad {
@@ -465,6 +473,7 @@ class BrowseHomeViewController: UIViewController {
             self.sourceController = nil
         }
         currentSource = source
+        importButton.isHidden = source?.id != LocalSourceRunner.sourceKey
         listings = []
         listingSelection = 0
         // don't keep the previous source's tint/icon while the new
@@ -693,6 +702,10 @@ class BrowseHomeViewController: UIViewController {
         path.rootViewController = hostingController
         hostingController.modalPresentationStyle = .pageSheet
         present(hostingController, animated: true)
+    }
+
+    @objc private func openLocalImport() {
+        sourceController?.presentLocalImport()
     }
 
     @objc private func openAggregateSearch() {
