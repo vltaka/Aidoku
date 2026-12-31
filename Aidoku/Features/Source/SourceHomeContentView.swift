@@ -580,12 +580,13 @@ extension SourceHomeContentView {
 
     // MARK: Hero carousel (new browse home layout)
 
-    /// Picks the carousel pool: prefer a section/listing named like
-    /// 今日热门/今日排行， then any 热门/排行 section, then the first
-    /// section (or, for sources without a home page, the first
-    /// listing's entries). Randomly draws 8 from the first few
-    /// dozen. Re-runs only when the pool actually changes, unless
-    /// forced (pull-to-refresh).
+    /// Picks the carousel pool: sections named like 今日热门/今日排行
+    /// first, then any 热门/排行 section, then the remaining
+    /// sections in home order, filled across sections up to 100
+    /// and de-duplicated (for sources without a home page, the
+    /// first listing's entries). Randomly draws 8 from that pool.
+    /// Re-runs only when the pool actually changes, unless forced
+    /// (pull-to-refresh).
     func updateCarousel(force: Bool = false) {
         guard showsCarousel else { return }
         let pool = carouselPool()
@@ -597,7 +598,7 @@ extension SourceHomeContentView {
         let fingerprint = hasher.finalize()
         guard force || fingerprint != carouselFingerprint else { return }
         carouselFingerprint = fingerprint
-        carouselItems = Array(pool.prefix(40).shuffled().prefix(8))
+        carouselItems = Array(pool.prefix(100).shuffled().prefix(8))
         backfillCarouselDetails(fingerprint: fingerprint)
     }
 
@@ -660,17 +661,34 @@ extension SourceHomeContentView {
         guard !sections.isEmpty else { return [] }
         let todayKeywords = ["今日热门", "今日排行", "今日热", "today"]
         let hotKeywords = ["热门", "排行", "hot", "popular", "ranking", "trending"]
-        if let match = sections.first(where: { section in
-            todayKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
-        }) {
-            return match.manga
+        func tier(of section: (name: String, manga: [AidokuRunner.Manga])) -> Int {
+            if todayKeywords.contains(where: { section.name.localizedCaseInsensitiveContains($0) }) {
+                return 0
+            }
+            if hotKeywords.contains(where: { section.name.localizedCaseInsensitiveContains($0) }) {
+                return 1
+            }
+            return 2
         }
-        if let match = sections.first(where: { section in
-            hotKeywords.contains { section.name.localizedCaseInsensitiveContains($0) }
-        }) {
-            return match.manga
+        // Fill the pool up to 100 across sections, best sections
+        // first (today hot/ranking, then hot/ranking, then the
+        // rest in home order), de-duplicated by manga key, so the
+        // random draw isn't limited to one small section.
+        let ordered = sections.enumerated().sorted { lhs, rhs in
+            let lhsTier = tier(of: lhs.element)
+            let rhsTier = tier(of: rhs.element)
+            if lhsTier != rhsTier { return lhsTier < rhsTier }
+            return lhs.offset < rhs.offset
         }
-        return sections[0].manga
+        var seen: Set<String> = []
+        var pool: [AidokuRunner.Manga] = []
+        for section in ordered {
+            for manga in section.element.manga where seen.insert(manga.key).inserted {
+                pool.append(manga)
+                if pool.count >= 100 { return pool }
+            }
+        }
+        return pool
     }
 
     private static func mangaEntries(of component: HomeComponent) -> [AidokuRunner.Manga] {

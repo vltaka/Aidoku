@@ -32,13 +32,18 @@ struct HeroCarouselView: View {
     // all functions of it, so a small swipe moves everything
     // together instead of dragging then snapping (glak)
     @State private var position: Double = 0
-    // pan state for the UIKit overlay below: SwiftUI
-    // DragGesture + simultaneous + cover taps kept losing
-    // small swipes (light flicks bounced back even with every
-    // threshold at 1pt, glak), so the gesture layer is a
-    // UIPanGestureRecognizer reading translation/velocity
-    // directly in window coordinates
-    @State private var panStartPosition: Double?
+    // gesture layer is a paging UIScrollView (page = one
+    // step): hand-rolled pan judging kept trading one
+    // requirement against another (fast flick one cover /
+    // slow drag continuous / light swipe advances, glak),
+    // while system paging does all three natively. Covers,
+    // tint and title are driven by contentOffset via
+    // `position` below
+    // programmatic scroll commands for the paging overlay
+    // (auto-advance, side-cover tap, item reset); manual
+    // swipes are owned entirely by the UIScrollView
+    @State private var scrollCommand: CarouselPagingOverlay.Command?
+    @State private var scrollCommandID = 0
     @State private var isDragging = false
     // bumped on manual swipe/tap to restart the 5s auto-advance
     // timer from that moment (glak: fixed 5s, manual swipe
@@ -121,19 +126,29 @@ struct HeroCarouselView: View {
                 }
                 .frame(width: width, height: coverHeight)
                 .overlay {
-                    // UIKit pan/tap layer over the covers only
-                    // (title/dots below stay untouched). It owns
-                    // tap dispatch too, since it covers the
-                    // SwiftUI covers: center tap opens detail,
-                    // side tap slides that cover to center
-                    CarouselPanOverlay(
-                        onPan: { event in
-                            handlePan(event, step: step)
+                    // paging scroll layer over the covers only
+                    // (title/dots below stay untouched), one
+                    // page = one step wide, hit area expanded
+                    // to the full width so side covers are
+                    // tappable/draggable too. It owns tap
+                    // dispatch: center tap opens detail, side
+                    // tap slides that cover to center
+                    CarouselPagingOverlay(
+                        step: step,
+                        hitWidth: width,
+                        itemCount: items.count,
+                        command: scrollCommand,
+                        onPosition: { position = $0 },
+                        onDragState: { dragging in
+                            isDragging = dragging
+                            isDraggingBinding?.wrappedValue = dragging
                         },
+                        onManualEnd: { timerResetID += 1 },
                         onTap: { relativeX in
                             handleTap(relativeX: relativeX, step: step, coverWidth: coverWidth)
                         }
                     )
+                    .frame(width: step, height: coverHeight)
                 }
                 if let current = items[safe: clampedIndex] {
                     VStack(spacing: 4) {
@@ -195,9 +210,8 @@ struct HeroCarouselView: View {
                 // or mid-drag
                 guard isVisible, scenePhase == .active,
                       items.count > 1, !isDragging else { continue }
-                withAnimation(.easeInOut(duration: 0.45)) {
-                    position += 1
-                }
+                scrollCommandID += 1
+                scrollCommand = .init(id: scrollCommandID, action: .advance(1))
             }
         }
         .onChange(of: position) { _ in
@@ -205,6 +219,8 @@ struct HeroCarouselView: View {
         }
         .onChange(of: items.map { $0.key }) { _ in
             position = 0
+            scrollCommandID += 1
+            scrollCommand = .init(id: scrollCommandID, action: .reset)
             reportTint()
         }
         .onAppear {
@@ -219,95 +235,9 @@ struct HeroCarouselView: View {
                 isDragging = false
                 isDraggingBinding?.wrappedValue = false
             }
-            panStartPosition = nil
         }
     }
 
-
-    private func handlePan(_ event: CarouselPanOverlay.PanEvent, step: CGFloat) {
-        switch event {
-        case .began:
-            panStartPosition = position
-        case .changed(let translation, _, _):
-            guard let start = panStartPosition, step > 0 else { return }
-            if !isDragging {
-                isDragging = true
-                isDraggingBinding?.wrappedValue = true
-            }
-            // 1:1 finger tracking (frame-measured: the old
-            // 0.55-step gain moved covers ~1.8x the finger).
-            // No visual clamp: the old start ±1 soft clamp
-            // (excess damped x0.12 inside the 500ms flick
-            // window) made a continuous finger-held drag
-            // stall passing the first cover into the second
-            // (glak, 2026-12-31). A light flick only travels
-            // ~25pt against a ~179pt step, so its visual
-            // position never nears ±1 anyway; the one-cover
-            // flick landing is enforced at release below.
-            position = start - Double(translation.x / step)
-        case .ended(let translation, let velocity, let elapsed):
-            isDragging = false
-            isDraggingBinding?.wrappedValue = false
-            // manual swipe: auto-advance re-times 5s from release
-            timerResetID += 1
-            defer {
-                panStartPosition = nil
-            }
-            guard let start = panStartPosition, step > 0 else {
-                settle(to: position.rounded())
-                return
-            }
-            let travel = translation.x
-            // light flick: >=5pt travel or >=50pt/s release
-            // velocity with a clear direction advances exactly
-            // one cover (glak: light swipe must get through)
-            // ...but a finger-held drag that already carried
-            // the carousel past 1.5 covers is a continuous
-            // drag, not a flick, even if released inside
-            // 500ms: locking it to start ±1 would snap it
-            // back. It settles on the nearest cover instead
-            let isFlick = elapsed < 0.5
-                && abs(position - start) < 1.5
-                && (abs(travel) >= 5 || abs(velocity.x) >= 50)
-            let target: Double
-            if isFlick {
-                let direction: Double
-                if abs(travel) >= 5 {
-                    direction = travel < 0 ? 1 : -1
-                } else {
-                    direction = velocity.x < 0 ? 1 : -1
-                }
-                target = start.rounded() + direction
-            } else {
-                // slow drag: continuous multi-cover, settle on
-                // the nearest cover — but a light slow swipe
-                // that moved >=5pt still advances one instead
-                // of bouncing back
-                var nearest = position.rounded()
-                if nearest == start.rounded(), abs(travel) >= 5 {
-                    nearest += travel < 0 ? 1 : -1
-                }
-                target = nearest
-            }
-            settle(to: target)
-        case .cancelled:
-            // system cancellation / vertical pass-through:
-            // settle where we are, release the page scroll,
-            // drop all pan state so the next swipe is clean
-            isDragging = false
-            isDraggingBinding?.wrappedValue = false
-            panStartPosition = nil
-            settle(to: position.rounded())
-        }
-    }
-
-    private func settle(to target: Double) {
-        // one shared settle: ease-out, no overshoot
-        // (measured reference tail ~0.35-0.45s)
-        withAnimation(.easeOut(duration: 0.42)) {
-            position = target
-        }
-    }
 
     private func handleTap(relativeX: CGFloat, step: CGFloat, coverWidth: CGFloat) {
         guard step > 0, items.count > 0 else { return }
@@ -325,7 +255,8 @@ struct HeroCarouselView: View {
             ))
         } else {
             timerResetID += 1
-            settle(to: position.rounded() + Double(delta))
+            scrollCommandID += 1
+            scrollCommand = .init(id: scrollCommandID, action: .advance(delta))
         }
     }
 
@@ -450,169 +381,230 @@ struct HeroCarouselView: View {
 }
 
 
-// MARK: - UIKit pan overlay
+// MARK: - Paging scroll overlay
 
-/// Transparent layer over the carousel covers owning pan and
-/// tap. SwiftUI DragGesture (simultaneous with the page
-/// ScrollView, competing with cover taps) kept dropping
-/// small swipes entirely, so this reads UIPanGestureRecognizer
-/// translation/velocity in window coordinates instead — the
-/// page scrolling under the finger can't pollute them.
-private struct CarouselPanOverlay: UIViewRepresentable {
-    enum PanEvent {
-        case began
-        case changed(translation: CGPoint, velocity: CGPoint, elapsed: TimeInterval)
-        case ended(translation: CGPoint, velocity: CGPoint, elapsed: TimeInterval)
-        case cancelled
+/// Transparent paging UIScrollView over the covers, one page
+/// = one cover step. System paging gives all three feels at
+/// once (glak): a fast flick lands exactly one cover over, a
+/// finger-held slow drag runs continuously through covers
+/// with no stall, and a light flick still advances. The
+/// hand-rolled pan judging before this kept fixing one by
+/// breaking another. contentOffset drives `position`, so
+/// cover scale/tilt/opacity, title and tint all track the
+/// finger frame by frame. Infinite loop: the content is many
+/// copies of the item ring starting in the middle copy, so
+/// neither direction reaches an end in practice; position is
+/// reported modulo the ring.
+private struct CarouselPagingOverlay: UIViewRepresentable {
+    struct Command: Equatable {
+        enum Action: Equatable {
+            case advance(Int)
+            case reset
+        }
+        let id: Int
+        let action: Action
     }
 
-    var onPan: (PanEvent) -> Void
-    // tap x relative to the overlay center
+    var step: CGFloat
+    var hitWidth: CGFloat
+    var itemCount: Int
+    var command: Command?
+    var onPosition: (Double) -> Void
+    var onDragState: (Bool) -> Void
+    var onManualEnd: () -> Void
+    // tap x relative to the carousel center
     var onTap: (CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPan: onPan, onTap: onTap)
+        Coordinator(
+            onPosition: onPosition,
+            onDragState: onDragState,
+            onManualEnd: onManualEnd,
+            onTap: onTap
+        )
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = true
-        let pan = UIPanGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handlePan(_:))
-        )
-        pan.minimumNumberOfTouches = 1
-        pan.maximumNumberOfTouches = 1
-        pan.delegate = context.coordinator
+    func makeUIView(context: Context) -> PagingScrollView {
+        let scrollView = PagingScrollView()
+        scrollView.backgroundColor = .clear
+        scrollView.isPagingEnabled = true
+        // fast deceleration: a flick settles on the next page
+        // with a short ease-out tail instead of gliding
+        // through several (measured reference tail ~0.35s)
+        scrollView.decelerationRate = .fast
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.alwaysBounceHorizontal = false
+        // vertical page scroll stays with the page: lock to
+        // the axis the drag starts on
+        scrollView.directionalLockEnabled = true
+        scrollView.delaysContentTouches = false
+        scrollView.delegate = context.coordinator
         let tap = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.handleTap(_:))
         )
         tap.delegate = context.coordinator
-        view.addGestureRecognizer(pan)
-        view.addGestureRecognizer(tap)
-        context.coordinator.pan = pan
-        context.coordinator.tap = tap
-        return view
+        scrollView.addGestureRecognizer(tap)
+        context.coordinator.scrollView = scrollView
+        return scrollView
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        // closures capture fresh step/coverWidth each render
-        context.coordinator.onPan = onPan
-        context.coordinator.onTap = onTap
+    func updateUIView(_ scrollView: PagingScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onPosition = onPosition
+        coordinator.onDragState = onDragState
+        coordinator.onManualEnd = onManualEnd
+        coordinator.onTap = onTap
+        scrollView.hitWidth = hitWidth
+        coordinator.configure(scrollView, step: step, itemCount: itemCount)
+        if let command, command.id != coordinator.lastCommandID {
+            coordinator.lastCommandID = command.id
+            coordinator.execute(command.action, in: scrollView)
+        }
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        // never leave the page scroll frozen behind us
-        coordinator.restoreScroll()
+    /// Scroll view one page (step) wide whose hit area spans
+    /// the full carousel width, so drags/taps starting on the
+    /// side covers reach it.
+    final class PagingScrollView: UIScrollView {
+        var hitWidth: CGFloat = 0
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            let extra = max(0, (hitWidth - bounds.width) / 2)
+            return bounds.insetBy(dx: -extra, dy: 0).contains(point)
+        }
     }
 
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onPan: (PanEvent) -> Void
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var onPosition: (Double) -> Void
+        var onDragState: (Bool) -> Void
+        var onManualEnd: () -> Void
         var onTap: (CGFloat) -> Void
-        weak var pan: UIPanGestureRecognizer?
-        weak var tap: UITapGestureRecognizer?
+        weak var scrollView: PagingScrollView?
+        var lastCommandID = 0
 
-        private var locked = false
-        private var verticalPassThrough = false
-        private var startTime: Date?
-        private weak var scrollView: UIScrollView?
-        private var startOffset: CGPoint?
-        private var didFreezeScroll = false
+        // copies of the ring in the content; starting in the
+        // middle one leaves ~50 rings each way, unreachable
+        // by dragging or by hours of 5s auto-advance
+        private static let copies = 101
+        private var step: CGFloat = 0
+        private var itemCount = 0
+        private var configured = false
+        private var lastReportedPosition: Double?
 
-        init(onPan: @escaping (PanEvent) -> Void, onTap: @escaping (CGFloat) -> Void) {
-            self.onPan = onPan
+        init(
+            onPosition: @escaping (Double) -> Void,
+            onDragState: @escaping (Bool) -> Void,
+            onManualEnd: @escaping () -> Void,
+            onTap: @escaping (CGFloat) -> Void
+        ) {
+            self.onPosition = onPosition
+            self.onDragState = onDragState
+            self.onManualEnd = onManualEnd
             self.onTap = onTap
         }
 
-        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
-            // window coordinates: immune to the page (and this
-            // overlay) moving under the finger
-            let translation = gesture.translation(in: nil)
-            let velocity = gesture.velocity(in: nil)
-            let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 0
-            switch gesture.state {
-            case .began:
-                locked = false
-                verticalPassThrough = false
-                startTime = Date()
-                scrollView = Self.ancestorScrollView(of: gesture.view)
-                startOffset = scrollView?.contentOffset
-                onPan(.began)
-            case .changed:
-                if !locked, !verticalPassThrough {
-                    if abs(translation.x) > abs(translation.y), abs(translation.x) >= 2 {
-                        // horizontal lock: freeze the page where
-                        // the touch started and kill its pan so
-                        // it can't steal the rest of the drag
-                        locked = true
-                        freezeScroll()
-                    } else if abs(translation.y) > abs(translation.x),
-                              abs(translation.y) >= 6 {
-                        // vertical-dominant: page scrolls as
-                        // usual, carousel stays out of it
-                        verticalPassThrough = true
-                    }
-                }
-                if locked {
-                    onPan(.changed(translation: translation, velocity: velocity, elapsed: elapsed))
-                }
-            case .ended:
-                if locked {
-                    onPan(.ended(translation: translation, velocity: velocity, elapsed: elapsed))
-                } else {
-                    onPan(.cancelled)
-                }
-                finish()
-            case .cancelled, .failed:
-                onPan(.cancelled)
-                finish()
-            default:
-                break
+        private var middlePage: Int {
+            (Self.copies / 2) * itemCount
+        }
+
+        func configure(_ scrollView: PagingScrollView, step: CGFloat, itemCount: Int) {
+            guard step > 0, itemCount > 0 else { return }
+            scrollView.isScrollEnabled = itemCount > 1
+            let sizeChanged = step != self.step || itemCount != self.itemCount
+            guard !configured || sizeChanged else { return }
+            // preserve the current page across resize/rotation
+            let page = configured && self.step > 0
+                ? Int((scrollView.contentOffset.x / self.step).rounded())
+                : middlePageFor(itemCount)
+            self.step = step
+            self.itemCount = itemCount
+            scrollView.contentSize = CGSize(
+                width: step * CGFloat(itemCount * Self.copies),
+                height: scrollView.bounds.height
+            )
+            let target = CGPoint(x: CGFloat(page) * step, y: 0)
+            if scrollView.contentOffset != target {
+                // set without delegate noise: same visual
+                // position, and reporting it mid-update would
+                // write SwiftUI state during a view update
+                let delegate = scrollView.delegate
+                scrollView.delegate = nil
+                scrollView.contentOffset = target
+                scrollView.delegate = delegate
+            }
+            configured = true
+        }
+
+        private func middlePageFor(_ count: Int) -> Int {
+            (Self.copies / 2) * count
+        }
+
+        func execute(_ action: Command.Action, in scrollView: PagingScrollView) {
+            guard configured, step > 0, itemCount > 1 else { return }
+            switch action {
+            case .advance(let delta):
+                let page = Int((scrollView.contentOffset.x / step).rounded()) + delta
+                scrollView.setContentOffset(
+                    CGPoint(x: CGFloat(page) * step, y: 0),
+                    animated: true
+                )
+            case .reset:
+                let delegate = scrollView.delegate
+                scrollView.delegate = nil
+                scrollView.contentOffset = CGPoint(x: CGFloat(middlePage) * step, y: 0)
+                scrollView.delegate = delegate
+                lastReportedPosition = 0
             }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard !locked, let view = gesture.view else { return }
-            let x = gesture.location(in: view).x - view.bounds.width / 2
-            onTap(x)
-        }
-
-        private func finish() {
-            restoreScroll()
-            locked = false
-            verticalPassThrough = false
-            startTime = nil
-            scrollView = nil
-            startOffset = nil
-        }
-
-        private func freezeScroll() {
             guard let scrollView else { return }
-            if let startOffset {
-                scrollView.setContentOffset(startOffset, animated: false)
-            }
-            scrollView.panGestureRecognizer.isEnabled = false
-            didFreezeScroll = true
+            // window coordinates against the scroll view's
+            // own center: contentOffset makes scroll-view
+            // coordinates meaningless for "which cover was
+            // tapped", and the hosting superview is only one
+            // page wide, not the carousel width
+            let center = scrollView.convert(
+                CGPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY),
+                to: nil
+            )
+            onTap(gesture.location(in: nil).x - center.x)
         }
 
-        func restoreScroll() {
-            if didFreezeScroll {
-                scrollView?.panGestureRecognizer.isEnabled = true
-                didFreezeScroll = false
+        // MARK: UIScrollViewDelegate
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard configured, step > 0, itemCount > 0 else { return }
+            let page = Double(scrollView.contentOffset.x / step)
+            let position = page - Double(middlePage)
+            if let last = lastReportedPosition, abs(position - last) < 0.0001 {
+                return
+            }
+            lastReportedPosition = position
+            onPosition(position)
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            onDragState(true)
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            // manual swipe: auto-advance re-times from release
+            onManualEnd()
+            if !decelerate {
+                onDragState(false)
             }
         }
 
-        private static func ancestorScrollView(of view: UIView?) -> UIScrollView? {
-            var current = view?.superview
-            while let candidate = current {
-                if let scrollView = candidate as? UIScrollView {
-                    return scrollView
-                }
-                current = candidate.superview
-            }
-            return nil
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            onDragState(false)
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            onDragState(false)
         }
 
         // MARK: UIGestureRecognizerDelegate
@@ -621,21 +613,9 @@ private struct CarouselPanOverlay: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // track alongside the page ScrollView's pan until
-            // direction is decided; horizontal lock then
-            // disables it. Tap never runs with pan, so a drag
-            // can't also fire a tap on release
-            if otherGestureRecognizer === tap || gestureRecognizer === tap {
-                return false
-            }
-            return otherGestureRecognizer.view is UIScrollView
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if gestureRecognizer === tap {
-                return !locked
-            }
-            return true
+            // tap never runs alongside the scroll pan, so a
+            // drag can't also fire a tap on release
+            false
         }
     }
 }
