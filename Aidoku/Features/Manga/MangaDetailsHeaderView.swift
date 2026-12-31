@@ -580,7 +580,6 @@ struct MangaDetailsHeaderView: View {
     }
 
     @ContentBuilder
-    @ContentBuilder
     var tagChips: some View {
         if let tags = manga.tags {
                     ForEach(Array(NSOrderedSet(array: tags)) as? [String] ?? tags, id: \.self) { tag in
@@ -803,23 +802,6 @@ private struct NameMenuLabel: UIViewRepresentable {
         context.coordinator.sourceKey = sourceKey
         context.coordinator.name = name
         apply(to: uiView)
-    }
-
-    // deterministic size from the text itself, so the flow layout
-    // never measures a half-configured label and reflows the row
-    // when the real intrinsic size lands (glak: tag row jumping)
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MenuLabel, context: Context) -> CGSize? {
-        let font: UIFont = style == .author
-            ? .preferredFont(forTextStyle: .callout)
-            : .preferredFont(forTextStyle: .footnote)
-        let textSize = (text as NSString).size(withAttributes: [.font: font])
-        let horizontalInset: CGFloat = style == .tag ? 12 : 0
-        let verticalInset: CGFloat = style == .tag ? 5 : 0
-        let width = ceil(textSize.width) + horizontalInset * 2
-        return CGSize(
-            width: proposal.width.map { min(width, $0) } ?? width,
-            height: ceil(textSize.height) + verticalInset * 2
-        )
     }
 
     private func apply(to label: MenuLabel) {

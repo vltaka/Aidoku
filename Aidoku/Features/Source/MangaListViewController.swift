@@ -318,7 +318,7 @@ extension MangaListViewController {
             errorView.setError(SourceError.message("请求超时，源可能还在排队"))
             errorView.show()
             Task { [weak self] in
-                guard let result = try? await task.value, let result else { return }
+                guard let result = try? await task.value else { return }
                 guard let self, generation == loadGeneration, entries.isEmpty, inFlightTask != nil else { return }
                 inFlightTask = nil
                 errorView.hide()
