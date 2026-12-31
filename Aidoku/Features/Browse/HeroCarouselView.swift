@@ -78,6 +78,16 @@ struct HeroCarouselView: View {
         return CGFloat(raw)
     }
 
+    // opacity by ring distance: center 1, sides barely dimmed
+    // (0.96 / 0.92 / 0.88), fourth cover fades to 0 by |d| = 4
+    static func coverOpacity(distance: CGFloat) -> CGFloat {
+        let d = abs(distance)
+        if d <= 3 {
+            return 1 - d * 0.04
+        }
+        return max(0, (4 - d)) * 0.88
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
@@ -117,9 +127,12 @@ struct HeroCarouselView: View {
                         )
                         // three covers visible on each side,
                         // heights ~87% / 71% / 56% (measured),
-                        // barely dimmed; the fourth fades out
-                        .opacity(max(0, 1 - abs(distance) * 0.05)
-                            * min(1, max(0, (3.5 - abs(distance)) / 0.5)))
+                        // barely dimmed; only the fourth fades
+                        // out. Visible covers keep a high opacity
+                        // floor: a multiplicative fade here once
+                        // left the center/right covers washed
+                        // white against the page background
+                        .opacity(Self.coverOpacity(distance: distance))
                         .offset(x: distance * step)
                         .zIndex(-abs(Double(distance)))
                     }
@@ -579,7 +592,20 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard configured, step > 0, itemCount > 0 else { return }
             let page = Double(scrollView.contentOffset.x / step)
-            let position = page - Double(middlePage)
+            // report position normalized into the ring [0, count):
+            // the raw page sits ~50 rings out, and if itemCount
+            // changed since configure, middlePage no longer
+            // matches the offset's ring, so an unnormalized
+            // position fed distance/opacity/title math a value
+            // far outside the item range. Wrapped distance,
+            // title fade and tint are all modulo-based, so the
+            // wrap discontinuity is invisible.
+            let count = Double(itemCount)
+            var position = (page - Double(middlePage))
+                .truncatingRemainder(dividingBy: count)
+            if position < 0 {
+                position += count
+            }
             if let last = lastReportedPosition, abs(position - last) < 0.0001 {
                 return
             }

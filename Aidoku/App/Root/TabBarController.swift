@@ -716,6 +716,17 @@ class TabBarController: UITabBarController {
                     tabs = fixedTabs + [searchTab]
                 }
             }
+            // old layout: system bar back where the system puts
+            // it (top floating bar on iPad, bottom on iPhone).
+            // Without pinning the mode, restoring the search tab
+            // (6 tabs total) left the system bar as a bottom-left
+            // capsule with a detached search button on iPad —
+            // glak read it as our capsule + aggregate button
+            // never leaving. New layout keeps the plain tab bar
+            // mode (hidden behind our capsule anyway)
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                tabBarControllerMode = newLayout ? .tabBar : .tabSidebar
+            }
             isTabBarHidden = newLayout
         } else {
             tabBar.isHidden = newLayout
@@ -851,7 +862,38 @@ extension TabBarController {
         // hides only for the browse in-page search overlay and
         // while a navigation toolbar is up (editing), mirroring
         // when those pages hid the system bar.
-        guard AppSettings.appearance.browseHomeLayoutEnabled else { return }
+        guard AppSettings.appearance.browseHomeLayoutEnabled else {
+            // old layout, enforced on every layout pass (the
+            // setting notification is debounced 500ms and a
+            // missed/racing apply left the capsule up over the
+            // old source list): no self-drawn capsule, system
+            // bar visible, search tab present. The aggregate
+            // button lives in BrowseHomeViewController, whose
+            // root applyBrowseLayout swaps out in old layout
+            if tabCapsule != nil {
+                tabCapsule?.removeFromSuperview()
+                tabCapsule = nil
+                tabCapsuleButtons = []
+                tabCapsuleButtonWidthConstraints = []
+                tabCapsuleIndicator = nil
+                tabCapsuleIndicatorPlaced = false
+                browseBadgeLabel = nil
+            }
+            if #available(iOS 18.0, *) {
+                if isTabBarHidden {
+                    isTabBarHidden = false
+                }
+                if #available(iOS 26.0, *),
+                   let searchTab = searchTabObject as? UITab,
+                   let fixedTabs = fixedTabObjects as? [UITab],
+                   !tabs.contains(where: { $0 === searchTab }) {
+                    tabs = fixedTabs + [searchTab]
+                }
+            } else if tabBar.isHidden {
+                tabBar.isHidden = false
+            }
+            return
+        }
         if #available(iOS 18.0, *) {
             if !isTabBarHidden {
                 isTabBarHidden = true

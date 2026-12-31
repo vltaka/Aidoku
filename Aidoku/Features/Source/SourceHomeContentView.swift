@@ -626,8 +626,16 @@ extension SourceHomeContentView {
                 guard carouselFingerprint == fingerprint,
                       let index = carouselItems.firstIndex(where: { $0.key == item.key })
                 else { continue }
+                // keep the home-list cover: swapping in the
+                // detail cover (different URL, or nil) made
+                // already-shown covers reload from the white
+                // placeholder, or stay white if it failed
+                var merged = carouselItems[index].copy(from: fetched)
+                if let cover = carouselItems[index].cover, !cover.isEmpty {
+                    merged.cover = cover
+                }
                 withAnimation(.easeInOut(duration: 0.25)) {
-                    carouselItems[index] = carouselItems[index].copy(from: fetched)
+                    carouselItems[index] = merged
                 }
             }
         }
