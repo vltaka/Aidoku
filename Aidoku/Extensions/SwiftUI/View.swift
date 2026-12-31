@@ -113,15 +113,16 @@ extension View {
     /// content passes under it. For SwiftUI navigation stacks
     /// and sheets that sit outside NavigationController, which
     /// handles the UIKit side centrally.
+    @ViewBuilder
     func topBarTransparentPlease() -> some View {
         if #available(iOS 26.0, *) {
-            return self
+            self
                 .toolbarBackground(.hidden, for: .navigationBar)
                 .scrollEdgeEffectHidden(true, for: .top)
         } else if #available(iOS 16.0, *) {
-            return self.toolbarBackground(.hidden, for: .navigationBar)
+            self.toolbarBackground(.hidden, for: .navigationBar)
         } else {
-            return self
+            self
         }
     }
 
