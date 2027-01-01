@@ -108,7 +108,7 @@ struct FilterHeaderView: View {
                 ) { newValue in
                     setFilterValue(newValue, for: editorFilter.id)
                 }
-                .presentationDetents([.height(300)])
+                .filterEditorDetent()
             }
         }
     }
@@ -822,4 +822,15 @@ private struct FilterValueEditorView: View {
         ],
         enabledFilters: $enabledFilters
     )
+}
+
+private extension View {
+    @ViewBuilder
+    func filterEditorDetent() -> some View {
+        if #available(iOS 16.0, *) {
+            self.presentationDetents([.height(300)])
+        } else {
+            self
+        }
+    }
 }
