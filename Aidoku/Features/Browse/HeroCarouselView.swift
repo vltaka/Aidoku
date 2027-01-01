@@ -34,8 +34,8 @@ struct HeroCarouselView: View {
     // pull-to-refresh / new pool), which restarts from the
     // first cover. Item changes alone must not reset: a
     // cover-failure swap on the home carousel and the
-    // listing carousel's provisional-to-final redraw both
-    // replace items in place and keep the current index
+    // listing carousel's item swaps both replace items in
+    // place and keep the current index
     // instead of snapping back to the first cover (glak)
     var resetID: Int = 0
 
@@ -286,8 +286,8 @@ struct HeroCarouselView: View {
                 return
             }
             // the ring size changed under the current
-            // position (provisional draw -> final draw, a
-            // smaller listing, ...): fold the position into
+            // position (a smaller listing, ...): fold the
+            // position into
             // the new ring and re-sync the paging overlay to
             // it. Leaving either side stale put the overlay
             // offset outside its new content size or on a

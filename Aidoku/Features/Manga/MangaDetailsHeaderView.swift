@@ -632,13 +632,18 @@ struct MangaDetailsHeaderView: View {
             HStack(alignment: .top, spacing: 8) {
                 if tagsExpanded {
                     TagFlowView(spacing: 8) { tagChips }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) { tagChips }
                     }
                 }
                 Button {
-                    withAnimation { tagsExpanded.toggle() }
+                    // no animation: animating between the scroll row
+                    // and the flow layout made the chips fly to the
+                    // middle and vanish, leaving one chip and the
+                    // chevron stranded mid-row (glak)
+                    tagsExpanded.toggle()
                 } label: {
                     Image(systemName: tagsExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 12, weight: .semibold))
@@ -1041,31 +1046,25 @@ private struct TagFlowView<Content: View>: View {
 private struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 
-    // measured once per layout pass and shared between sizing and
-    // placement, so the two can never disagree and bounce a chip
-    // between rows (glak: tag row jumping)
-    struct Cache {
-        var sizes: [CGSize] = []
-    }
-
-    func makeCache(subviews: Subviews) -> Cache {
-        Cache()
-    }
-
-    func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        cache.sizes = subviews.map { subview in
+    // measure directly in both sizing and placement, with the same
+    // rounding, so the two can never disagree. The previous cache
+    // could be empty/stale when placement ran, which left every
+    // chip unplaced except one and collapsed the row to that chip's
+    // width (glak: expanded tags vanish, chevron runs to the middle)
+    private func sizes(of subviews: Subviews) -> [CGSize] {
+        subviews.map { subview in
             let size = subview.sizeThatFits(.unspecified)
             return CGSize(width: ceil(size.width), height: ceil(size.height))
         }
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var widest: CGFloat = 0
-        for size in cache.sizes {
+        for size in sizes(of: subviews) {
             if x > 0, x + size.width > maxWidth + 0.5 {
                 widest = max(widest, x - spacing)
                 x = 0
@@ -1082,11 +1081,11 @@ private struct FlowLayout: Layout {
         )
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
-        for (subview, size) in zip(subviews, cache.sizes) {
+        for (subview, size) in zip(subviews, sizes(of: subviews)) {
             if x > bounds.minX, x + size.width > bounds.maxX + 0.5 {
                 x = bounds.minX
                 y += rowHeight + spacing

@@ -60,29 +60,28 @@ struct SourceHomeContentView: View {
     // hero carousel too, drawn from that listing's first 100
     // entries (with the listing filters applied, when set).
     // Separate from the home carousel above so switching back
-    // to home never redraws it. Waiting for all 100 before
-    // showing anything left the top of the page empty for
-    // several page fetches, so the carousel now appears
-    // immediately with a provisional draw from the entries
-    // already on screen (or the first fetched page), while
-    // the rest of the first 100 is fetched page by page in
-    // the background; once the pool is complete it redraws,
-    // so the settled 8 really are random across the first
-    // 100 — not just the first page
+    // to home never redraws it. Like the home carousel it
+    // only appears once its pool is complete — the full
+    // first 100, or the whole listing when it has fewer —
+    // never with a provisional draw that later gets replaced
+    // in front of the user (glak). Speed comes from reusing
+    // the entries already on screen as the walk's seed,
+    // fetching the missing pages in parallel batches, and
+    // caching the completed pool for the session, so
+    // re-entering a listing draws instantly
     @State private var listingCarouselItems: [AidokuRunner.Manga] = []
     @State private var listingCarouselPool: [AidokuRunner.Manga] = []
-    // false while the pool is still being topped up to 100:
-    // the items on screen are the provisional draw and the
-    // detail backfill (which would compete with the pool
-    // fetches on the source queue) waits for the final draw.
-    // True only when the pool really is the first 100 (or the
-    // whole listing, when it has fewer): a walk that errored
-    // or hit the page cap short of 100 is not complete and
-    // is never cached as such, so re-entering refetches it
+    // true only when the pool really is the first 100 (or
+    // the whole listing, when it has fewer) — the only state
+    // in which the carousel is drawn. A walk that errored or
+    // hit the page cap short of 100 is not complete, shows
+    // no carousel, and is never cached as complete, so
+    // re-entering refetches it
     @State private var listingCarouselPoolComplete = false
-    // the pool walk has ended, complete or not: the draw on
-    // screen is settled, so its detail backfill may run even
-    // when the pool itself stays uncached/incomplete
+    // the pool walk has ended, complete or not. Only a
+    // complete walk draws the carousel (and starts its
+    // detail backfill); settled-but-incomplete means no
+    // carousel this entry and a refetch on the next
     @State private var listingCarouselPoolSettled = false
     @State private var listingCarouselPoolRunning = false
     @State private var listingCarouselPoolGeneration: Int = 0
@@ -360,8 +359,8 @@ struct SourceHomeContentView: View {
             .onDisappear {
                 // remember what was in flight so returning
                 // (from a detail page, another tab, ...) resumes
-                // it instead of leaving a provisional carousel
-                // that never completes or backfills
+                // it instead of leaving the carousel pool walk
+                // or detail backfill unfinished
                 suspendedHomeCarouselDetail = showsCarousel
                     && source.features.providesHome
                     && listingSelection == 0
@@ -409,10 +408,11 @@ struct SourceHomeContentView: View {
                             onTintChange: onTintChange,
                             onCoverFailure: handleListingCarouselCoverFailure,
                             isDraggingBinding: $carouselDragging
-                            // no resetID: the provisional draw is
-                            // replaced by the final first-100
-                            // draw moments later and keeps the
-                            // current index
+                            // no resetID: item swaps (cover
+                            // failure, detail backfill) keep the
+                            // current index; the draw itself is
+                            // only ever made once, from the
+                            // completed pool
                         )
                         .padding(.top, 8)
                     }
@@ -843,9 +843,12 @@ extension SourceHomeContentView {
             guard !source.features.providesHome || listingSelection != 0,
                   let listing = currentListing
             else { return }
-            if listingCarouselPoolSettled {
+            if listingCarouselPoolSettled, !listingCarouselItems.isEmpty {
                 backfillListingCarouselDetails(key: listingCarouselKey)
             } else {
+                // walk was cancelled mid-flight, or settled
+                // incomplete with no carousel drawn: (re)fetch
+                // the pool
                 startListingCarouselPool(listing: listing)
             }
         }
@@ -1245,14 +1248,19 @@ extension SourceHomeContentView {
         return "\(source.key)|\(listingId)|\(filters)"
     }
 
-    /// Shows the listing carousel right away and tops its
-    /// pool up to the listing's first 100 entries (filters
-    /// applied) behind the already-shown grid. Seeded with
-    /// the entries already on screen so only the missing
-    /// pages are requested; a pool fetched earlier this
-    /// session draws its final 8 immediately. A
-    /// listing/filter switch cancels the fetch, and results
-    /// only land if the key is still current.
+    /// Tops the listing carousel pool up to the listing's
+    /// first 100 entries (filters applied) behind the
+    /// already-shown grid, and only then draws the carousel
+    /// — same as the home carousel, no provisional draw that
+    /// gets replaced once the pool completes (glak). Seeded
+    /// with the entries already on screen so only the
+    /// missing pages are requested, fetched in parallel
+    /// batches sized from the seed's usable entries per page
+    /// (a source that serializes its calls just queues the
+    /// batch; one that doesn't overlaps the page fetches).
+    /// A pool fetched earlier this session draws immediately.
+    /// A listing/filter switch cancels the fetch, and
+    /// results only land if the key is still current.
     private func startListingCarouselPool(listing: AidokuRunner.Listing) {
         guard showsCarousel else { return }
         let key = listingCarouselPoolKey()
@@ -1281,6 +1289,8 @@ extension SourceHomeContentView {
             clearTintIfNoCarousel()
             return
         }
+        // no carousel until the pool completes: no tint either
+        clearTintIfNoCarousel()
 
         let seed = entries
         let startPage = max(page, 1)
@@ -1288,14 +1298,12 @@ extension SourceHomeContentView {
         // another page exists; with none (Home-like layout) the
         // walk itself finds the end
         let seedHasMore = seed.isEmpty || hasMore
-        // provisional draw from what's already on screen, in
-        // the same pass that lands the grid — no waiting for
-        // the remaining pages (glak: carousel appears slowly).
-        // Its covers are the grid's covers, already requested,
-        // so this costs no extra source-queue work. Entries on
-        // screen may already cover the whole pool (scrolled
-        // deep, or a one-page listing): then this draw is the
-        // final one and nothing is fetched at all
+        // seed from what's already on screen: those entries
+        // are the listing's first pages, already fetched, so
+        // the walk only requests the pages still missing.
+        // Entries on screen may already cover the whole pool
+        // (scrolled deep, or a one-page listing): then the
+        // pool is complete and the carousel draws at once
         var seedPool: [AidokuRunner.Manga] = []
         var seedSeen: Set<String> = []
         for manga in seed where Self.hasUsableCover(manga) {
@@ -1303,22 +1311,14 @@ extension SourceHomeContentView {
                 seedPool.append(manga)
             }
         }
-        if !seedPool.isEmpty {
+        if seedPool.count >= 100 || (!seedHasMore && !seedPool.isEmpty) {
             listingCarouselPool = Array(seedPool.prefix(100))
-            // complete only at 100, or when the listing is
-            // genuinely exhausted (everything is on screen
-            // and there is no next page) — a short pool with
-            // pages remaining is provisional, never cached
-            listingCarouselPoolComplete = seedPool.count >= 100 || !seedHasMore
-            listingCarouselPoolSettled = listingCarouselPoolComplete
+            listingCarouselPoolComplete = true
+            listingCarouselPoolSettled = true
+            listingCarouselPools[key] = listingCarouselPool
             drawListingCarousel()
-            if listingCarouselPoolComplete {
-                listingCarouselPools[key] = listingCarouselPool
-                return
-            }
-        } else {
-            // nothing to show yet: no tint until a draw lands
             clearTintIfNoCarousel()
+            return
         }
         listingCarouselPoolRunning = true
         listingCarouselTask = Task {
@@ -1331,8 +1331,7 @@ extension SourceHomeContentView {
             // queue first; the pool walk is background work and
             // must not delay the covers already on screen. With
             // no seed (Home-like layout) there is no grid and
-            // nothing on screen yet, so the first page — which
-            // the provisional draw waits on — goes at once
+            // nothing on screen yet, so the walk goes at once
             if !seedPool.isEmpty {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if Task.isCancelled { return }
@@ -1340,49 +1339,90 @@ extension SourceHomeContentView {
             var pool = seedPool
             var seen = seedSeen
             var nextPage = startPage
-            var hasMore = seedHasMore && pool.count < 100
             // the listing is known to have no more pages:
             // only this (or reaching 100) makes a short pool
             // complete. An error, an empty page claiming a
             // next page, or the page cap all end the walk
             // short of 100 without completing it
             var exhausted = !seedHasMore
-            // a listing whose first page is also its last (or a
-            // Home-like layout, where nothing is paginated yet)
-            // still needs its pages walked from where the grid
-            // left off; the walk stops at 100, at the listing's
-            // end, or after a sane number of pages (small-page
-            // listings, e.g. 3-per-page rankings, need ~34
-            // pages to reach 100)
-            while hasMore, pool.count < 100, nextPage <= startPage + 120 {
+            var failed = false
+            // usable entries per fetched page, from the seed
+            // (startPage - 1 pages are already on screen);
+            // unknown with no seed, so the first batch is a
+            // single page and sizes the rest. The walk stops
+            // at 100, at the listing's end, or after a sane
+            // number of pages (small-page listings, e.g.
+            // 3-per-page rankings, need ~34 pages for 100)
+            var usablePerPage = startPage > 1
+                ? Double(seedPool.count) / Double(startPage - 1)
+                : 0
+            while !exhausted, !failed, pool.count < 100,
+                  nextPage <= startPage + 120 {
                 if Task.isCancelled { return }
-                let result: AidokuRunner.MangaPageResult
-                do {
-                    result = try await fetchListingPage(
-                        listing: listing,
-                        page: nextPage
-                    )
-                } catch {
-                    break
+                let pagesNeeded = usablePerPage > 0
+                    ? Int(ceil(Double(100 - pool.count) / usablePerPage))
+                    : 1
+                let batchCount = min(
+                    max(pagesNeeded, 1), 4,
+                    startPage + 121 - nextPage
+                )
+                let batchPages = Array(nextPage..<(nextPage + batchCount))
+                // fetch the batch in parallel; results are
+                // applied in page order below, and anything
+                // past a terminal page (error, empty page, or
+                // hasNextPage == false) is discarded, exactly
+                // as the old one-page-at-a-time walk stopped
+                // there
+                let results = await withTaskGroup(
+                    of: (Int, AidokuRunner.MangaPageResult?).self
+                ) { group in
+                    for batchPage in batchPages {
+                        group.addTask {
+                            let result = try? await fetchListingPage(
+                                listing: listing,
+                                page: batchPage
+                            )
+                            return (batchPage, result)
+                        }
+                    }
+                    var collected: [(Int, AidokuRunner.MangaPageResult?)] = []
+                    for await item in group {
+                        collected.append(item)
+                    }
+                    return collected.sorted { $0.0 < $1.0 }
                 }
                 if Task.isCancelled { return }
-                for manga in result.entries where Self.hasUsableCover(manga) {
-                    if seen.insert(manga.key).inserted {
-                        pool.append(manga)
+                var fetchedUsable = 0
+                var fetchedPages = 0
+                for (_, result) in results {
+                    guard let result else {
+                        // a page error ends the walk incomplete,
+                        // like the sequential walk breaking here
+                        failed = true
+                        break
+                    }
+                    fetchedPages += 1
+                    for manga in result.entries where Self.hasUsableCover(manga) {
+                        if seen.insert(manga.key).inserted {
+                            pool.append(manga)
+                            fetchedUsable += 1
+                        }
+                    }
+                    if !result.hasNextPage {
+                        exhausted = true
+                        break
+                    }
+                    if result.entries.isEmpty {
+                        // empty page claiming a next page: the
+                        // walk cannot progress past it and the
+                        // pool stays incomplete
+                        failed = true
+                        break
                     }
                 }
-                exhausted = !result.hasNextPage
-                hasMore = result.hasNextPage && !result.entries.isEmpty
-                nextPage += 1
-                // first fetched page with no seed: show the
-                // provisional draw now instead of after the
-                // whole walk
-                if listingCarouselItems.isEmpty, !pool.isEmpty,
-                   hasMore, pool.count < 100,
-                   listingCarouselKey == key,
-                   listingCarouselPoolGeneration == generation {
-                    listingCarouselPool = Array(pool.prefix(100))
-                    drawListingCarousel()
+                nextPage += batchCount
+                if fetchedPages > 0, fetchedUsable > 0 {
+                    usablePerPage = Double(fetchedUsable) / Double(fetchedPages)
                 }
             }
             guard !Task.isCancelled, listingCarouselKey == key,
@@ -1391,26 +1431,17 @@ extension SourceHomeContentView {
             let firstHundred = Array(pool.prefix(100))
             listingCarouselPool = firstHundred
             // settled either way, but only a full 100 (or an
-            // exhausted listing) is complete and cached; an
-            // error/cap-shortened pool stays uncached so
-            // re-entering the listing refetches it
+            // exhausted listing) is complete: drawn and
+            // cached. An error/cap-shortened pool shows no
+            // carousel and stays uncached, so re-entering the
+            // listing refetches it
             listingCarouselPoolComplete = pool.count >= 100 || exhausted
             listingCarouselPoolSettled = true
-            if listingCarouselPoolComplete {
+            if listingCarouselPoolComplete, !firstHundred.isEmpty {
                 listingCarouselPools[key] = firstHundred
-                // final draw from the full pool
                 drawListingCarousel()
-                clearTintIfNoCarousel()
-            } else if listingCarouselItems.isEmpty, !firstHundred.isEmpty {
-                drawListingCarousel()
-            } else if !listingCarouselItems.isEmpty {
-                // keep the provisional draw (no reshuffle
-                // jump); just backfill its details now that
-                // the walk is over
-                backfillListingCarouselDetails(key: key)
-            } else {
-                clearTintIfNoCarousel()
             }
+            clearTintIfNoCarousel()
         }
     }
 
@@ -1421,10 +1452,9 @@ extension SourceHomeContentView {
         withAnimation(.easeInOut(duration: 0.2)) {
             listingCarouselItems = Array(listingCarouselPool.shuffled().prefix(8))
         }
-        // the detail backfill queues 8 source calls; during
-        // the provisional phase those would sit in front of
-        // the pool walk's remaining pages, so it only runs
-        // once the walk has settled
+        // the draw only happens from a completed pool, so
+        // the detail backfill's 8 source calls never sit in
+        // front of pool-walk pages on the source queue
         if listingCarouselPoolSettled {
             backfillListingCarouselDetails(key: listingCarouselKey)
         }

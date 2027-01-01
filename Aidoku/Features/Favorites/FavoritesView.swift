@@ -22,8 +22,34 @@ struct FavoritesView: View {
     @EnvironmentObject private var path: NavigationCoordinator
 
     @State private var sources: [AidokuRunner.Source] = []
+    /// Generic definitions (content rating / languages / source
+    /// picker). Once a source is picked, that source's own
+    /// search filters are appended (glak: 筛选项跟当前源变), so
+    /// switching the picked source swaps the extra buttons.
     @State private var filterDefinitions: [AidokuRunner.Filter] = []
+    @State private var sourceFilterDefinitions: [AidokuRunner.Filter] = []
+    @State private var sourceFilterSourceKey: String?
     @State private var filters: [FilterValue] = []
+
+    private static let genericFilterIds: Set<String> = ["contentRating", "languages", "sources"]
+
+    private var displayedFilterDefinitions: [AidokuRunner.Filter] {
+        filterDefinitions + sourceFilterDefinitions
+    }
+
+    private var pickedSourceKey: String? {
+        for filter in filters {
+            if case let .select(id, value) = filter, id == "sources", !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private var pickedSource: AidokuRunner.Source? {
+        guard let pickedSourceKey else { return nil }
+        return sources.first { $0.key == pickedSourceKey }
+    }
 
     @State private var authorsExpanded = false
     @State private var tagsExpanded = false
@@ -39,6 +65,7 @@ struct FavoritesView: View {
     // keys instead re-fetched on every filter change whenever a
     // source had no results, because its group never appears.
     @State private var loadedEligibleKeys: [String]?
+    @State private var loadedFilterSignature: String?
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
@@ -126,16 +153,47 @@ struct FavoritesView: View {
         }
     }
 
-    private static func fetch(source: AidokuRunner.Source, item: FavoriteStore.Item, page: Int) async -> AidokuRunner.MangaPageResult? {
+    /// The picked source's own filter values, minus the generic
+    /// ones (those only gate eligibility / pick the source and
+    /// are never sent to the source).
+    private var sourceFilterValues: [FilterValue] {
+        filters.filter { !Self.genericFilterIds.contains($0.id) }
+    }
+
+    private static func fetch(
+        source: AidokuRunner.Source,
+        item: FavoriteStore.Item,
+        page: Int,
+        extraFilters: [FilterValue]
+    ) async -> AidokuRunner.MangaPageResult? {
+        let base: FilterValue
         switch item.kind {
             case .author:
-                return try? await source.getSearchMangaList(query: nil, page: page, filters: [
-                    .text(id: "author", value: item.name)
-                ])
+                base = .text(id: "author", value: item.name)
             case .tag:
                 guard let filter = source.matchingGenreFilter(for: item.name) else { return nil }
-                return try? await source.getSearchMangaList(query: nil, page: page, filters: [filter])
+                base = filter
         }
+        var merged: [FilterValue] = [base]
+        for extra in extraFilters {
+            if extra.id == base.id {
+                // the favorite itself governs its own constraint:
+                // a genre pick merges into the tag's genre filter
+                // instead of replacing it, anything else on the
+                // same id is dropped
+                if case let .multiselect(id, included, excluded) = base,
+                   case let .multiselect(_, extraIncluded, extraExcluded) = extra {
+                    merged[0] = .multiselect(
+                        id: id,
+                        included: included + extraIncluded.filter { !included.contains($0) },
+                        excluded: excluded + extraExcluded.filter { !excluded.contains($0) }
+                    )
+                }
+                continue
+            }
+            merged.append(extra)
+        }
+        return try? await source.getSearchMangaList(query: nil, page: page, filters: merged)
     }
 
     // MARK: - Body
@@ -154,38 +212,7 @@ struct FavoritesView: View {
         }
         .navigationTitle(NSLocalizedString("FAVORITES"))
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 8) {
-                    // filter buttons in the top-right, same row
-                    // as the manage button (glak)
-                    if !filterDefinitions.isEmpty && !managing {
-                        FilterHeaderView(filters: filterDefinitions, enabledFilters: $filters)
-                    }
-                if managing {
-                    HStack {
-                        Button(role: .destructive) {
-                            deleteManagedSelection()
-                        } label: {
-                            Text(
-                                NSLocalizedString("DELETE") + (manageSelection.isEmpty
-                                    ? ""
-                                    : " \(manageSelection.count)")
-                            )
-                        }
-                        .disabled(manageSelection.isEmpty)
-
-                        Button(NSLocalizedString("DONE")) {
-                            managing = false
-                            manageSelection = []
-                        }
-                    }
-                } else {
-                    Button(NSLocalizedString("MANAGE")) {
-                        managing = true
-                    }
-                }
-                }
-            }
+            favoritesToolbar
         }
         .task {
             await loadSources()
@@ -196,6 +223,26 @@ struct FavoritesView: View {
             }
         }
         .onChange(of: filters) { _ in
+            if pickedSourceKey != sourceFilterSourceKey {
+                // the picked source changed: its filter buttons
+                // (and any values picked on the old source) go
+                // with it; generic picks stay
+                sourceFilterSourceKey = pickedSourceKey
+                sourceFilterDefinitions = []
+                let genericOnly = filters.filter { Self.genericFilterIds.contains($0.id) }
+                if genericOnly != filters {
+                    filters = genericOnly
+                    return // onChange re-runs with the cleaned set
+                }
+                if let pickedSource {
+                    if let cached = SearchFilterCache.cached(for: pickedSource) {
+                        sourceFilterDefinitions = Self.usableSourceFilters(cached)
+                    }
+                    Task {
+                        await loadSourceFilterDefinitions(for: pickedSource)
+                    }
+                }
+            }
             refreshResultsForFilters()
         }
         .onChange(of: store.items) { _ in
@@ -205,6 +252,104 @@ struct FavoritesView: View {
             }
             manageSelection.formIntersection(Set(store.items))
         }
+    }
+
+    // MARK: - Toolbar
+
+    /// Filter buttons and manage each carry their own glass
+    /// disc/capsule; the toolbar's shared glass capsule must
+    /// not wrap the whole row into one component (glak).
+    /// Separate items plus a spacer break the grouping, and
+    /// hiding the shared background drops the capsule behind
+    /// the filter row (each button already has its own disc).
+    @ToolbarContentBuilder
+    private var favoritesToolbar: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .topBarTrailing) {
+                filterButtons
+            }
+            .sharedBackgroundVisibility(.hidden)
+
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+            ToolbarItem(placement: .topBarTrailing) {
+                manageButtons
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 8) {
+                    filterButtons
+                    manageButtons
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var filterButtons: some View {
+        if !displayedFilterDefinitions.isEmpty && !managing {
+            FilterHeaderView(
+                sourceKey: pickedSourceKey,
+                filters: displayedFilterDefinitions,
+                enabledFilters: $filters
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var manageButtons: some View {
+        if managing {
+            HStack(spacing: 8) {
+                Button(role: .destructive) {
+                    deleteManagedSelection()
+                } label: {
+                    glassCapsuleLabel(
+                        NSLocalizedString("DELETE") + (manageSelection.isEmpty
+                            ? ""
+                            : " \(manageSelection.count)")
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(manageSelection.isEmpty)
+
+                Button {
+                    managing = false
+                    manageSelection = []
+                } label: {
+                    glassCapsuleLabel(NSLocalizedString("DONE"))
+                }
+                .buttonStyle(.plain)
+            }
+        } else {
+            Button {
+                managing = true
+            } label: {
+                glassCapsuleLabel(NSLocalizedString("MANAGE"))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// Manage/delete/done as their own glass capsule, matching
+    /// the filter buttons' 40pt glass discs beside them.
+    @ViewBuilder
+    private func glassCapsuleLabel(_ title: String) -> some View {
+        let label = Text(title)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(height: 40)
+        return Group {
+            if #available(iOS 26.0, *) {
+                label.glassEffect(.regular, in: .capsule)
+            } else {
+                label.background(
+                    Capsule().fill(Color(uiColor: .secondarySystemBackground))
+                )
+            }
+        }
+        .contentShape(Capsule())
     }
 
     // MARK: - Author / tag rows
@@ -415,6 +560,7 @@ struct FavoritesView: View {
     private func clearSelection() {
         resultsGeneration += 1
         loadedEligibleKeys = nil
+        loadedFilterSignature = nil
         selection = nil
         resultGroups = []
     }
@@ -422,6 +568,7 @@ struct FavoritesView: View {
     private func select(_ item: FavoriteStore.Item) {
         resultsGeneration += 1
         loadedEligibleKeys = nil
+        loadedFilterSignature = nil
         selection = item
         resultGroups = []
         guard !eligibleSources(for: item).isEmpty else { return }
@@ -439,14 +586,23 @@ struct FavoritesView: View {
         if eligibleKeys.isEmpty {
             resultsGeneration += 1
             loadedEligibleKeys = eligibleKeys
+            loadedFilterSignature = filterSignature
             resultGroups = []
             return
         }
-        if loadedEligibleKeys != eligibleKeys {
+        if loadedEligibleKeys != eligibleKeys
+            || loadedFilterSignature != filterSignature {
             Task {
                 await loadResults()
             }
         }
+    }
+
+    /// What the current results were loaded with, beyond the
+    /// eligible sources: changing a source filter (sort etc.)
+    /// on the same source must reload too.
+    private var filterSignature: String {
+        String(describing: sourceFilterValues)
     }
 
     private func loadResults() async {
@@ -456,6 +612,7 @@ struct FavoritesView: View {
         guard !eligible.isEmpty else {
             resultGroups = []
             loadedEligibleKeys = []
+            loadedFilterSignature = filterSignature
             return
         }
         resultLoading = true
@@ -476,7 +633,7 @@ struct FavoritesView: View {
             ) { group in
                 for source in chunk {
                     group.addTask {
-                        (source.key, await Self.fetch(source: source, item: selection, page: 1))
+                        (source.key, await Self.fetch(source: source, item: selection, page: 1, extraFilters: sourceFilterValues))
                     }
                 }
                 var collected: [(String, AidokuRunner.MangaPageResult?)] = []
@@ -506,6 +663,7 @@ struct FavoritesView: View {
         guard generation == resultsGeneration, self.selection == selection else { return }
         resultGroups = groups
         loadedEligibleKeys = eligible.map { $0.key }
+        loadedFilterSignature = filterSignature
     }
 
     private func loadMore(groupId: String) async {
@@ -516,7 +674,7 @@ struct FavoritesView: View {
         else { return }
         let group = resultGroups[index]
         let generation = resultsGeneration
-        let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1)
+        let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1, extraFilters: sourceFilterValues)
         guard let result, generation == resultsGeneration, self.selection == selection else { return }
         guard let newIndex = resultGroups.firstIndex(where: { $0.id == groupId }) else { return }
         // the results may have been reloaded while this page was in
@@ -604,8 +762,43 @@ struct FavoritesView: View {
 
         filterDefinitions = definitions
 
+        // the picked source may have been uninstalled since;
+        // its filter buttons must not outlive it
+        if pickedSourceKey != nil, pickedSource == nil {
+            sourceFilterSourceKey = nil
+            sourceFilterDefinitions = []
+            filters = filters.filter {
+                Self.genericFilterIds.contains($0.id) && $0.id != "sources"
+            }
+        }
+
         // sources are known now; a favorite tapped before they loaded
         // may have content to show after all
         refreshResultsForFilters()
+    }
+
+    /// Source filters that can sit beside the generic ones:
+    /// no notes (no button), no id colliding with a generic
+    /// filter (one entry in `filters` cannot serve both), and
+    /// no author text field (the tapped favorite is the
+    /// author constraint already).
+    private static func usableSourceFilters(
+        _ definitions: [AidokuRunner.Filter]
+    ) -> [AidokuRunner.Filter] {
+        definitions.filter { filter in
+            if case .note = filter.value { return false }
+            return !genericFilterIds.contains(filter.id) && filter.id != "author"
+        }
+    }
+
+    private func loadSourceFilterDefinitions(for source: AidokuRunner.Source) async {
+        let key = source.key
+        guard let definitions = try? await SearchFilterCache.load(
+            source: source,
+            timeoutSeconds: 20
+        ) else { return }
+        // the user may have switched source while this loaded
+        guard sourceFilterSourceKey == key, pickedSourceKey == key else { return }
+        sourceFilterDefinitions = Self.usableSourceFilters(definitions)
     }
 }

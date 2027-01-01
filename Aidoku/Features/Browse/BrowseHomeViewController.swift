@@ -596,6 +596,9 @@ class BrowseHomeViewController: UIViewController {
     }
 
     private func selectSource(id: String) {
+        // re-tapping the current source in the list must not
+        // rebuild its page (scroll/listing/filter all reset)
+        guard id != currentSource?.key else { return }
         guard let source = SourceManager.shared.store.source(for: id) else { return }
         if let legacySource = source.legacySource {
             // legacy sources don't run in the new home layout;
@@ -1049,16 +1052,27 @@ class BrowseHomeViewController: UIViewController {
     }
 
     private func menuIcon(for info: SourceInfo) -> UIImage {
-        if let cached = menuIconCache[info.sourceId] {
+        // key by icon URL, not source id: a source update can
+        // change its icon, and the old one must not stick
+        guard let iconUrl = info.iconUrl else {
+            return Self.placeholderSourceIcon(size: 20)
+        }
+        let key = iconUrl.absoluteString
+        if let cached = menuIconCache[key] {
             return cached
         }
-        if let iconUrl = info.iconUrl, !menuIconRequested.contains(info.sourceId) {
-            menuIconRequested.insert(info.sourceId)
+        if !menuIconRequested.contains(key) {
+            menuIconRequested.insert(key)
             Task { @MainActor in
-                if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
-                    menuIconCache[info.sourceId] = image.sourceIcon(size: 20)
+                // a failed load must stay retryable next open,
+                // and a source deleted mid-load must not
+                // re-cache its icon
+                defer { menuIconRequested.remove(key) }
+                if let image = try? await ImagePipeline.shared.image(for: iconUrl),
+                   sources.contains(where: { $0.sourceId == info.sourceId }) {
+                    menuIconCache[key] = image.sourceIcon(size: 20)
                     // refresh so the loaded icon appears in the list
-                    refreshSourceList()
+                    refreshSourceList(forceReload: true)
                 }
             }
         }
@@ -1067,15 +1081,17 @@ class BrowseHomeViewController: UIViewController {
 
     /// Keep an open source list in sync (icons landing late,
     /// source set changing under it); no-op when closed
-    private func refreshSourceList() {
+    private func refreshSourceList(forceReload: Bool = false) {
         sourceListController?.update(
             sources: sources,
             currentSourceId: currentSource?.key,
-            updateSourceIds: updateSourceIds
+            updateSourceIds: updateSourceIds,
+            forceReload: forceReload
         )
     }
 
     @objc private func openSourceList() {
+        guard presentedViewController == nil else { return }
         let list = SourceListViewController(
             sources: sources,
             currentSourceId: currentSource?.key,
@@ -1111,6 +1127,9 @@ class BrowseHomeViewController: UIViewController {
     }
 
     private func confirmDeleteSource(_ info: SourceInfo) {
+        // the list can outlive a source set change; never
+        // offer to delete a source that is already gone
+        guard sources.contains(where: { $0.sourceId == info.sourceId }) else { return }
         if info.sourceId == LocalSourceRunner.sourceKey {
             // same warning as the old layout: deleting the local
             // source also deletes every imported local file
@@ -1150,8 +1169,9 @@ class BrowseHomeViewController: UIViewController {
             // uninstall did; the reload below is the refresh, and
             // a notification would race it and rebuild the page twice
             await SourceManager.shared.remove(sourceKey: info.sourceId, skipUpdateNotification: true)
-            menuIconCache.removeValue(forKey: info.sourceId)
-            menuIconRequested.remove(info.sourceId)
+            if let iconUrl = info.iconUrl {
+                menuIconCache.removeValue(forKey: iconUrl.absoluteString)
+            }
             // decide from the source current NOW, not the one
             // current when the delete started: removal takes a
             // while, and switching source during it must not
@@ -1734,7 +1754,7 @@ extension BrowseHomeViewController: UITextFieldDelegate {
 }
 
 /// Source list popover in the system menu's clothes: one
-/// 44pt row per source (checkmark gutter, icon, "名称 vX",
+/// 40pt row per source (checkmark gutter, icon, "名称 vX",
 /// update dot), 资源 at the bottom. Tap switches source;
 /// long-pressing a row brings up 删除 for that source only —
 /// the per-item long-press a UIMenu cannot do (glak).
@@ -1758,7 +1778,7 @@ private final class SourceListViewController: UITableViewController,
         onDelete: @escaping (SourceInfo) -> Void,
         onResources: @escaping () -> Void
     ) {
-        self.sources = sources
+        self.sources = Self.deduped(sources)
         self.currentSourceId = currentSourceId
         self.updateSourceIds = updateSourceIds
         self.iconProvider = iconProvider
@@ -1777,26 +1797,91 @@ private final class SourceListViewController: UITableViewController,
         // on iOS 26) is the background, like a menu
         view.backgroundColor = .clear
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 44
-        tableView.separatorInset = UIEdgeInsets(top: 0, left: 52, bottom: 0, right: 0)
+        tableView.rowHeight = 40
+        tableView.separatorInset = UIEdgeInsets(top: 0, left: 46, bottom: 0, right: 0)
+        tableView.alwaysBounceVertical = false
         tableView.register(SourceListCell.self, forCellReuseIdentifier: "source")
         updatePreferredSize()
     }
 
-    func update(sources: [SourceInfo], currentSourceId: String?, updateSourceIds: Set<String>) {
+    private var contextMenuActive = false
+    private var reloadDeferred = false
+
+    /// One row per source id, first wins: a duplicate entry
+    /// (pinned + installed overlap slipping through a racing
+    /// reload) would otherwise draw the checkmark twice,
+    /// since checked is matched by id (glak saw two selected)
+    private static func deduped(_ sources: [SourceInfo]) -> [SourceInfo] {
+        var seen = Set<String>()
+        return sources.filter { seen.insert($0.sourceId).inserted }
+    }
+
+    /// The single checked row: first id match only, never
+    /// every row whose id equals the current source
+    private var checkedRow: Int? {
+        guard let currentSourceId else { return nil }
+        return sources.firstIndex { $0.sourceId == currentSourceId }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // a row left selected by a tap/context-menu from a
+        // previous presentation must not read as a second
+        // selection next to the checkmark
+        tableView.indexPathsForSelectedRows?.forEach {
+            tableView.deselectRow(at: $0, animated: false)
+        }
+    }
+
+    func update(
+        sources: [SourceInfo],
+        currentSourceId: String?,
+        updateSourceIds: Set<String>,
+        forceReload: Bool = false
+    ) {
+        let sources = Self.deduped(sources)
+        let changed = forceReload
+            || sources.map(\.sourceId) != self.sources.map(\.sourceId)
+            || sources.map(\.name) != self.sources.map(\.name)
+            || sources.map(\.version) != self.sources.map(\.version)
+            || sources.map(\.disabled) != self.sources.map(\.disabled)
+            || currentSourceId != self.currentSourceId
+            || updateSourceIds != self.updateSourceIds
         self.sources = sources
         self.currentSourceId = currentSourceId
         self.updateSourceIds = updateSourceIds
         updatePreferredSize()
-        if isViewLoaded {
+        guard changed, isViewLoaded else { return }
+        // reloading under an open long-press menu kills the
+        // menu (an icon landing late did exactly that)
+        if contextMenuActive {
+            reloadDeferred = true
+        } else {
             tableView.reloadData()
         }
     }
 
     private func updatePreferredSize() {
-        // sources + 资源 row; cap like a menu, scroll beyond
-        let height = min(CGFloat(sources.count + 1) * 44, 560)
-        preferredContentSize = CGSize(width: 320, height: height)
+        // sources + 资源 row; sized like the system menu it
+        // replaced (~235pt wide on iPad, 40pt rows — measured
+        // from glak's screenshot), width fits the longest title
+        let font = UIFont.systemFont(ofSize: 16)
+        let titles = sources.map {
+            "\($0.name) v\($0.version)" + (updateSourceIds.contains($0.sourceId) ? " •" : "")
+        } + [NSLocalizedString("资源")]
+        let textWidth = titles
+            .map { ($0 as NSString).size(withAttributes: [.font: font]).width }
+            .max() ?? 0
+        // check gutter 6+18, icon 4+18, gap 10, trailing 12
+        let width = min(max(textWidth + 68, 200), 280)
+        let contentHeight = CGFloat(sources.count + 1) * 40
+        // never taller than the screen (landscape iPhone):
+        // the popover would clip rows with no way to reach them
+        let maxHeight = min(520, UIScreen.main.bounds.height * 0.75)
+        preferredContentSize = CGSize(width: width, height: min(contentHeight, maxHeight))
+        if isViewLoaded {
+            tableView.isScrollEnabled = contentHeight > maxHeight
+        }
     }
 
     // stay a popover on iPhone too, anchored to the capsule
@@ -1825,7 +1910,7 @@ private final class SourceListViewController: UITableViewController,
             cell.configure(
                 title: title,
                 icon: iconProvider(info),
-                checked: info.sourceId == currentSourceId,
+                checked: indexPath.row == checkedRow,
                 enabled: !info.disabled
             )
         } else {
@@ -1847,6 +1932,26 @@ private final class SourceListViewController: UITableViewController,
             onSelect(info)
         } else {
             onResources()
+        }
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        willDisplayContextMenu configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        contextMenuActive = true
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        willEndContextMenuInteraction configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        contextMenuActive = false
+        if reloadDeferred {
+            reloadDeferred = false
+            tableView.reloadData()
         }
     }
 
@@ -1876,6 +1981,8 @@ private final class SourceListViewController: UITableViewController,
 }
 
 private final class SourceListCell: UITableViewCell {
+    private let highlightView = UIView()
+    private var rowEnabled = true
     private let checkLabel = UILabel()
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
@@ -1884,22 +1991,32 @@ private final class SourceListCell: UITableViewCell {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         backgroundColor = .clear
         contentView.backgroundColor = .clear
-        // menu-style highlight: rounded, inset from the edges
-        let highlight = UIView()
-        highlight.backgroundColor = .tertiarySystemFill
-        highlight.layer.cornerRadius = 10
-        highlight.layer.cornerCurve = .continuous
-        highlight.frame = bounds.insetBy(dx: 6, dy: 3)
-        highlight.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        let selected = UIView()
-        selected.backgroundColor = .clear
-        selected.addSubview(highlight)
-        selectedBackgroundView = selected
+        // menu-style highlight: rounded, inset from the edges,
+        // drawn inside this cell's own contentView so it can
+        // only ever cover this one row — as a subview of
+        // selectedBackgroundView it stretched over two rows
+        // (glak). No system selection background at all.
+        selectionStyle = .none
+        selectedBackgroundView = nil
+        highlightView.backgroundColor = .tertiarySystemFill
+        highlightView.layer.cornerRadius = 10
+        highlightView.layer.cornerCurve = .continuous
+        highlightView.isHidden = true
+        highlightView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(highlightView)
+        NSLayoutConstraint.activate([
+            highlightView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+            highlightView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+            highlightView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 3),
+            highlightView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -3)
+        ])
+        checkLabel.isAccessibilityElement = false
+        iconView.isAccessibilityElement = false
         checkLabel.text = "✓"
-        checkLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        checkLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         checkLabel.textAlignment = .center
         iconView.contentMode = .scaleAspectFit
-        titleLabel.font = .systemFont(ofSize: 17)
+        titleLabel.font = .systemFont(ofSize: 16)
         titleLabel.lineBreakMode = .byTruncatingTail
         for subview in [checkLabel, iconView, titleLabel] {
             subview.translatesAutoresizingMaskIntoConstraints = false
@@ -1908,17 +2025,17 @@ private final class SourceListCell: UITableViewCell {
         NSLayoutConstraint.activate([
             // checkmark gutter first, then icon, then title —
             // the system menu's own arrangement
-            checkLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
-            checkLabel.widthAnchor.constraint(equalToConstant: 20),
+            checkLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+            checkLabel.widthAnchor.constraint(equalToConstant: 18),
             checkLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             iconView.leadingAnchor.constraint(equalTo: checkLabel.trailingAnchor, constant: 4),
-            iconView.widthAnchor.constraint(equalToConstant: 20),
-            iconView.heightAnchor.constraint(equalToConstant: 20),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
             iconView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
             titleLabel.trailingAnchor.constraint(
                 lessThanOrEqualTo: contentView.trailingAnchor,
-                constant: -16
+                constant: -12
             ),
             titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
         ])
@@ -1927,16 +2044,48 @@ private final class SourceListCell: UITableViewCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    override func setSelected(_ selected: Bool, animated: Bool) {
+        super.setSelected(selected, animated: animated)
+        highlightView.isHidden = !rowEnabled || !(selected || isHighlighted)
+    }
+
+    override func setHighlighted(_ highlighted: Bool, animated: Bool) {
+        super.setHighlighted(highlighted, animated: animated)
+        highlightView.isHidden = !rowEnabled || !(highlighted || isSelected)
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        // a reused cell must never carry the previous row's
+        // checkmark or highlight into its new row
+        checkLabel.isHidden = true
+        highlightView.isHidden = true
+        accessoryType = .none
+        titleLabel.text = nil
+        iconView.image = nil
+    }
+
     func configure(title: String, icon: UIImage?, checked: Bool, enabled: Bool) {
         titleLabel.text = title
         iconView.image = icon
+        // the drawn ✓ is the only selection mark; never let
+        // a system accessory checkmark join it
+        accessoryType = .none
         checkLabel.isHidden = !checked
         let color: UIColor = enabled ? .label : .tertiaryLabel
         titleLabel.textColor = color
         checkLabel.textColor = color
         iconView.tintColor = color
         iconView.alpha = enabled ? 1 : 0.4
-        selectionStyle = enabled ? .default : .none
+        rowEnabled = enabled
+        if !enabled { highlightView.isHidden = true }
+        // selectionStyle stays .none: highlightView above is
+        // the only highlight, exactly one row tall
+        accessibilityLabel = title
+        var traits: UIAccessibilityTraits = .button
+        if checked { traits.insert(.selected) }
+        if !enabled { traits.insert(.notEnabled) }
+        accessibilityTraits = traits
     }
 }
 
