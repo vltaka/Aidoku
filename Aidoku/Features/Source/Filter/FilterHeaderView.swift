@@ -124,9 +124,9 @@ struct FilterHeaderView: View {
                 // this view narrower and the buttons scroll
                 // inside it, instead of the fixed-width scroll
                 // view overflowing centered over its neighbours
+                .frame(height: 44)
                 .frame(
-                    maxWidth: Self.barWidth(filterCount: actionableFilters.count),
-                    height: 44
+                    maxWidth: Self.barWidth(filterCount: actionableFilters.count)
                 )
                 .animation(.easeInOut, value: enabledFilters)
             }

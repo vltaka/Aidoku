@@ -48,7 +48,8 @@ struct SearchFilterHeaderView: View {
                     // this bar to protect its search field
                     // (narrow iPhone) must truncate the label
                     // instead of it overflowing over the field
-                    .frame(maxWidth: Self.errorWidth, height: 44, alignment: .trailing)
+                    .frame(height: 44)
+                    .frame(maxWidth: Self.errorWidth, alignment: .trailing)
             } else if let filters {
                 if filters.isEmpty {
                     EmptyView()
