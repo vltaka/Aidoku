@@ -69,7 +69,7 @@ struct FilterHeaderView: View {
     /// hosting view from the same formula.
     static func barWidth(filterCount: Int) -> CGFloat {
         guard filterCount > 0 else { return 0 }
-        return min(CGFloat(filterCount) * 52 - 8, 304)
+        return min(CGFloat(filterCount) * 50 - 10, 290)
     }
 
     var body: some View {
@@ -78,7 +78,7 @@ struct FilterHeaderView: View {
                 Color.clear.frame(width: 0, height: 44)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         ForEach(
                             Array(actionableFilters.enumerated()),
                             id: \.offset
@@ -272,21 +272,28 @@ struct FilterHeaderView: View {
         let active = isActive(filter)
         let badgeCount = badgeCount(for: filter)
         let showsExcludedBadge = checkState(for: filter) == 2
+        // same size, colour and glass disc as the buttons beside
+        // it (browse top bar: 40pt glass circle, 16pt medium
+        // label-coloured symbol) — not a bare accent icon (glak)
         let icon = Image(systemName: iconName(for: filter))
-            .font(.system(size: 18, weight: .medium))
+            .font(.system(size: 16, weight: .medium))
             .foregroundStyle(iconColor(active: active))
-            .frame(width: 44, height: 44)
+            .frame(width: 40, height: 40)
 
         return ZStack(alignment: .topTrailing) {
-            // no circle of its own: in the navigation bar the
-            // system glass capsule behind the bar items is the
-            // background, like the heart beside it. Only an
-            // active filter gets a filled accent disc so the
-            // state still reads at a glance
-            if active {
-                icon.background(Circle().fill(Color.accentColor))
+            if #available(iOS 26.0, *) {
+                icon.glassEffect(
+                    active ? .regular.tint(.accentColor) : .regular,
+                    in: .circle
+                )
             } else {
-                icon
+                icon.background(
+                    Circle().fill(
+                        active
+                            ? Color.accentColor
+                            : Color(uiColor: .secondarySystemBackground)
+                    )
+                )
             }
 
             if let badgeCount, badgeCount > 0 {
@@ -310,9 +317,9 @@ struct FilterHeaderView: View {
     }
 
     private func iconColor(active: Bool) -> Color {
-        // theme colour, never grey (glak); white only on the
-        // filled accent disc of an active filter
-        active ? .white : .accentColor
+        // label colour like the neighbouring glass buttons;
+        // white only on the accent disc of an active filter
+        active ? .white : .primary
     }
 
     // MARK: - Icons

@@ -220,10 +220,19 @@ class BrowseHomeViewController: UIViewController {
         sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
         sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
         // tap opens the source menu (original look); long-press
-        // the capsule offers 删除 per source (menu items
-        // themselves can't be long-pressed)
+        // the capsule offers 删除 per source. A context-menu
+        // interaction here never fires: with
+        // showsMenuAsPrimaryAction the button's own menu owns
+        // the long press (glak: long-press did nothing), so a
+        // long-press recognizer handles it and cancels the
+        // button's tracking to dismiss its menu first
         sourceButton.showsMenuAsPrimaryAction = true
-        sourceButton.addInteraction(UIContextMenuInteraction(delegate: self))
+        let deleteLongPress = UILongPressGestureRecognizer(
+            target: self,
+            action: #selector(sourceButtonLongPressed(_:))
+        )
+        deleteLongPress.minimumPressDuration = 0.45
+        sourceButton.addGestureRecognizer(deleteLongPress)
         sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
 
         styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
@@ -781,7 +790,48 @@ class BrowseHomeViewController: UIViewController {
         ) { [weak self] _ in
             self?.openAddSourcePage()
         })
+        if !sources.isEmpty {
+            children.append(UIMenu(
+                title: NSLocalizedString("DELETE"),
+                image: UIImage(systemName: "trash"),
+                options: .destructive,
+                children: sources.map { info in
+                    UIAction(
+                        title: info.name,
+                        image: UIImage(systemName: "trash"),
+                        attributes: .destructive
+                    ) { [weak self] _ in
+                        self?.confirmDeleteSource(info)
+                    }
+                }
+            ))
+        }
         sourceButton.menu = UIMenu(children: children)
+    }
+
+    @objc private func sourceButtonLongPressed(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, !sources.isEmpty else { return }
+        // end the button's tracking so its primary menu (opened
+        // on touch-down) dismisses instead of fighting the sheet
+        sourceButton.cancelTracking(with: nil)
+        let sheet = UIAlertController(
+            title: NSLocalizedString("DELETE"),
+            message: nil,
+            preferredStyle: .actionSheet
+        )
+        for info in sources {
+            sheet.addAction(UIAlertAction(title: info.name, style: .destructive) { [weak self] _ in
+                self?.confirmDeleteSource(info)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel))
+        sheet.popoverPresentationController?.sourceView = sourceButton
+        sheet.popoverPresentationController?.sourceRect = sourceButton.bounds
+        // let the menu finish dismissing before presenting
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, presentedViewController == nil else { return }
+            present(sheet, animated: true)
+        }
     }
 
     private func confirmDeleteSource(_ info: SourceInfo) {
@@ -1453,34 +1503,6 @@ struct SearchHistoryView: View {
             .scrollDismissesKeyboardImmediately()
             .listStyle(.grouped)
             .environment(\.defaultMinListRowHeight, 10)
-        }
-    }
-}
-
-extension BrowseHomeViewController: UIContextMenuInteractionDelegate {
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction,
-        configurationForMenuAtLocation location: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard !sources.isEmpty else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            guard let self else { return nil }
-            let deleteItems = self.sources.map { info in
-                UIAction(
-                    title: info.name,
-                    image: UIImage(systemName: "trash"),
-                    attributes: .destructive
-                ) { [weak self] _ in
-                    self?.confirmDeleteSource(info)
-                }
-            }
-            return UIMenu(children: [
-                UIMenu(
-                    title: NSLocalizedString("DELETE"),
-                    image: UIImage(systemName: "trash"),
-                    children: deleteItems
-                )
-            ])
         }
     }
 }

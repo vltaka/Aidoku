@@ -13,6 +13,10 @@ struct SearchContentView: View {
     @Binding private var searchText: String
     @Binding var searchCommitToggle: Bool
     @Binding private var filters: [FilterValue]
+    // false while the aggregate page shows a single source's
+    // full grid instead: this view then only renders history,
+    // and must not also run the grouped search behind it
+    var searchEnabled: Bool = true
     let openResult: (ViewModel.SearchResult) -> Void
     let dismissKeyboard: () -> Void
     let path: NavigationCoordinator
@@ -25,6 +29,7 @@ struct SearchContentView: View {
         searchText: Binding<String>,
         searchCommitToggle: Binding<Bool> = .constant(false),
         filters: Binding<[FilterValue]>,
+        searchEnabled: Bool = true,
         openResult: @escaping (ViewModel.SearchResult) -> Void,
         dismissKeyboard: @escaping () -> Void,
         path: NavigationCoordinator
@@ -33,6 +38,7 @@ struct SearchContentView: View {
         self._searchText = searchText
         self._searchCommitToggle = searchCommitToggle
         self._filters = filters
+        self.searchEnabled = searchEnabled
         self.openResult = openResult
         self.dismissKeyboard = dismissKeyboard
         self.path = path
@@ -86,12 +92,14 @@ struct SearchContentView: View {
         .animation(.default, value: viewModel.results)
         .navigationTitle(NSLocalizedString("SEARCH"))
         .onChange(of: searchText) { newValue in
+            guard searchEnabled else { return }
             if newValue.isEmpty {
                 viewModel.results = []
             }
             viewModel.search(query: newValue, delay: true)
         }
         .onChange(of: searchCommitToggle) { _ in
+            guard searchEnabled else { return }
             viewModel.search(query: searchText, delay: false)
         }
         .onChange(of: filters) { newValue in

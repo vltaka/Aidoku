@@ -5,9 +5,12 @@
 //  Aggregate search page for the new browse layout (glak), opened
 //  from the browse page's bottom-right floating button. Top-left
 //  globe button picks the scope （聚合搜索 = all installed sources,
-//  or a single source); results are grouped by source (the
-//  existing SearchContentView), tapping a group opens that
-//  source's results. No 历史/订阅流 segmented row; a single-source
+//  or a single source); aggregate results are grouped by source
+//  (the existing SearchContentView), tapping a group opens that
+//  source's results. A single-source scope instead shows that
+//  source's full paginated grid (SourceSearchViewController),
+//  like the original single-source search — not one horizontal
+//  scroller section. No 历史/订阅流 segmented row; a single-source
 //  scope shows that source's filter buttons in the top-right
 //  of the navigation bar.
 //
@@ -24,11 +27,24 @@ class AggregateSearchViewController: UIViewController {
     // empty = aggregate (all sources)
     private var scopeSourceKey: String = AppSettings.browse.aggregateSearchScopeKey.get()
     private var searchText: String = "" {
-        didSet { updateHostingControllers() }
+        didSet {
+            updateHostingControllers()
+            // programmatic sets (history tap, saved search)
+            // search now; typing debounces
+            syncSingleSourceSearch(delay: !programmaticSearchText)
+            programmaticSearchText = false
+        }
     }
     private var searchCommitToggle: Bool = false {
-        didSet { updateHostingControllers() }
+        didSet {
+            updateHostingControllers()
+            if scopeSource != nil, !searchText.isEmpty {
+                SearchHistoryStore.record(searchText)
+                syncSingleSourceSearch(delay: false, force: true)
+            }
+        }
     }
+    private var programmaticSearchText = false
     // single-source scope filter state
     private var sourceFilters: [AidokuRunner.Filter]?
     private var enabledSourceFilters: [FilterValue] = []
@@ -41,6 +57,7 @@ class AggregateSearchViewController: UIViewController {
         .init(
             get: { [weak self] in self?.searchText ?? "" },
             set: { [weak self] in
+                self?.programmaticSearchText = true
                 self?.searchText = $0
                 self?.searchController.searchBar.text = $0
             }
@@ -59,6 +76,7 @@ class AggregateSearchViewController: UIViewController {
             searchText: searchTextBinding,
             searchCommitToggle: searchCommitToggleBinding,
             filters: .constant([]),
+            searchEnabled: scopeSource == nil,
             // weak capture: a bare open(result:) method reference
             // strongly captures self, and the hosting controller
             // retains this root view — VC → hosting → root view →
@@ -96,7 +114,10 @@ class AggregateSearchViewController: UIViewController {
                     self.viewModel.searchFilters = $0
                     self.saveSourceFilters()
                     self.updateHostingControllers()
-                    self.viewModel.forceResearch()
+                    // the grid reloads itself from its
+                    // enabledFilters didSet; the grouped search
+                    // behind it must not also run
+                    self.singleSourceController?.enabledFilters = $0
                 }
             ),
             filtersEmpty: Binding(get: { false }, set: { _ in })
@@ -108,6 +129,9 @@ class AggregateSearchViewController: UIViewController {
     }
 
     private lazy var mainHostingController = UIHostingController(rootView: mainView)
+    // single-source scope's full grid, rebuilt per source
+    private var singleSourceController: SourceSearchViewController?
+    private var singleSourceKey: String?
     private var filterHostingController: UIHostingController<SearchFilterHeaderView>?
     // which source the filter hosting controller was built for;
     // switching single-source scope A→B must rebuild it (below)
@@ -183,7 +207,11 @@ class AggregateSearchViewController: UIViewController {
         // same word would never search again. Re-run it now that
         // the sources are actually in
         if !searchText.isEmpty {
-            viewModel.forceResearch()
+            if scopeSource == nil {
+                viewModel.forceResearch()
+            } else {
+                syncSingleSourceSearch(delay: false, force: true)
+            }
         }
     }
 
@@ -210,7 +238,9 @@ class AggregateSearchViewController: UIViewController {
         AppSettings.browse.aggregateSearchScopeKey.set(key)
         applyScope()
         updateGlobeMenu()
-        viewModel.forceResearch()
+        if scopeSource == nil {
+            viewModel.forceResearch()
+        }
     }
 
     private func applyScope() {
@@ -236,7 +266,69 @@ class AggregateSearchViewController: UIViewController {
             sourceFilters = nil
         }
         updateScopeBar()
+        updateSingleSourceController()
         updateHostingControllers()
+    }
+
+    // MARK: Single-source grid
+    private func updateSingleSourceController() {
+        guard let scopeSource else {
+            if let singleSourceController {
+                singleSourceController.willMove(toParent: nil)
+                singleSourceController.view.removeFromSuperview()
+                singleSourceController.removeFromParent()
+            }
+            singleSourceController = nil
+            singleSourceKey = nil
+            mainHostingController.view.isHidden = false
+            return
+        }
+        if singleSourceKey != scopeSource.key {
+            if let singleSourceController {
+                singleSourceController.willMove(toParent: nil)
+                singleSourceController.view.removeFromSuperview()
+                singleSourceController.removeFromParent()
+            }
+            let controller = SourceSearchViewController(source: scopeSource)
+            // empty query shows history (main view), not the
+            // whole catalogue
+            controller.viewModel.requiresQuery = true
+            controller.searchText = searchText
+            controller.enabledFilters = enabledSourceFilters
+            addChild(controller)
+            view.addSubview(controller.view)
+            controller.view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                controller.view.topAnchor.constraint(equalTo: view.topAnchor),
+                controller.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                controller.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+            controller.didMove(toParent: self)
+            controller.onAppear()
+            singleSourceController = controller
+            singleSourceKey = scopeSource.key
+        }
+        updateSingleSourceVisibility()
+    }
+
+    private func updateSingleSourceVisibility() {
+        let showsGrid = scopeSource != nil && !searchText.isEmpty
+        singleSourceController?.view.isHidden = !showsGrid
+        mainHostingController.view.isHidden = showsGrid
+    }
+
+    private func syncSingleSourceSearch(delay: Bool, force: Bool = false) {
+        guard scopeSource != nil else { return }
+        updateSingleSourceVisibility()
+        guard let singleSourceController else { return }
+        singleSourceController.searchText = searchText
+        singleSourceController.viewModel.loadManga(
+            searchText: searchText,
+            filters: enabledSourceFilters,
+            delay: delay,
+            force: force
+        )
     }
 
     // the filter buttons live in the top-right of the
