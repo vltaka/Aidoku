@@ -198,7 +198,7 @@ struct FavoritesView: View {
 
     // MARK: - Body
 
-    var body: some View {
+    private var content: some View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -211,8 +211,24 @@ struct FavoritesView: View {
             }
         }
         .navigationTitle(NSLocalizedString("FAVORITES"))
-        .toolbar {
-            favoritesToolbar
+    }
+
+    var body: some View {
+        // the availability branch must live at View level:
+        // ToolbarContentBuilder's buildEither is iOS 16+, and
+        // the deployment target is iOS 15
+        Group {
+            if #available(iOS 26.0, *) {
+                content
+                    .toolbar {
+                        favoritesToolbar26
+                    }
+            } else {
+                content
+                    .toolbar {
+                        favoritesToolbarLegacy
+                    }
+            }
         }
         .task {
             await loadSources()
@@ -262,26 +278,28 @@ struct FavoritesView: View {
     /// Separate items plus a spacer break the grouping, and
     /// hiding the shared background drops the capsule behind
     /// the filter row (each button already has its own disc).
+    @available(iOS 26.0, *)
     @ToolbarContentBuilder
-    private var favoritesToolbar: some ToolbarContent {
-        if #available(iOS 26.0, *) {
-            ToolbarItem(placement: .topBarTrailing) {
+    private var favoritesToolbar26: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            filterButtons
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+        ToolbarItem(placement: .topBarTrailing) {
+            manageButtons
+        }
+        .sharedBackgroundVisibility(.hidden)
+    }
+
+    @ToolbarContentBuilder
+    private var favoritesToolbarLegacy: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            HStack(spacing: 8) {
                 filterButtons
-            }
-            .sharedBackgroundVisibility(.hidden)
-
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-            ToolbarItem(placement: .topBarTrailing) {
                 manageButtons
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 8) {
-                    filterButtons
-                    manageButtons
-                }
             }
         }
     }
