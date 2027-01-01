@@ -53,6 +53,12 @@ struct SearchContentView: View {
                     ProgressView()
                         .progressViewStyle(.circular)
                         .ignoresSafeArea()
+                } else if viewModel.hasSearchFailure {
+                    // sources failed and nothing came back (all
+                    // of them, or the rest returned empty): a
+                    // failure state with a retry, not "no results"
+                    searchFailedView
+                        .ignoresSafeArea()
                 } else {
                     UnavailableView.search(text: searchText)
                         .ignoresSafeArea()
@@ -64,6 +70,9 @@ struct SearchContentView: View {
                             historyItems
                         }
                     } else {
+                        if viewModel.hasSearchFailure {
+                            partialFailureBanner
+                        }
                         searchResults
                     }
                 }
@@ -88,6 +97,69 @@ struct SearchContentView: View {
         .onChange(of: filters) { newValue in
             viewModel.updateFilters(newValue)
         }
+    }
+
+    var searchFailedView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 48))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 4) {
+                Text("搜索失败")
+                    .font(.title2.weight(.bold))
+
+                Text(
+                    verbatim: viewModel.lastSearchAllFailed
+                        ? "所有来源都未能返回结果，请检查网络后重试。"
+                        : "有 \(viewModel.failedSources.count) 个来源搜索失败，其余来源没有结果。"
+                )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            retryButton
+        }
+        .padding(.horizontal)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Some sources failed but others returned results: say so
+    /// above the results instead of silently showing a partial
+    /// set, and offer the same retry.
+    var partialFailureBanner: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.secondary)
+                Text("有 \(viewModel.failedSources.count) 个来源搜索失败，结果可能不完整。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if viewModel.isLoading {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                } else {
+                    retryButton
+                }
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    var retryButton: some View {
+        Button {
+            viewModel.retrySearch()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.body.weight(.medium))
+                Text(NSLocalizedString("RETRY"))
+            }
+        }
+        .buttonStyle(.borderless)
     }
 
     var historyItems: some View {

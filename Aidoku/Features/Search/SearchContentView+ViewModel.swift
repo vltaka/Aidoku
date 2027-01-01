@@ -74,11 +74,56 @@ extension SearchContentView {
         @Published var results: [SearchResult] = []
         @Published var history: [String] = []
         @Published var isLoading: Bool = false
+        /// Sources that failed (error or per-source timeout) in
+        /// the current search, so failure is distinguishable
+        /// from a source simply returning no entries. The
+        /// caller should surface this with a retry affordance
+        /// (`retrySearch()`, or committing the same query again
+        /// via search(query:delay:false) also re-runs).
+        @Published var failedSources: [AidokuRunner.Source] = []
+        /// Every attempted source failed and nothing came back:
+        /// this is a failure state, not "no results".
+        @Published var lastSearchAllFailed: Bool = false
 
+        var hasSearchFailure: Bool {
+            !failedSources.isEmpty
+        }
+
+        /// Query the current results/fetch belong to.
         private var searchQuery: String = ""
+        /// Latest query the box asked for, including one still
+        /// debouncing. Deleting back to an earlier query must
+        /// invalidate a pending different query even when that
+        /// earlier query is already `searchQuery`.
         private var requestedQuery: String = ""
-        private var fetchInProgress = false
+        /// Query whose results are currently in `results` and
+        /// fully fetched; deleting back to it can restore
+        /// instantly instead of showing the pending query's
+        /// results under the restored text.
+        private var completedQuery: String?
+        private var pendingQuery: String?
+        /// Generation of the fetch currently running, if any.
+        /// An older fetch finishing must not clear this (or
+        /// isLoading) out from under a newer fetch.
+        private var activeGeneration: Int?
+        private var fetchInProgress: Bool {
+            activeGeneration != nil
+        }
+        /// Bumped on every new search intent. Tasks from older
+        /// generations must not append results, record failures
+        /// or touch isLoading: cancellation alone is not
+        /// enough because source calls queued on a source's
+        /// serial queue may ignore it.
+        private var generation = 0
+        private var attemptedSourceKeys: Set<String> = []
         private var searchTask: Task<Void, Never>?
+
+        private static let perSourceTimeoutSeconds: UInt64 = 20
+
+        private enum SourceOutcome {
+            case success(AidokuRunner.MangaPageResult)
+            case failure
+        }
 
         var resultsIsEmpty: Bool {
             !results.contains(where: { !$0.result.entries.isEmpty })
@@ -92,6 +137,7 @@ extension SearchContentView {
 
 extension SearchContentView.ViewModel {
     func search(query: String, delay: Bool) {
+        let previousRequestedQuery = requestedQuery
         requestedQuery = query
 
         if !delay {
@@ -99,32 +145,91 @@ extension SearchContentView.ViewModel {
         }
 
         if query.isEmpty {
+            generation += 1
             searchTask?.cancel()
+            pendingQuery = nil
             searchQuery = ""
+            completedQuery = nil
+            results = []
+            failedSources = []
+            attemptedSourceKeys = []
+            lastSearchAllFailed = false
             isLoading = false
             return
         }
 
-        guard searchQuery != query else {
-            // already searched (or searching) this query; a caller may
-            // have raised the loading flag expecting a fresh search
-            // (e.g. jumping here via a title tap), so don't leave it
-            // spinning when nothing is actually in flight
-            if !fetchInProgress {
+        if query == previousRequestedQuery {
+            // same intent as last time: don't restart a pending
+            // or running search, and don't re-run a completed
+            // one — except committing (delay == false) after a
+            // failure is the in-place retry, and committing a
+            // still-debouncing query runs it now
+            if pendingQuery == query {
+                if delay {
+                    return
+                }
+            } else if fetchInProgress && searchQuery == query {
+                return
+            } else if completedQuery == query && failedSources.isEmpty {
+                // a caller may have raised the loading flag
+                // expecting a fresh search (e.g. jumping here
+                // via a title tap); don't leave it spinning
                 isLoading = false
+                return
+            } else if delay && completedQuery == query {
+                // completed with failures; only an explicit
+                // commit retries, a duplicate debounced call
+                // for the same text must not loop
+                return
             }
+            startSearch(query: query, delay: false)
             return
         }
+
+        // The box changed. Whatever was pending/running for the
+        // previous text is now stale — including when deleting
+        // back to a query that is already searchQuery: the
+        // pending newer query must never land under the
+        // restored text.
+        generation += 1
         searchTask?.cancel()
+        pendingQuery = nil
+
+        if completedQuery == query && searchQuery == query && failedSources.isEmpty {
+            // results on screen already are this query's, fully
+            // fetched (the pending query never replaced them)
+            isLoading = false
+            return
+        }
+        startSearch(query: query, delay: delay)
+    }
+
+    /// Start a search under a fresh generation, cancelling any
+    /// previous task. isLoading is raised synchronously so an
+    /// older task finishing in between cannot flash the
+    /// empty state.
+    private func startSearch(query: String, delay: Bool) {
+        generation += 1
+        let gen = generation
+        searchTask?.cancel()
+        pendingQuery = delay ? query : nil
         isLoading = true
         searchTask = Task {
             if delay {
                 try? await Task.sleep(nanoseconds: 1_000_000_000) // wait 1s
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, gen == generation, requestedQuery == query else { return }
+            pendingQuery = nil
             searchQuery = query
-            await fetchData(query: query)
+            completedQuery = nil
+            await fetchData(query: query, generation: gen)
         }
+    }
+
+    /// Retry the current query after failures (all-failed or
+    /// partial). Safe to call from a retry button.
+    func retrySearch() {
+        forceResearch()
     }
 
     func clearHistory() {
@@ -146,45 +251,56 @@ extension SearchContentView.ViewModel {
     func forceResearch() {
         let query = requestedQuery
         guard !query.isEmpty else { return }
-        searchTask?.cancel()
-        searchTask = Task {
-            isLoading = true
-            searchQuery = query
-            await fetchData(query: query)
-        }
+        startSearch(query: query, delay: false)
     }
 
     func updateFilters(_ filters: [FilterValue]) {
         self.filters = filters
         let query = requestedQuery
-        guard !query.isEmpty else { return }
-        searchTask?.cancel()
-        if query != searchQuery {
-            // the box holds a newer query whose debounced search is
-            // still pending; cancelling it above would lose that
-            // search entirely, so run it now with the new filters
-            searchTask = Task {
-                isLoading = true
-                searchQuery = query
-                await fetchData(query: query)
-            }
+        guard !query.isEmpty else {
+            generation += 1
+            searchTask?.cancel()
+            pendingQuery = nil
+            isLoading = false
             return
         }
+        if query != searchQuery || pendingQuery != nil || completedQuery != query {
+            // the box holds a newer query whose debounced search
+            // is still pending (or the current fetch was
+            // interrupted); cancelling it would lose that search
+            // entirely, so run it now with the new filters
+            startSearch(query: query, delay: false)
+            return
+        }
+        generation += 1
+        let gen = generation
+        searchTask?.cancel()
+        pendingQuery = nil
+        // results are about to change under the new filters;
+        // deleting away and back must not "restore" the
+        // pre-filter set as if it were complete
+        completedQuery = nil
+        isLoading = true
         searchTask = Task {
-            isLoading = true
+            guard !Task.isCancelled, gen == generation, requestedQuery == query else { return }
 
-            let filteredSources: [AidokuRunner.Source] = filteredSources()
+            let filteredSources: [AidokuRunner.Source] = filteredSources(using: filters)
+            let filteredKeys = Set(filteredSources.map { $0.key })
 
-            // remove filtered out sources
-            results.removeAll { result in
-                !filteredSources.contains(where: { $0.key == result.source.key })
-            }
+            // remove filtered out sources, including their
+            // failure records
+            results.removeAll { !filteredKeys.contains($0.source.key) }
+            failedSources.removeAll { !filteredKeys.contains($0.key) }
+            attemptedSourceKeys.formIntersection(filteredKeys)
 
-            // add sources that weren't included before
+            // add sources that weren't included before; sources
+            // that failed last time have no result entry, so
+            // they are retried here too, while a source that
+            // succeeded with zero entries is not re-fetched
             let newSources = filteredSources.filter { source in
                 !results.contains(where: { $0.source.key == source.key })
             }
-            await appendFetchedData(query: query, sources: newSources)
+            await appendFetchedData(query: query, sources: newSources, generation: gen)
         }
     }
 }
@@ -197,8 +313,9 @@ extension SearchContentView.ViewModel {
         }
     }
 
-    private func filteredSources() -> [AidokuRunner.Source] {
-        sources.filter { source in
+    private func filteredSources(using filters: [FilterValue]? = nil) -> [AidokuRunner.Source] {
+        let filters = filters ?? self.filters
+        return sources.filter { source in
             for filter in filters {
                 switch filter {
                     case .multiselect(let id, let included, let excluded):
@@ -237,49 +354,167 @@ extension SearchContentView.ViewModel {
         }
     }
 
-    private func fetchData(query: String) async {
+    private func fetchData(query: String, generation gen: Int) async {
+        // an older task must not clear a newer search's results
+        guard gen == generation, !Task.isCancelled, !query.isEmpty else { return }
         results = []
-
-        guard !query.isEmpty else { return }
+        failedSources = []
+        attemptedSourceKeys = []
+        lastSearchAllFailed = false
 
         let sources = filteredSources()
-        await appendFetchedData(query: query, sources: sources)
+        await appendFetchedData(query: query, sources: sources, generation: gen)
     }
 
-    private func appendFetchedData(query: String, sources: [AidokuRunner.Source]) async {
-        fetchInProgress = true
-        defer { fetchInProgress = false }
+    private func appendFetchedData(
+        query: String,
+        sources inputSources: [AidokuRunner.Source],
+        generation gen: Int
+    ) async {
+        guard gen == generation, !Task.isCancelled else { return }
+        // never fetch (or append) the same source twice in one
+        // generation, even if callers overlap
+        var seenKeys = Set<String>()
+        let sources = inputSources.filter { seenKeys.insert($0.key).inserted }
+        attemptedSourceKeys.formUnion(sources.map { $0.key })
+
+        activeGeneration = gen
+        defer {
+            if activeGeneration == gen {
+                activeGeneration = nil
+            }
+        }
 
         // sources freeze if we run too many tasks concurrently, so we limit it
         let maxConcurrentTasks = 3
         let searchFilters = self.searchFilters
+        let timeoutSeconds = Self.perSourceTimeoutSeconds
 
-        await withTaskGroup(of: (AidokuRunner.Source, AidokuRunner.MangaPageResult?).self) { group in
-            // add the initial tasks to the group
-            for i in 0..<min(sources.count, maxConcurrentTasks) {
-                let source = sources[i]
-                group.addTask {
-                    (source, try? await source.getSearchMangaList(query: query, page: 1, filters: searchFilters))
+        await withTaskGroup(
+            of: (AidokuRunner.Source, SourceOutcome).self
+        ) { group in
+            // add the initial tasks to the group, checking for
+            // cancellation before each start
+            var index = 0
+            while index < min(sources.count, maxConcurrentTasks) {
+                guard !Task.isCancelled, gen == generation else {
+                    group.cancelAll()
+                    return
                 }
+                let source = sources[index]
+                group.addTask {
+                    // per-source timeout: a source stuck in its
+                    // serial queue counts as failed after 20s
+                    // and frees its slot, instead of blocking
+                    // every remaining source
+                    do {
+                        let result = try await Self.withTimeout(seconds: timeoutSeconds) {
+                            try await source.getSearchMangaList(
+                                query: query,
+                                page: 1,
+                                filters: searchFilters
+                            )
+                        }
+                        return (source, .success(result))
+                    } catch {
+                        return (source, .failure)
+                    }
+                }
+                index += 1
             }
 
-            var index = maxConcurrentTasks
-            while let (source, result) = await group.next() {
+            while let (source, outcome) = await group.next() {
+                // check before starting the next source and
+                // before applying this result, every round: a
+                // cancelled/stale search must not keep launching
+                // the remaining sources into their queues
+                guard !Task.isCancelled, gen == generation else {
+                    group.cancelAll()
+                    return
+                }
                 if index < sources.count {
-                    // once a task completes, we can start a new one if there are still sources left
-                    let source = sources[index]
+                    let nextSource = sources[index]
                     group.addTask {
-                        (source, try? await source.getSearchMangaList(query: query, page: 1, filters: searchFilters))
+                        do {
+                            let result = try await Self.withTimeout(seconds: timeoutSeconds) {
+                                try await nextSource.getSearchMangaList(
+                                    query: query,
+                                    page: 1,
+                                    filters: searchFilters
+                                )
+                            }
+                            return (nextSource, .success(result))
+                        } catch {
+                            return (nextSource, .failure)
+                        }
                     }
                     index += 1
                 }
-                if let result {
-                    guard !Task.isCancelled else { return }
-                    results.append(.init(source: source, result: result))
+                switch outcome {
+                    case .success(let result):
+                        failedSources.removeAll { $0.key == source.key }
+                        if !results.contains(where: { $0.source.key == source.key }) {
+                            results.append(.init(source: source, result: result))
+                        }
+                    case .failure:
+                        if !failedSources.contains(where: { $0.key == source.key }) {
+                            failedSources.append(source)
+                        }
                 }
             }
         }
 
+        // only the current generation may finish the loading
+        // state; an older task ending here must not flash
+        // "no results" over a newer search
+        guard gen == generation, !Task.isCancelled else { return }
+        completedQuery = query
+        lastSearchAllFailed = !attemptedSourceKeys.isEmpty
+            && failedSources.count >= attemptedSourceKeys.count
+            && resultsIsEmpty
         isLoading = false
+    }
+
+    private struct LoadTimeoutError: Error {}
+
+    /// Race the operation against a deadline without a task
+    /// group: a group would still wait for the losing child,
+    /// and a source call stuck in its serial queue does not
+    /// respond to cancellation, so the timeout would never fire.
+    private nonisolated static func withTimeout<T>(
+        seconds: UInt64,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let box = ResumeOnce(continuation)
+            Task {
+                do {
+                    box.resume(.success(try await operation()))
+                } catch {
+                    box.resume(.failure(error))
+                }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                box.resume(.failure(LoadTimeoutError()))
+            }
+        }
+    }
+
+    private final class ResumeOnce<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+
+        init(_ continuation: CheckedContinuation<T, Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ result: Result<T, Error>) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result)
+        }
     }
 }

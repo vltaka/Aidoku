@@ -110,10 +110,21 @@ struct FilterListSheetView: View {
     var commonToolbarContent: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             Button(NSLocalizedString("CANCEL")) {
-                if newEnabledFilters == enabledFilters {
-                    dismiss()
-                } else {
+                // a pending saved search counts as a change
+                // even when its filters match the current ones:
+                // comparing filters alone let Cancel dismiss
+                // straight into onDisappear, which then applied
+                // the saved search's query anyway
+                let hasChanges = newEnabledFilters != enabledFilters
+                    || (newSearch != nil && newSearch != search)
+                if hasChanges {
                     showConfirm = true
+                } else {
+                    // cancel must never apply, not even writing
+                    // back identical values (callers reload on
+                    // that write)
+                    discardChanges = true
+                    dismiss()
                 }
             }
         }

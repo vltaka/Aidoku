@@ -42,7 +42,7 @@ struct SearchFilterHeaderView: View {
             } else {
                 // filters load in the background (a source may fetch
                 // them over the network); no spinner blocking the
-                // search page, chips appear when ready
+                // search page, icon buttons appear when ready
                 Color.clear.frame(height: 1)
             }
         }

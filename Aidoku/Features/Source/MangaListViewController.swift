@@ -6,6 +6,7 @@
 //
 
 import AidokuRunner
+import Combine
 import SwiftUI
 import UIKit
 
@@ -36,6 +37,9 @@ class MangaListViewController: MangaCollectionViewController {
     private var filterHeaderController: UIHostingController<AnyView>?
     private var filterHeaderHeightConstraint: NSLayoutConstraint?
     private var filterHeaderMeasuredWidth: CGFloat = 0
+
+    private var favoriteButtonItem: UIBarButtonItem?
+    private var favoriteCancellable: AnyCancellable?
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -84,10 +88,101 @@ class MangaListViewController: MangaCollectionViewController {
         if getFilteredEntries != nil {
             installFilterHeader()
         }
+
+        updateFavoriteButton()
     }
 
-    /// Host the filter chips without a full-width material behind them.
-    /// Each chip supplies its own background, like the source search row.
+    // MARK: - Favorite author/tag
+
+    /// The author or tag this page is a list for, if it is one.
+    /// Callers open those pages with a single preset condition in
+    /// `baseFilters` plus `getFilteredEntries`: an author is a
+    /// text filter with id "author" (its value is the name), a
+    /// tag is the genre filter matching the tag (the title is
+    /// the tag's original name). Ordinary lists — home filter
+    /// items, listings — set `getEntries` instead and get no
+    /// heart.
+    private var favoriteTarget: (kind: FavoriteStore.Kind, name: String)? {
+        guard
+            getFilteredEntries != nil,
+            baseFilters.count == 1,
+            let title,
+            !title.isEmpty
+        else {
+            return nil
+        }
+        if case let .text(id, value) = baseFilters[0], id == "author" {
+            return (.author, value)
+        }
+        return (.tag, title)
+    }
+
+    /// Show the heart in the top-right for author/tag lists,
+    /// filled when already favorited. Reads and writes the same
+    /// FavoriteStore as the details page's long-press menu and
+    /// the favorites page, and stays in sync with changes made
+    /// there while this page is in the stack.
+    private func updateFavoriteButton() {
+        guard let target = favoriteTarget else {
+            if let favoriteButtonItem {
+                navigationItem.rightBarButtonItems?.removeAll { $0 === favoriteButtonItem }
+                self.favoriteButtonItem = nil
+            }
+            return
+        }
+
+        if favoriteCancellable == nil {
+            // objectWillChange fires just before the store
+            // mutates, so re-read it on the next runloop turn
+            favoriteCancellable = FavoriteStore.shared.objectWillChange
+                .sink { [weak self] _ in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.updateFavoriteButton()
+                    }
+                }
+        }
+
+        let isFavorite = FavoriteStore.shared.isFavorite(
+            kind: target.kind,
+            sourceKey: source.key,
+            name: target.name
+        )
+        let image = UIImage(systemName: isFavorite ? "heart.fill" : "heart")
+
+        if let favoriteButtonItem {
+            favoriteButtonItem.image = image
+            favoriteButtonItem.tintColor = isFavorite ? .systemRed : .secondaryLabel
+            favoriteButtonItem.accessibilityLabel = isFavorite ? "取消收藏" : "收藏"
+        } else {
+            let item = UIBarButtonItem(
+                image: image,
+                style: .plain,
+                target: self,
+                action: #selector(toggleFavorite)
+            )
+            item.tintColor = isFavorite ? .systemRed : .secondaryLabel
+            item.accessibilityLabel = isFavorite ? "取消收藏" : "收藏"
+            favoriteButtonItem = item
+            // first in the array is the rightmost button
+            var items = navigationItem.rightBarButtonItems ?? []
+            items.insert(item, at: 0)
+            navigationItem.rightBarButtonItems = items
+        }
+    }
+
+    @objc private func toggleFavorite() {
+        guard let target = favoriteTarget else { return }
+        FavoriteStore.shared.toggle(
+            kind: target.kind,
+            sourceKey: source.key,
+            name: target.name
+        )
+        updateFavoriteButton()
+    }
+
+    /// Host the filter icon buttons without a full-width material
+    /// behind them. Each button supplies its own background, like
+    /// the source search row.
     private func installFilterHeader() {
         let headerController = UIHostingController(rootView: makeFilterHeaderView())
         headerController.view.backgroundColor = .clear
@@ -144,10 +239,7 @@ class MangaListViewController: MangaCollectionViewController {
                 filters: filtersBinding,
                 search: .constant(""),
                 enabledFilters: enabledFiltersBinding,
-                filtersEmpty: filtersEmptyBinding,
-                onFilterButtonClick: { [weak self] in
-                    self?.presentFilterSheet()
-                }
+                filtersEmpty: filtersEmptyBinding
             )
             .padding(.top, 11)
         )
@@ -190,28 +282,6 @@ class MangaListViewController: MangaCollectionViewController {
         }
     }
 
-    private func presentFilterSheet() {
-        let enabledFiltersBinding = Binding<[FilterValue]>(
-            get: { [weak self] in self?.enabledFilters ?? [] },
-            set: { [weak self] newValue in
-                guard let self, newValue != enabledFilters else { return }
-                enabledFilters = newValue
-                if loaded {
-                    reloadWithFilters()
-                }
-            }
-        )
-        let sheetController = UIHostingController(
-            rootView: FilterListSheetView(
-                sourceKey: source.key,
-                filters: filterDefinitions ?? [],
-                search: .constant(""),
-                enabledFilters: enabledFiltersBinding
-            )
-        )
-        present(sheetController, animated: true)
-    }
-
     private func reloadWithFilters() {
         // a still-queued request for the old filters must not
         // land on top of the new query when it finally returns
@@ -246,6 +316,9 @@ class MangaListViewController: MangaCollectionViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // the favorite may have been toggled on the details or
+        // favorites page while this page was underneath
+        updateFavoriteButton()
         guard !loaded else { return }
         loaded = true
         Task {

@@ -58,7 +58,13 @@ class AggregateSearchViewController: UIViewController {
             searchText: searchTextBinding,
             searchCommitToggle: searchCommitToggleBinding,
             filters: .constant([]),
-            openResult: open(result:),
+            // weak capture: a bare open(result:) method reference
+            // strongly captures self, and the hosting controller
+            // retains this root view — VC → hosting → root view →
+            // closure → VC leaked the whole page on every open
+            openResult: { [weak self] result in
+                self?.open(result: result)
+            },
             dismissKeyboard: { [weak self] in
                 self?.searchController.searchBar.resignFirstResponder()
             },
@@ -72,13 +78,18 @@ class AggregateSearchViewController: UIViewController {
             source: scopeSource,
             filters: Binding(
                 get: { [weak self] in self?.sourceFilters },
-                set: { [weak self] in self?.sourceFilters = $0 }
+                set: { [weak self] in
+                    // a slow filter load for the previous scope
+                    // source must not land on the new one
+                    guard self?.scopeSource?.key == scopeSource.key else { return }
+                    self?.sourceFilters = $0
+                }
             ),
             search: searchTextBinding,
             enabledFilters: Binding(
                 get: { [weak self] in self?.enabledSourceFilters ?? [] },
                 set: { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.scopeSource?.key == scopeSource.key else { return }
                     self.enabledSourceFilters = $0
                     self.viewModel.searchFilters = $0
                     self.saveSourceFilters()
@@ -87,30 +98,18 @@ class AggregateSearchViewController: UIViewController {
                 }
             ),
             filtersEmpty: Binding(get: { false }, set: { _ in })
-        ) { [weak self] in
-            guard let self, let scopeSource = self.scopeSource else { return }
-            let sheet = FilterListSheetView(
-                sourceKey: scopeSource.key,
-                filters: self.sourceFilters ?? [],
-                search: self.searchTextBinding,
-                enabledFilters: Binding(
-                    get: { [weak self] in self?.enabledSourceFilters ?? [] },
-                    set: { [weak self] in
-                        guard let self else { return }
-                        self.enabledSourceFilters = $0
-                        self.viewModel.searchFilters = $0
-                        self.saveSourceFilters()
-                        self.updateHostingControllers()
-                        self.viewModel.forceResearch()
-                    }
-                )
-            )
-            self.present(UIHostingController(rootView: sheet), animated: true)
-        }
+        )
+        // no onFilterButtonClick: the all-filters panel button
+        // is gone from FilterHeaderView (each filter is edited
+        // from its own icon button), so a FilterListSheetView
+        // sheet presented from here could never be triggered
     }
 
     private lazy var mainHostingController = UIHostingController(rootView: mainView)
     private var filterHostingController: UIHostingController<SearchFilterHeaderView>?
+    // which source the filter hosting controller was built for;
+    // switching single-source scope A→B must rebuild it (below)
+    private var filterHostingSourceKey: String?
     private let globeButton = UIButton(type: .system)
 
     override func viewDidLoad() {
@@ -174,6 +173,14 @@ class AggregateSearchViewController: UIViewController {
         }
         applyScope()
         updateGlobeMenu()
+        // a query typed before the sources finished loading was
+        // searched against an empty source list, and the view
+        // model now considers that query already-searched — the
+        // same word would never search again. Re-run it now that
+        // the sources are actually in
+        if !searchText.isEmpty {
+            viewModel.forceResearch()
+        }
     }
 
     private func updateGlobeMenu() {
@@ -203,6 +210,9 @@ class AggregateSearchViewController: UIViewController {
     }
 
     private func applyScope() {
+        // centre title follows the scope: the single source's
+        // name, or 聚合搜索 for the all-sources scope
+        title = scopeSource?.name ?? NSLocalizedString("聚合搜索")
         if let scopeSource {
             viewModel.sources = [scopeSource]
             // restore this source's saved filter selection
@@ -230,15 +240,27 @@ class AggregateSearchViewController: UIViewController {
     private func updateScopeBar() {
         let showsFilters = scopeSource != nil
         searchController.searchBar.showsScopeBar = showsFilters
-        guard showsFilters, let filterHeaderView else {
+        guard showsFilters, let scopeSource, let filterHeaderView else {
             filterHostingController?.view.removeFromSuperview()
             filterHostingController = nil
+            filterHostingSourceKey = nil
             return
         }
         searchController.searchBar.scopeButtonTitles = [""]
         searchController.searchBar.scopeBarBackgroundImage = UIImage()
         (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
 
+        if filterHostingSourceKey != scopeSource.key {
+            // A→B direct switch: swapping rootView for the same
+            // view type keeps the SwiftUI identity, so the header's
+            // .task (which loads the filter definition) never
+            // re-runs — an uncached B stayed blank forever while
+            // its saved filters silently applied. A fresh hosting
+            // controller gives B a fresh identity and load
+            filterHostingController?.view.removeFromSuperview()
+            filterHostingController = nil
+            filterHostingSourceKey = scopeSource.key
+        }
         if filterHostingController == nil {
             let hosting = UIHostingController(rootView: filterHeaderView)
             hosting.view.backgroundColor = .clear
@@ -285,12 +307,13 @@ class AggregateSearchViewController: UIViewController {
             let sourceController = SourceViewController(source: legacySource)
             sourceController.hidesListings = true
             sourceController.navigationItem.searchController?.searchBar.text = searchText
-            Task {
-                await sourceController.viewModel.setTitleQuery(searchText)
+            let query = searchText
+            Task { [weak self] in
+                await sourceController.viewModel.setTitleQuery(query)
                 await sourceController.viewModel.setCurrentPage(1)
                 await sourceController.viewModel.setManga(result.result.entries.map { $0.toOld().toInfo() })
                 await sourceController.viewModel.setHasMore(result.result.hasNextPage)
-                navigationController?.pushViewController(sourceController, animated: true)
+                self?.navigationController?.pushViewController(sourceController, animated: true)
             }
         } else {
             // that source's results page, with its filter chips row

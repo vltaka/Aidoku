@@ -76,8 +76,12 @@ class BrowseHomeViewController: UIViewController {
     private var searchText: String = ""
     private var searchResultsBottomConstraint: NSLayoutConstraint?
     // recent searches shown while the query is empty (same store
-    // as aggregate search)
-    private var searchHistoryHostingController: UIHostingController<SearchHistoryView>?
+    // as aggregate search). AnyView + a reload token: replacing
+    // rootView with the same view type keeps the old @State
+    // history snapshot, so each re-show bumps the token to force
+    // a fresh identity (and a fresh read of the store)
+    private var searchHistoryHostingController: UIHostingController<AnyView>?
+    private var searchHistoryReloadToken = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -668,9 +672,60 @@ class BrowseHomeViewController: UIViewController {
         } else {
             listings.map { $0.name }
         }
-        listingButton.menu = UIMenu(children: options.enumerated().map { offset, name in
-            UIAction(title: name, state: offset == listingSelection ? .on : .off) { [weak self] _ in
-                self?.sourceController?.selectListing(offset)
+        // listings named "大类·子类" collapse into a submenu per
+        // 大类 (first-appearance order); plain names (主页/更新/
+        // 日排行…) stay top-level. Offsets are captured verbatim
+        // from the enumerated options — providesHome puts 主页 at
+        // offset 0 — so grouping never shifts selectListing's index
+        enum ListingMenuNode {
+            case plain(offset: Int, name: String)
+            case group(category: String)
+        }
+        var nodes: [ListingMenuNode] = []
+        var groupItems: [String: [(offset: Int, name: String)]] = [:]
+        for (offset, name) in options.enumerated() {
+            if let separator = name.firstIndex(of: "·") {
+                let category = String(name[..<separator])
+                    .trimmingCharacters(in: .whitespaces)
+                let subclass = String(name[name.index(after: separator)...])
+                    .trimmingCharacters(in: .whitespaces)
+                if !category.isEmpty && !subclass.isEmpty {
+                    if groupItems[category] == nil {
+                        nodes.append(.group(category: category))
+                    }
+                    groupItems[category, default: []].append((offset: offset, name: subclass))
+                    continue
+                }
+            }
+            nodes.append(.plain(offset: offset, name: name))
+        }
+        let selection = listingSelection
+        listingButton.menu = UIMenu(children: nodes.map { node -> UIMenuElement in
+            switch node {
+                case let .plain(offset, name):
+                    return UIAction(
+                        title: name,
+                        state: offset == selection ? .on : .off
+                    ) { [weak self] _ in
+                        self?.sourceController?.selectListing(offset)
+                    }
+                case let .group(category):
+                    let items = groupItems[category] ?? []
+                    // the 大类 row shows the current 子类 as its
+                    // subtitle when the selection lives in this group
+                    let selectedSubclass = items.first { $0.offset == selection }?.name
+                    return UIMenu(
+                        title: category,
+                        subtitle: selectedSubclass,
+                        children: items.map { item in
+                            UIAction(
+                                title: item.name,
+                                state: item.offset == selection ? .on : .off
+                            ) { [weak self] _ in
+                                self?.sourceController?.selectListing(item.offset)
+                            }
+                        }
+                    )
             }
         })
         listingButton.isEnabled = !options.isEmpty
@@ -842,7 +897,12 @@ class BrowseHomeViewController: UIViewController {
             source: source,
             filters: Binding(
                 get: { [weak self] in self?.searchFilters },
-                set: { [weak self] in self?.searchFilters = $0 }
+                set: { [weak self] in
+                    // a slow filter load for a previous source must
+                    // not land in this source's overlay
+                    guard self?.currentSource?.key == source.key else { return }
+                    self?.searchFilters = $0
+                }
             ),
             search: Binding(
                 get: { [weak self] in self?.searchText ?? "" },
@@ -877,16 +937,45 @@ class BrowseHomeViewController: UIViewController {
                 filters: self.searchFilters ?? [],
                 search: Binding(
                     get: { [weak self] in self?.searchText ?? "" },
-                    set: { [weak self] in self?.searchText = $0 }
+                    set: { [weak self] in
+                        guard let self else { return }
+                        // applying a saved search writes search first,
+                        // then enabledFilters (FilterListSheetView
+                        // onDisappear). Sync the field and the results
+                        // page now, but don't load yet: the
+                        // enabledFilters write right after triggers
+                        // the single reload, with the new query and
+                        // the new filters together. Syncing only
+                        // self.searchText left the results page on
+                        // the old query, so it re-searched the old
+                        // word with the saved filters
+                        self.searchText = $0
+                        self.searchField?.text = $0
+                        self.searchResultsController?.searchText = $0
+                        self.updateSearchHistoryVisibility()
+                    }
                 ),
                 enabledFilters: Binding(
                     get: { [weak self] in self?.enabledSearchFilters ?? [] },
                     set: { [weak self] in
                         guard let self else { return }
+                        let filtersChanged = $0 != self.enabledSearchFilters
                         self.enabledSearchFilters = $0
+                        // didSet on the results page reloads with its
+                        // (now synced) searchText when filters change
                         self.searchResultsController?.enabledFilters = $0
                         self.saveSearchFilters()
                         self.refreshSearchFilterHeader()
+                        if !filtersChanged {
+                            // saved search with unchanged filters: the
+                            // didSet above skipped its reload, but the
+                            // query may have changed — load explicitly
+                            self.searchResultsController?.viewModel.loadManga(
+                                searchText: self.searchText,
+                                filters: $0,
+                                force: true
+                            )
+                        }
                     }
                 )
             )
@@ -906,20 +995,23 @@ class BrowseHomeViewController: UIViewController {
         }
     }
 
-    private func searchHistoryView() -> SearchHistoryView {
-        SearchHistoryView { [weak self] query in
-            guard let self else { return }
-            self.searchText = query
-            self.searchField?.text = query
-            self.searchResultsController?.searchText = query
-            SearchHistoryStore.record(query)
-            self.updateSearchHistoryVisibility()
-            self.searchResultsController?.viewModel.loadManga(
-                searchText: query,
-                filters: self.enabledSearchFilters,
-                force: true
-            )
-        }
+    private func searchHistoryView() -> AnyView {
+        AnyView(
+            SearchHistoryView { [weak self] query in
+                guard let self else { return }
+                self.searchText = query
+                self.searchField?.text = query
+                self.searchResultsController?.searchText = query
+                SearchHistoryStore.record(query)
+                self.updateSearchHistoryVisibility()
+                self.searchResultsController?.viewModel.loadManga(
+                    searchText: query,
+                    filters: self.enabledSearchFilters,
+                    force: true
+                )
+            }
+            .id(searchHistoryReloadToken)
+        )
     }
 
     private func updateSearchHistoryVisibility() {
@@ -927,7 +1019,11 @@ class BrowseHomeViewController: UIViewController {
         let show = searchText.isEmpty
         if show && history.view.isHidden {
             // reload: entries may have been recorded since the
-            // overlay opened
+            // overlay opened (e.g. the query just searched, then
+            // cleared). Bumping the token changes the view's
+            // identity so its @State snapshot is re-read from the
+            // store instead of surviving the rootView swap
+            searchHistoryReloadToken += 1
             history.rootView = searchHistoryView()
         }
         history.view.isHidden = !show
