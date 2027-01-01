@@ -30,6 +30,14 @@ struct HeroCarouselView: View {
     // true while a horizontal drag is locked, so the page can
     // disable its own scrolling for the duration
     var isDraggingBinding: Binding<Bool>?
+    // bumped by the owner only on a genuine redraw (home
+    // pull-to-refresh / new pool), which restarts from the
+    // first cover. Item changes alone must not reset: a
+    // cover-failure swap on the home carousel and the
+    // listing carousel's provisional-to-final redraw both
+    // replace items in place and keep the current index
+    // instead of snapping back to the first cover (glak)
+    var resetID: Int = 0
 
     // continuous scroll position: integer = a cover centered,
     // fraction = mid-swipe. Offset/scale/tilt/title/tint are
@@ -54,8 +62,23 @@ struct HeroCarouselView: View {
     // pauses and re-times, no long pause)
     @State private var timerResetID = 0
     @State private var isVisible = false
+    // manga key a tint retry chain is already running for,
+    // so repeated reportTint calls don't stack chains
+    @State private var tintRetryKey: String?
+    // bumped whenever a retry chain starts or the carousel
+    // disappears, so a chain scheduled before disappearing
+    // can never report afterwards and overwrite the tint of
+    // whatever replaced this carousel
+    @State private var tintRetryGeneration = 0
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
+    // reserved title-block height, scaled with Dynamic Type:
+    // two title3 lines (~48) + subtitle + synopsis + spacing
+    // is ~96 at the default size. The old 72 reservation let
+    // a long (two-line) title with subtitle and synopsis
+    // overflow the carousel's fixed height and draw over
+    // the dots and the section below
+    @ScaledMetric(relativeTo: .title3) private var titleBlockHeight: CGFloat = 98
     @EnvironmentObject private var path: NavigationCoordinator
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -205,7 +228,7 @@ struct HeroCarouselView: View {
                         }
                     }
                     .padding(.horizontal, 24)
-                    .frame(minHeight: 72, alignment: .top)
+                    .frame(minHeight: titleBlockHeight, alignment: .top)
                     // title cross-fades with swipe progress
                     .opacity(max(0, 1 - abs(position - position.rounded()) * 1.6))
                 }
@@ -218,7 +241,11 @@ struct HeroCarouselView: View {
                                 .frame(width: 7, height: 7)
                         }
                     }
-                    .padding(.top, 24)
+                    // no extra top padding: the title block's
+                    // reserved height now covers the long-title
+                    // case, and the stack spacing is the gap
+                    // below it (the old +24 only balanced the
+                    // too-small 72pt reservation)
                 }
             }
             .frame(width: width)
@@ -244,13 +271,44 @@ struct HeroCarouselView: View {
         .onChange(of: position) { _ in
             reportTint(animated: !isDragging)
         }
-        .onChange(of: items.count) { count in
-            if count <= 1 { position = 0 }
-        }
-        .onChange(of: items.map { $0.key }) { _ in
+        .onChange(of: resetID) { _ in
             position = 0
             scrollCommandID += 1
             scrollCommand = .init(id: scrollCommandID, action: .reset)
+            reportTint()
+        }
+        .onChange(of: items.count) { count in
+            guard count > 0 else {
+                position = 0
+                tintRetryKey = nil
+                tintRetryGeneration += 1
+                onTintChange?(nil, true)
+                return
+            }
+            // the ring size changed under the current
+            // position (provisional draw -> final draw, a
+            // smaller listing, ...): fold the position into
+            // the new ring and re-sync the paging overlay to
+            // it. Leaving either side stale put the overlay
+            // offset outside its new content size or on a
+            // different cover than the one rendered
+            var normalized = position.truncatingRemainder(
+                dividingBy: Double(count)
+            )
+            if normalized < 0 {
+                normalized += Double(count)
+            }
+            if count == 1 {
+                normalized = 0
+            }
+            position = normalized
+            scrollCommandID += 1
+            scrollCommand = .init(
+                id: scrollCommandID,
+                action: .sync(normalized)
+            )
+        }
+        .onChange(of: items.map { $0.key }) { _ in
             reportTint()
         }
         .onAppear {
@@ -259,6 +317,12 @@ struct HeroCarouselView: View {
         }
         .onDisappear {
             isVisible = false
+            // kill any pending tint retry: it must not fire
+            // after this carousel is gone and overwrite the
+            // replacement page's tint. onAppear reports (and
+            // re-arms the retry) again on return
+            tintRetryKey = nil
+            tintRetryGeneration += 1
             // never leave the page scroll locked if the
             // carousel goes away mid-drag
             if isDragging {
@@ -310,13 +374,15 @@ struct HeroCarouselView: View {
         return width
     }
 
+    // cover + spacing + title block (98 at default Dynamic
+    // Type; the live view scales it) + spacing + dots
     static func totalHeight(containerSize: CGSize) -> CGFloat {
-        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 72 + 18 + 24 + 7
+        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 98 + 18 + 7
     }
 
     private var carouselHeight: CGFloat {
         let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 18 + 72 + 18 + 24 + 7
+        return coverHeight + 18 + titleBlockHeight + 18 + 7
     }
 
     // status · author · page count on one line (glak)
@@ -379,7 +445,15 @@ struct HeroCarouselView: View {
     }
 
     private func reportTint(animated: Bool = true) {
-        guard let onTintChange, items.count > 0 else { return }
+        guard let onTintChange else { return }
+        guard items.count > 0 else {
+            // no carousel, no tint: clear whatever a previous
+            // carousel left on the page
+            tintRetryKey = nil
+            tintRetryGeneration += 1
+            onTintChange(nil, animated)
+            return
+        }
         // interpolate between the two covers the position sits
         // between, so the page tint moves with the swipe
         let lower = Int(position.rounded(.down))
@@ -391,6 +465,7 @@ struct HeroCarouselView: View {
         }
         if fraction < 0.01 || items.count == 1 {
             if let color = color(at: lower) {
+                tintRetryKey = nil
                 onTintChange(color, animated)
             } else {
                 retryTint(animated: animated)
@@ -398,19 +473,70 @@ struct HeroCarouselView: View {
             return
         }
         if let first = color(at: lower), let second = color(at: lower + 1) {
+            tintRetryKey = nil
             onTintChange(first.blendedToward(second, fraction: CGFloat(fraction)), animated)
         } else if let color = color(at: clampedIndex) {
+            tintRetryKey = nil
             onTintChange(color, animated)
+        } else {
+            retryTint(animated: animated)
         }
     }
 
     private func retryTint(animated: Bool) {
-        // cover not in memory cache yet; retry once shortly,
-        // unless the carousel has moved on meanwhile
-        let mangaKey = items[safe: clampedIndex]?.key
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            guard items[safe: clampedIndex]?.key == mangaKey else { return }
-            reportTint(animated: animated)
+        // cover not in memory cache yet. On a cold start the
+        // centered cover can take seconds to load, and the
+        // old single retry at 0.8s usually fired before it
+        // landed — after that nothing ever reported again,
+        // so the page sat on the plain (black in dark mode)
+        // background until the user swiped. Keep retrying
+        // until the cover is in, unless the carousel has
+        // moved on meanwhile
+        guard let mangaKey = items[safe: clampedIndex]?.key,
+              tintRetryKey != mangaKey
+        else { return }
+        tintRetryKey = mangaKey
+        tintRetryGeneration += 1
+        scheduleTintRetry(
+            key: mangaKey,
+            animated: animated,
+            attempt: 0,
+            generation: tintRetryGeneration
+        )
+    }
+
+    private func scheduleTintRetry(
+        key: String,
+        animated: Bool,
+        attempt: Int,
+        generation: Int
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // a chain from before a disappear (or superseded
+            // by a newer chain) never reports
+            guard tintRetryKey == key,
+                  tintRetryGeneration == generation
+            else { return }
+            guard items[safe: clampedIndex]?.key == key else {
+                tintRetryKey = nil
+                return
+            }
+            let cover = items[safe: clampedIndex]?.cover ?? ""
+            if CoverImageMemoryCache.shared.image(
+                for: cover, downsampleWidth: 500
+            ) != nil {
+                tintRetryKey = nil
+                reportTint(animated: animated)
+            } else if attempt < 24 {
+                scheduleTintRetry(
+                    key: key,
+                    animated: animated,
+                    attempt: attempt + 1,
+                    generation: generation
+                )
+            } else {
+                tintRetryKey = nil
+            }
         }
     }
 }
@@ -435,6 +561,9 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         enum Action: Equatable {
             case advance(Int)
             case reset
+            // re-center the overlay on this ring position
+            // after the item count changed under it
+            case sync(Double)
         }
         let id: Int
         let action: Action
@@ -550,17 +679,49 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
             scrollView.isScrollEnabled = itemCount > 1
             let sizeChanged = step != self.step || itemCount != self.itemCount
             guard !configured || sizeChanged else { return }
-            // preserve the current page across resize/rotation
-            let page = configured && self.step > 0
-                ? Int((scrollView.contentOffset.x / self.step).rounded())
-                : middlePageFor(itemCount)
+            // preserve the current page across resize/rotation.
+            // A count change is different: the raw page belongs
+            // to the old ring (its middle copy sits elsewhere,
+            // and the page can fall outside the new content
+            // size entirely), so carry over the ring position
+            // folded into the new count and re-center on the
+            // new middle copy, matching the position the
+            // SwiftUI side normalizes to
+            let page: CGFloat
+            if configured, self.step > 0, self.itemCount > 0,
+               itemCount != self.itemCount {
+                let raw = scrollView.contentOffset.x / self.step
+                    - CGFloat(middlePage)
+                let oldCount = CGFloat(self.itemCount)
+                var position = raw.truncatingRemainder(dividingBy: oldCount)
+                if position < 0 {
+                    position += oldCount
+                }
+                if itemCount == 1 {
+                    position = 0
+                } else if position >= CGFloat(itemCount) {
+                    position = position.truncatingRemainder(
+                        dividingBy: CGFloat(itemCount)
+                    )
+                }
+                page = CGFloat(middlePageFor(itemCount)) + position
+                lastReportedPosition = Double(position)
+            } else if configured, self.step > 0 {
+                page = CGFloat(
+                    Int((scrollView.contentOffset.x / self.step).rounded())
+                )
+            } else {
+                page = CGFloat(middlePageFor(itemCount))
+            }
             self.step = step
             self.itemCount = itemCount
             scrollView.contentSize = CGSize(
                 width: step * CGFloat(itemCount * Self.copies),
                 height: scrollView.bounds.height
             )
-            let target = CGPoint(x: CGFloat(page) * step, y: 0)
+            // never leave the offset outside the content
+            let maxPage = CGFloat(itemCount * Self.copies - 1)
+            let target = CGPoint(x: min(max(page, 0), maxPage) * step, y: 0)
             if scrollView.contentOffset != target {
                 // set without delegate noise: same visual
                 // position, and reporting it mid-update would
@@ -595,6 +756,23 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
                 scrollView.contentOffset = CGPoint(x: CGFloat(middlePage) * step, y: 0)
                 scrollView.delegate = delegate
                 lastReportedPosition = 0
+            case .sync(let position):
+                let count = Double(itemCount)
+                var normalized = position.truncatingRemainder(dividingBy: count)
+                if normalized < 0 {
+                    normalized += count
+                }
+                if itemCount == 1 {
+                    normalized = 0
+                }
+                let delegate = scrollView.delegate
+                scrollView.delegate = nil
+                scrollView.contentOffset = CGPoint(
+                    x: (CGFloat(middlePage) + CGFloat(normalized)) * step,
+                    y: 0
+                )
+                scrollView.delegate = delegate
+                lastReportedPosition = normalized
             }
         }
 

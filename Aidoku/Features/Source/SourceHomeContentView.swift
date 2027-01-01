@@ -30,6 +30,22 @@ struct SourceHomeContentView: View {
     @State private var carouselItems: [AidokuRunner.Manga] = []
     @State private var carouselFingerprint: Int = 0
     @State private var carouselSeed: Int = 0
+    // bumped only on a genuine home redraw (new pool /
+    // pull-to-refresh) so the carousel restarts at the first
+    // cover; a cover-failure swap replaces one item without
+    // bumping it and keeps the current position (glak)
+    @State private var carouselResetID: Int = 0
+    // keys whose detail backfill already landed (or failed)
+    // for the current draw, so resuming a cancelled backfill
+    // only fetches what's still missing
+    @State private var carouselDetailedKeys: Set<String> = []
+    @State private var carouselDetailInFlightKeys: Set<String> = []
+    @State private var carouselDetailInFlightFingerprint: Int?
+    @State private var carouselDetailGeneration: Int = 0
+    // set when onDisappear cancels carousel work, consumed by
+    // onAppear to resume it on return
+    @State private var suspendedHomeCarouselDetail = false
+    @State private var suspendedListingCarousel = false
     // horizontal carousel drag in flight: lock page scrolling
     // so the two gestures don't fight (glak)
     @State private var carouselDragging = false
@@ -44,12 +60,36 @@ struct SourceHomeContentView: View {
     // hero carousel too, drawn from that listing's first 100
     // entries (with the listing filters applied, when set).
     // Separate from the home carousel above so switching back
-    // to home never redraws it. The pool is fetched page by
-    // page in the background until it holds 100 or the listing
-    // runs out, and only then drawn from, so the 8 really are
-    // random across the first 100 — not just the first page
+    // to home never redraws it. Waiting for all 100 before
+    // showing anything left the top of the page empty for
+    // several page fetches, so the carousel now appears
+    // immediately with a provisional draw from the entries
+    // already on screen (or the first fetched page), while
+    // the rest of the first 100 is fetched page by page in
+    // the background; once the pool is complete it redraws,
+    // so the settled 8 really are random across the first
+    // 100 — not just the first page
     @State private var listingCarouselItems: [AidokuRunner.Manga] = []
     @State private var listingCarouselPool: [AidokuRunner.Manga] = []
+    // false while the pool is still being topped up to 100:
+    // the items on screen are the provisional draw and the
+    // detail backfill (which would compete with the pool
+    // fetches on the source queue) waits for the final draw.
+    // True only when the pool really is the first 100 (or the
+    // whole listing, when it has fewer): a walk that errored
+    // or hit the page cap short of 100 is not complete and
+    // is never cached as such, so re-entering refetches it
+    @State private var listingCarouselPoolComplete = false
+    // the pool walk has ended, complete or not: the draw on
+    // screen is settled, so its detail backfill may run even
+    // when the pool itself stays uncached/incomplete
+    @State private var listingCarouselPoolSettled = false
+    @State private var listingCarouselPoolRunning = false
+    @State private var listingCarouselPoolGeneration: Int = 0
+    @State private var listingCarouselDetailedKeys: Set<String> = []
+    @State private var listingCarouselDetailInFlightKeys: Set<String> = []
+    @State private var listingCarouselDetailInFlightKey: String?
+    @State private var listingCarouselDetailGeneration: Int = 0
     @State private var listingCarouselKey: String = ""
     @State private var listingCarouselFailedCoverKeys: Set<String> = []
     @State private var listingCarouselTask: Task<(), Never>?
@@ -178,6 +218,17 @@ struct SourceHomeContentView: View {
                 .onChange(of: headerListingSelection) { value in
                     listingSwitchInFlight = true
                     loadListingTask?.cancel()
+                    // the outgoing page's carousel work dies
+                    // with the switch: a pool walk or detail
+                    // backfill left running would occupy the
+                    // source queue behind the incoming page
+                    // (and land its draw/backfill under it).
+                    // Listing items clear too, so no stale
+                    // carousel or tint survives the switch;
+                    // returning redraws from the cached pool
+                    // or refetches an incomplete one
+                    cancelListingCarouselWork(clearItems: true)
+                    cancelHomeCarouselDetail()
                     loadListingTask = Task {
                         defer { listingSwitchInFlight = false }
                         error = nil
@@ -201,6 +252,9 @@ struct SourceHomeContentView: View {
                             entries = []
                             listingHome = nil
                             loading = true
+                            // no carousel until the new pool
+                            // draws: drop the old tint now
+                            clearTintIfNoCarousel()
                             reader.scrollTo(0)
                             await loadListing()
                         } else {
@@ -212,14 +266,27 @@ struct SourceHomeContentView: View {
                             entries = []
                             listingHome = nil
                             listingSelection = value
+                            // a home without a carousel must not
+                            // keep the listing's tint
+                            clearTintIfNoCarousel()
                             reader.scrollTo(0)
 
                             if home == nil {
                                 loading = true
                                 homeFullyLoaded = false
                                 await loadHome()
+                                backfillCarouselDetails(
+                                    fingerprint: carouselFingerprint
+                                )
                             } else {
                                 loading = false
+                                // resume the detail backfill
+                                // cancelled when leaving home;
+                                // already-detailed items are
+                                // skipped inside
+                                backfillCarouselDetails(
+                                    fingerprint: carouselFingerprint
+                                )
                             }
                         }
                     }
@@ -270,23 +337,42 @@ struct SourceHomeContentView: View {
                 else { return }
                 listingSwitchInFlight = true
                 loadListingTask?.cancel()
+                // same as a listing switch: the unfiltered
+                // pool/backfill must not land under the
+                // filtered listing
+                cancelListingCarouselWork(clearItems: true)
+                cancelHomeCarouselDetail()
                 loadListingTask = Task {
                     defer { listingSwitchInFlight = false }
                     error = nil
                     entries = []
                     listingHome = nil
                     loading = true
+                    clearTintIfNoCarousel()
                     await loadListing()
                 }
             }
             .environmentObject(path)
             .onAppear {
                 containerWidth = geometry.size.width
+                resumeCarouselWorkAfterAppear()
             }
             .onDisappear {
-                carouselDetailTask?.cancel()
-                listingCarouselTask?.cancel()
-                listingCarouselDetailTask?.cancel()
+                // remember what was in flight so returning
+                // (from a detail page, another tab, ...) resumes
+                // it instead of leaving a provisional carousel
+                // that never completes or backfills
+                suspendedHomeCarouselDetail = showsCarousel
+                    && source.features.providesHome
+                    && listingSelection == 0
+                    && !carouselItems.isEmpty
+                suspendedListingCarousel = showsCarousel
+                    && (!source.features.providesHome || listingSelection != 0)
+                    && (listingCarouselPoolRunning
+                        || (listingCarouselPoolSettled
+                            && !listingCarouselItems.isEmpty))
+                cancelHomeCarouselDetail()
+                cancelListingCarouselWork()
             }
             .onChange(of: geometry.size.width) { width in
                 containerWidth = width
@@ -323,6 +409,10 @@ struct SourceHomeContentView: View {
                             onTintChange: onTintChange,
                             onCoverFailure: handleListingCarouselCoverFailure,
                             isDraggingBinding: $carouselDragging
+                            // no resetID: the provisional draw is
+                            // replaced by the final first-100
+                            // draw moments later and keeps the
+                            // current index
                         )
                         .padding(.top, 8)
                     }
@@ -398,7 +488,8 @@ struct SourceHomeContentView: View {
                     containerSize: carouselContainerSize(containerSize),
                     onTintChange: onTintChange,
                     onCoverFailure: handleCarouselCoverFailure,
-                    isDraggingBinding: $carouselDragging
+                    isDraggingBinding: $carouselDragging,
+                    resetID: carouselResetID
                 )
                 .padding(.top, 8)
             } else if showsCarousel
@@ -459,6 +550,14 @@ extension SourceHomeContentView {
         } else {
             loadListingTask?.cancel()
         }
+        if !initial {
+            // a reload refetches the pool / redraws the home
+            // carousel below; the previous walk/backfill must
+            // not keep running (or land) across it. Items stay
+            // on screen meanwhile
+            cancelListingCarouselWork()
+            cancelHomeCarouselDetail()
+        }
         if error != nil {
             withAnimation {
                 loading = true
@@ -483,6 +582,9 @@ extension SourceHomeContentView {
         homeFullyLoaded = false
         if source.features.providesHome && listingSelection == 0 {
             await loadHome()
+            // if the pool didn't change, updateCarousel didn't
+            // redraw or restart the backfill cancelled above
+            backfillCarouselDetails(fingerprint: carouselFingerprint)
         } else {
             if !initial {
                 // pull-to-refresh: the listing's first 100 may
@@ -555,6 +657,8 @@ extension SourceHomeContentView {
     }
 
     func loadEntries(initial: Bool = false) async {
+        // restored if a load-more fails, so it stays retryable
+        let previousHasMore = hasMore
         do {
             guard let listing = currentListing
             else { return }
@@ -589,6 +693,7 @@ extension SourceHomeContentView {
             } else if listingHome != nil {
                 // If we have a listing home (Home-like layout), we shouldn't paginate
                 // This prevents loading more when scrolling in Home-like view
+                listingLoadState = .allLoaded
                 return
             }
 
@@ -653,11 +758,95 @@ extension SourceHomeContentView {
         } catch {
             guard !Task.isCancelled else { return }
 
-            // the selection already flipped when the switch started,
-            // so the error view's retry targets the right listing
             loading = false
-            withAnimation {
-                self.error = error
+            if initial {
+                hasMore = false
+                listingLoadState = .notLoading
+                // the selection already flipped when the switch
+                // started, so the error view's retry targets the
+                // right listing
+                withAnimation {
+                    self.error = error
+                }
+            } else {
+                // load-more failed: keep the entries on screen
+                // (no full-page error) and restore the paging
+                // state the fetch consumed — hasMore was set
+                // false and the state left at .loading above,
+                // which together blocked every retry. The page
+                // never advanced, so the next scroll trigger
+                // refetches the same page
+                hasMore = previousHasMore
+                listingLoadState = hasMore ? .notLoading : .allLoaded
+            }
+        }
+    }
+
+    // MARK: Carousel work cancellation / tint / resume
+
+    private func cancelHomeCarouselDetail() {
+        carouselDetailTask?.cancel()
+        carouselDetailTask = nil
+        carouselDetailGeneration += 1
+        carouselDetailInFlightKeys = []
+        carouselDetailInFlightFingerprint = nil
+    }
+
+    private func cancelListingCarouselWork(clearItems: Bool = false) {
+        listingCarouselTask?.cancel()
+        listingCarouselTask = nil
+        listingCarouselDetailTask?.cancel()
+        listingCarouselDetailTask = nil
+        listingCarouselPoolGeneration += 1
+        listingCarouselPoolRunning = false
+        listingCarouselDetailGeneration += 1
+        listingCarouselDetailInFlightKeys = []
+        listingCarouselDetailInFlightKey = nil
+        if clearItems {
+            listingCarouselItems = []
+            listingCarouselPool = []
+            listingCarouselKey = ""
+            listingCarouselPoolComplete = false
+            listingCarouselPoolSettled = false
+            listingCarouselFailedCoverKeys = []
+            listingCarouselDetailedKeys = []
+        }
+    }
+
+    /// A page with no carousel carries no tint: clear whatever
+    /// the previous listing/home left behind instead of
+    /// keeping its color under a carousel-less page
+    private func clearTintIfNoCarousel() {
+        guard showsCarousel else { return }
+        let hasCarousel = source.features.providesHome && listingSelection == 0
+            ? !carouselItems.isEmpty
+            : !listingCarouselItems.isEmpty
+        if !hasCarousel {
+            onTintChange?(nil, true)
+        }
+    }
+
+    /// onDisappear cancels carousel work; returning resumes
+    /// exactly what was suspended: a pool walk restarts (an
+    /// incomplete pool was never cached), a settled draw only
+    /// resumes its missing detail backfill
+    private func resumeCarouselWorkAfterAppear() {
+        guard showsCarousel, hasLoaded else { return }
+        if suspendedHomeCarouselDetail {
+            suspendedHomeCarouselDetail = false
+            if listingSelection == 0 {
+                backfillCarouselDetails(fingerprint: carouselFingerprint)
+            }
+        }
+        if suspendedListingCarousel {
+            suspendedListingCarousel = false
+            guard !source.features.providesHome || listingSelection != 0,
+                  let listing = currentListing
+            else { return }
+            if listingCarouselPoolSettled {
+                backfillListingCarouselDetails(key: listingCarouselKey)
+            } else {
+                startListingCarouselPool(listing: listing)
             }
         }
     }
@@ -705,7 +894,12 @@ extension SourceHomeContentView {
         carouselFingerprint = fingerprint
         carouselPoolItems = Array(pool.prefix(100))
         carouselFailedCoverKeys = []
+        carouselDetailedKeys = []
         carouselItems = Array(carouselPoolItems.shuffled().prefix(8))
+        // a genuine redraw restarts at the first cover; the
+        // cover-failure swap below does not bump this
+        carouselResetID += 1
+        clearTintIfNoCarousel()
         backfillCarouselDetails(fingerprint: fingerprint)
     }
 
@@ -737,11 +931,31 @@ extension SourceHomeContentView {
     /// (source switch, pull-to-refresh) cancels the old fetch,
     /// and results only land if the pool is still current.
     private func backfillCarouselDetails(fingerprint: Int) {
-        carouselDetailTask?.cancel()
-        let items = carouselItems
+        // only what's still missing: resuming after a cancel
+        // (switch away and back, disappear and return) must
+        // not refetch details that already landed, and a
+        // resume while the same fetch is in flight is a no-op
+        let items = carouselItems.filter {
+            !carouselDetailedKeys.contains($0.key)
+        }
         guard !items.isEmpty else { return }
+        if carouselDetailInFlightFingerprint == fingerprint,
+           Set(items.map { $0.key }).isSubset(of: carouselDetailInFlightKeys) {
+            return
+        }
+        carouselDetailTask?.cancel()
+        carouselDetailGeneration += 1
+        let generation = carouselDetailGeneration
+        carouselDetailInFlightKeys = Set(items.map { $0.key })
+        carouselDetailInFlightFingerprint = fingerprint
         let source = source
         carouselDetailTask = Task {
+            defer {
+                if carouselDetailGeneration == generation {
+                    carouselDetailInFlightKeys = []
+                    carouselDetailInFlightFingerprint = nil
+                }
+            }
             // covers first, details after: building a cover
             // request goes through the source's image-request
             // hook, which shares the source runner's serial
@@ -758,15 +972,21 @@ extension SourceHomeContentView {
             await Self.prefetchCarouselCovers(source: source, items: items)
             for item in items {
                 if Task.isCancelled { return }
-                guard let fetched = try? await source.getMangaUpdate(
+                let fetched = try? await source.getMangaUpdate(
                     manga: item,
                     needsDetails: true,
                     needsChapters: false
-                ) else { continue }
+                )
                 if Task.isCancelled { return }
-                guard carouselFingerprint == fingerprint,
+                guard carouselDetailGeneration == generation,
+                      carouselFingerprint == fingerprint,
                       let index = carouselItems.firstIndex(where: { $0.key == item.key })
                 else { continue }
+                // attempted either way: a failed detail keeps
+                // the title-only item and isn't retried on
+                // every resume
+                carouselDetailedKeys.insert(item.key)
+                guard let fetched else { continue }
                 // keep the home-list cover: swapping in the
                 // detail cover (different URL, or nil) made
                 // already-shown covers reload from the white
@@ -879,7 +1099,11 @@ extension SourceHomeContentView {
     /// selection on the same filter, so picking another
     /// subclass/sort in the buttons cannot escape the
     /// listing the user is standing in; the remaining
-    /// filters apply inside that scope.
+    /// filters apply inside that scope. The filter bar
+    /// mirrors this: it receives the same constraint as
+    /// its lockedFilterValue, so that filter's menu shows
+    /// the locked value checked and disabled instead of a
+    /// selection this request would override.
     private func fetchListingPage(
         listing: AidokuRunner.Listing,
         page: Int
@@ -1021,29 +1245,40 @@ extension SourceHomeContentView {
         return "\(source.key)|\(listingId)|\(filters)"
     }
 
-    /// Fetches the listing's first 100 entries (filters
-    /// applied) behind the already-shown grid, then draws 8.
-    /// Seeded with the entries already on screen so only the
-    /// missing pages are requested; a pool fetched earlier
-    /// this session draws immediately. A listing/filter
-    /// switch cancels the fetch, and results only land if the
-    /// key is still current.
+    /// Shows the listing carousel right away and tops its
+    /// pool up to the listing's first 100 entries (filters
+    /// applied) behind the already-shown grid. Seeded with
+    /// the entries already on screen so only the missing
+    /// pages are requested; a pool fetched earlier this
+    /// session draws its final 8 immediately. A
+    /// listing/filter switch cancels the fetch, and results
+    /// only land if the key is still current.
     private func startListingCarouselPool(listing: AidokuRunner.Listing) {
         guard showsCarousel else { return }
         let key = listingCarouselPoolKey()
         if key == listingCarouselKey, !listingCarouselItems.isEmpty,
            listingCarouselPools[key] != nil {
+            // already settled from the cached pool; only a
+            // cancelled detail backfill may need resuming
+            backfillListingCarouselDetails(key: key)
             return
         }
-        listingCarouselTask?.cancel()
+        cancelListingCarouselWork()
+        let generation = listingCarouselPoolGeneration
         listingCarouselKey = key
         listingCarouselItems = []
         listingCarouselPool = []
+        listingCarouselPoolComplete = false
+        listingCarouselPoolSettled = false
         listingCarouselFailedCoverKeys = []
+        listingCarouselDetailedKeys = []
 
         if let cached = listingCarouselPools[key] {
             listingCarouselPool = cached
+            listingCarouselPoolComplete = true
+            listingCarouselPoolSettled = true
             drawListingCarousel()
+            clearTintIfNoCarousel()
             return
         }
 
@@ -1053,31 +1288,73 @@ extension SourceHomeContentView {
         // another page exists; with none (Home-like layout) the
         // walk itself finds the end
         let seedHasMore = seed.isEmpty || hasMore
-        let source = source
+        // provisional draw from what's already on screen, in
+        // the same pass that lands the grid — no waiting for
+        // the remaining pages (glak: carousel appears slowly).
+        // Its covers are the grid's covers, already requested,
+        // so this costs no extra source-queue work. Entries on
+        // screen may already cover the whole pool (scrolled
+        // deep, or a one-page listing): then this draw is the
+        // final one and nothing is fetched at all
+        var seedPool: [AidokuRunner.Manga] = []
+        var seedSeen: Set<String> = []
+        for manga in seed where Self.hasUsableCover(manga) {
+            if seedSeen.insert(manga.key).inserted {
+                seedPool.append(manga)
+            }
+        }
+        if !seedPool.isEmpty {
+            listingCarouselPool = Array(seedPool.prefix(100))
+            // complete only at 100, or when the listing is
+            // genuinely exhausted (everything is on screen
+            // and there is no next page) — a short pool with
+            // pages remaining is provisional, never cached
+            listingCarouselPoolComplete = seedPool.count >= 100 || !seedHasMore
+            listingCarouselPoolSettled = listingCarouselPoolComplete
+            drawListingCarousel()
+            if listingCarouselPoolComplete {
+                listingCarouselPools[key] = listingCarouselPool
+                return
+            }
+        } else {
+            // nothing to show yet: no tint until a draw lands
+            clearTintIfNoCarousel()
+        }
+        listingCarouselPoolRunning = true
         listingCarouselTask = Task {
-            // let the grid's cover requests reach the source
-            // queue first; the pool walk is background work and
-            // must not delay the covers already on screen
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            if Task.isCancelled { return }
-            var pool: [AidokuRunner.Manga] = []
-            var seen: Set<String> = []
-            for manga in seed where Self.hasUsableCover(manga) {
-                if seen.insert(manga.key).inserted {
-                    pool.append(manga)
+            defer {
+                if listingCarouselPoolGeneration == generation {
+                    listingCarouselPoolRunning = false
                 }
             }
-            // entries on screen may already cover 100 (the user
-            // scrolled deep before switching back); the pool is
-            // the first 100 either way
+            // let the grid's cover requests reach the source
+            // queue first; the pool walk is background work and
+            // must not delay the covers already on screen. With
+            // no seed (Home-like layout) there is no grid and
+            // nothing on screen yet, so the first page — which
+            // the provisional draw waits on — goes at once
+            if !seedPool.isEmpty {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+            }
+            var pool = seedPool
+            var seen = seedSeen
             var nextPage = startPage
             var hasMore = seedHasMore && pool.count < 100
+            // the listing is known to have no more pages:
+            // only this (or reaching 100) makes a short pool
+            // complete. An error, an empty page claiming a
+            // next page, or the page cap all end the walk
+            // short of 100 without completing it
+            var exhausted = !seedHasMore
             // a listing whose first page is also its last (or a
             // Home-like layout, where nothing is paginated yet)
             // still needs its pages walked from where the grid
             // left off; the walk stops at 100, at the listing's
-            // end, or after a sane number of pages
-            while hasMore, pool.count < 100, nextPage <= startPage + 20 {
+            // end, or after a sane number of pages (small-page
+            // listings, e.g. 3-per-page rankings, need ~34
+            // pages to reach 100)
+            while hasMore, pool.count < 100, nextPage <= startPage + 120 {
                 if Task.isCancelled { return }
                 let result: AidokuRunner.MangaPageResult
                 do {
@@ -1094,24 +1371,63 @@ extension SourceHomeContentView {
                         pool.append(manga)
                     }
                 }
+                exhausted = !result.hasNextPage
                 hasMore = result.hasNextPage && !result.entries.isEmpty
                 nextPage += 1
+                // first fetched page with no seed: show the
+                // provisional draw now instead of after the
+                // whole walk
+                if listingCarouselItems.isEmpty, !pool.isEmpty,
+                   hasMore, pool.count < 100,
+                   listingCarouselKey == key,
+                   listingCarouselPoolGeneration == generation {
+                    listingCarouselPool = Array(pool.prefix(100))
+                    drawListingCarousel()
+                }
             }
-            guard !Task.isCancelled, listingCarouselKey == key else { return }
+            guard !Task.isCancelled, listingCarouselKey == key,
+                  listingCarouselPoolGeneration == generation
+            else { return }
             let firstHundred = Array(pool.prefix(100))
-            listingCarouselPools[key] = firstHundred
             listingCarouselPool = firstHundred
-            drawListingCarousel()
+            // settled either way, but only a full 100 (or an
+            // exhausted listing) is complete and cached; an
+            // error/cap-shortened pool stays uncached so
+            // re-entering the listing refetches it
+            listingCarouselPoolComplete = pool.count >= 100 || exhausted
+            listingCarouselPoolSettled = true
+            if listingCarouselPoolComplete {
+                listingCarouselPools[key] = firstHundred
+                // final draw from the full pool
+                drawListingCarousel()
+                clearTintIfNoCarousel()
+            } else if listingCarouselItems.isEmpty, !firstHundred.isEmpty {
+                drawListingCarousel()
+            } else if !listingCarouselItems.isEmpty {
+                // keep the provisional draw (no reshuffle
+                // jump); just backfill its details now that
+                // the walk is over
+                backfillListingCarouselDetails(key: key)
+            } else {
+                clearTintIfNoCarousel()
+            }
         }
     }
 
     private func drawListingCarousel() {
         guard !listingCarouselPool.isEmpty else { return }
         listingCarouselFailedCoverKeys = []
+        listingCarouselDetailedKeys = []
         withAnimation(.easeInOut(duration: 0.2)) {
             listingCarouselItems = Array(listingCarouselPool.shuffled().prefix(8))
         }
-        backfillListingCarouselDetails(key: listingCarouselKey)
+        // the detail backfill queues 8 source calls; during
+        // the provisional phase those would sit in front of
+        // the pool walk's remaining pages, so it only runs
+        // once the walk has settled
+        if listingCarouselPoolSettled {
+            backfillListingCarouselDetails(key: listingCarouselKey)
+        }
     }
 
     private func handleListingCarouselCoverFailure(key: String) {
@@ -1126,31 +1442,55 @@ extension SourceHomeContentView {
         }
         guard let replacement = candidates.randomElement() else { return }
         listingCarouselItems[index] = replacement
-        backfillListingCarouselDetails(key: listingCarouselKey)
+        if listingCarouselPoolSettled {
+            backfillListingCarouselDetails(key: listingCarouselKey)
+        }
     }
 
     /// Same cover-first detail backfill as the home carousel,
     /// for the listing carousel's items.
     private func backfillListingCarouselDetails(key: String) {
-        listingCarouselDetailTask?.cancel()
-        let items = listingCarouselItems
+        // same resume semantics as the home backfill: only
+        // missing details, no duplicate in-flight fetch
+        let items = listingCarouselItems.filter {
+            !listingCarouselDetailedKeys.contains($0.key)
+        }
         guard !items.isEmpty else { return }
+        if listingCarouselDetailInFlightKey == key,
+           Set(items.map { $0.key })
+            .isSubset(of: listingCarouselDetailInFlightKeys) {
+            return
+        }
+        listingCarouselDetailTask?.cancel()
+        listingCarouselDetailGeneration += 1
+        let generation = listingCarouselDetailGeneration
+        listingCarouselDetailInFlightKeys = Set(items.map { $0.key })
+        listingCarouselDetailInFlightKey = key
         let source = source
         listingCarouselDetailTask = Task {
+            defer {
+                if listingCarouselDetailGeneration == generation {
+                    listingCarouselDetailInFlightKeys = []
+                    listingCarouselDetailInFlightKey = nil
+                }
+            }
             await Self.prefetchCarouselCovers(source: source, items: items)
             for item in items {
                 if Task.isCancelled { return }
-                guard let fetched = try? await source.getMangaUpdate(
+                let fetched = try? await source.getMangaUpdate(
                     manga: item,
                     needsDetails: true,
                     needsChapters: false
-                ) else { continue }
+                )
                 if Task.isCancelled { return }
-                guard listingCarouselKey == key,
+                guard listingCarouselDetailGeneration == generation,
+                      listingCarouselKey == key,
                       let index = listingCarouselItems.firstIndex(
                           where: { $0.key == item.key }
                       )
                 else { continue }
+                listingCarouselDetailedKeys.insert(item.key)
+                guard let fetched else { continue }
                 var merged = listingCarouselItems[index].copy(from: fetched)
                 if let cover = listingCarouselItems[index].cover, !cover.isEmpty {
                     merged.cover = cover

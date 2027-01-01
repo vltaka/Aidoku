@@ -38,6 +38,18 @@ class NewSourceViewController: UIViewController {
 
     private var originalNavbarAppearance: UINavigationBarAppearance?
     private var originalNavbarEdgeAppearance: UINavigationBarAppearance?
+    // the navigation controller's delegate before this page
+    // installed itself (see installNavigationDelegate); put
+    // back when another page takes over, instead of leaving
+    // this controller intercepting didShow for pages it has
+    // nothing to do with — or, once deallocated, leaving the
+    // slot empty where a previous delegate used to be
+    private weak var previousNavigationDelegate: UINavigationControllerDelegate?
+    // bumped on every search show/hide; animation completions
+    // from a superseded transition check it and bail out
+    // instead of applying the old transition's end state over
+    // the new one (cancel, then immediately reopen)
+    private var searchTransitionGeneration = 0
 
     private var cancellable: AnyCancellable?
 
@@ -309,7 +321,7 @@ class NewSourceViewController: UIViewController {
             loadNavbarButtons()
         }
 
-        navigationController?.delegate = self
+        installNavigationDelegate()
         navigationItem.searchController = browseHome ? nil : searchController
         navigationItem.hidesSearchBarWhenScrolling = false
 
@@ -359,7 +371,9 @@ class NewSourceViewController: UIViewController {
                 searchFilterController.view.heightAnchor.constraint(equalToConstant: 44)
             ])
             filterBarWidthConstraint = widthConstraint
-            filterBarItem = UIBarButtonItem(customView: searchFilterController.view)
+            let item = UIBarButtonItem(customView: searchFilterController.view)
+            if #available(iOS 26.0, *) { item.hidesSharedBackground = true }
+            filterBarItem = item
             updateFilterBarVisibility()
         }
 
@@ -448,6 +462,10 @@ class NewSourceViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
 
+        // re-install after a pushed page took over (didShow
+        // handed the delegate back to whoever held it before)
+        installNavigationDelegate()
+
         // save original navbar appearance
         if originalNavbarAppearance == nil, let navigationBar = navigationController?.navigationBar {
             originalNavbarAppearance = navigationBar.standardAppearance
@@ -462,6 +480,31 @@ class NewSourceViewController: UIViewController {
 }
 
 extension NewSourceViewController: UINavigationControllerDelegate {
+    /// Take over the navigation controller's delegate slot
+    /// (only to restore the navbar appearance on exit),
+    /// remembering whoever held it. Browse-home mode is
+    /// embedded in the browse tab, whose container owns the
+    /// bar and the stack: hijacking the delegate there made
+    /// this child intercept didShow for the whole tab.
+    fileprivate func installNavigationDelegate() {
+        guard !browseHome, let navigationController else { return }
+        guard navigationController.delegate as AnyObject? !== self else { return }
+        previousNavigationDelegate = navigationController.delegate
+        navigationController.delegate = self
+    }
+
+    /// Hand the delegate slot back to its previous holder,
+    /// but only if this controller still holds it — a page
+    /// pushed on top may have installed itself meanwhile, and
+    /// its slot is not ours to clear.
+    fileprivate func restoreNavigationDelegate() {
+        guard let navigationController,
+              navigationController.delegate as AnyObject? === self
+        else { return }
+        navigationController.delegate = previousNavigationDelegate
+        previousNavigationDelegate = nil
+    }
+
     func navigationController(
         _ navigationController: UINavigationController,
         didShow viewController: UIViewController,
@@ -475,13 +518,52 @@ extension NewSourceViewController: UINavigationControllerDelegate {
                 }
                 navigationBar.scrollEdgeAppearance = originalNavbarEdgeAppearance
             }
+            // another page is on top now (pushed detail, or
+            // this page was popped): stop intercepting didShow
+            // until viewWillAppear installs us again on return.
+            // A cancelled swipe-back shows this page itself, so
+            // it keeps the delegate
+            restoreNavigationDelegate()
         }
     }
 }
 
 extension NewSourceViewController {
+    /// Put the search view back into the overlay if a hide
+    /// transition had popped it onto the window (see
+    /// hideSearchView) and was interrupted by reopening before
+    /// its completion could reparent it. No-op when it is
+    /// already in place, so the normal show path is untouched.
+    private func restoreSearchViewToOverlayIfNeeded() {
+        guard searchViewController.parent !== self
+            || searchViewController.view.superview !== searchOverlayView
+        else { return }
+        searchViewController.view.removeFromSuperview()
+        searchViewController.view.transform = .identity
+        searchViewController.view.layer.mask = nil
+        if searchViewController.parent !== self {
+            addChild(searchViewController)
+        }
+        searchOverlayView.addSubview(searchViewController.view)
+        searchViewController.didMove(toParent: self)
+        searchViewController.view.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            searchViewController.view.topAnchor.constraint(equalTo: searchOverlayView.topAnchor),
+            searchViewController.view.bottomAnchor.constraint(equalTo: searchOverlayView.bottomAnchor),
+            searchViewController.view.leadingAnchor.constraint(equalTo: searchOverlayView.leadingAnchor),
+            searchViewController.view.trailingAnchor.constraint(equalTo: searchOverlayView.trailingAnchor)
+        ])
+    }
+
     // show search view, hide listings view
     func showSearchView() {
+        // supersede any hide transition still animating: its
+        // completions must not hide the search bar / overlay /
+        // content out from under this reopen
+        searchTransitionGeneration += 1
+        let generation = searchTransitionGeneration
+        restoreSearchViewToOverlayIfNeeded()
+
         // set search view offset to top before we show it
         searchViewController.scrollToTop(animated: false)
 
@@ -508,6 +590,7 @@ extension NewSourceViewController {
                 self.navigationItem.searchController = self.searchController
             }
         } completion: { _ in
+            guard generation == self.searchTransitionGeneration else { return }
             // fade in search content
             self.searchViewController.view.isHidden = false
             UIView.animate(withDuration: 0.1) {
@@ -517,6 +600,9 @@ extension NewSourceViewController {
 
         // focus search bar
         Task { @MainActor in
+            // cancelled again before this ran: don't resurrect
+            // the keyboard over the listings
+            guard generation == searchTransitionGeneration else { return }
             searchController.isActive = true
             searchController.searchBar.becomeFirstResponder()
         }
@@ -530,6 +616,15 @@ extension NewSourceViewController {
         else {
             return
         }
+
+        // supersede any show transition still animating; if
+        // the user reopens before this hide finishes, the
+        // reopen bumps the generation again and the
+        // completions below bail out instead of tearing down
+        // the reopened search (it restores the search view
+        // from the window itself)
+        searchTransitionGeneration += 1
+        let generation = searchTransitionGeneration
 
         // pop the scroll view off the search overlay and put it on the window above everything;
         // stops the content from moving around when the navbar height changes during transition
@@ -566,6 +661,7 @@ extension NewSourceViewController {
             // fade out search content
             self.searchViewController.view.alpha = 0
         } completion: { _ in
+            guard generation == self.searchTransitionGeneration else { return }
             self.searchViewController.view.isHidden = true
 
             // hide search bar drawer if it should be
@@ -601,19 +697,12 @@ extension NewSourceViewController {
                 // reset navigation bar background
                 self.setNavigationBarOpaque(false)
             } completion: { _ in
+                guard generation == self.searchTransitionGeneration else { return }
                 self.searchOverlayView.isHidden = true
 
                 // put scroll view back on original superview
-                self.searchViewController.view.removeFromSuperview()
-                self.addChild(self.searchViewController)
-                self.searchOverlayView.addSubview(self.searchViewController.view)
-                self.searchViewController.didMove(toParent: self)
-
+                self.restoreSearchViewToOverlayIfNeeded()
                 self.searchViewController.view.frame = originalFrame
-                self.searchViewController.view.transform = .identity
-                self.searchViewController.view.layer.mask = nil
-
-                self.constrain()
 
                 // show shadow line
                 if let originalNavbarAppearance = self.originalNavbarAppearance {

@@ -16,7 +16,24 @@ struct SearchFilterHeaderView: View {
     @Binding var enabledFilters: [FilterValue]
     @Binding var filtersEmpty: Bool
 
+    /// Scope lock for the browse listing filter bar (see
+    /// FilterHeaderView.lockedFilterValue); nil everywhere
+    /// else, where every filter is freely editable
+    var lockedFilterValue: FilterValue? = nil
+
+    /// Reports whether the error label below is showing, so a
+    /// host sizing this view by the button row's width can
+    /// reserve `errorWidth` for it instead — a failed load
+    /// leaves `filters` nil, which hosts otherwise size as
+    /// zero and squeeze the label out of existence. Declared
+    /// before `onFilterButtonClick` so existing trailing-
+    /// closure call sites keep binding to that parameter
+    var onLoadError: ((Bool) -> Void)? = nil
     var onFilterButtonClick: (() -> Void)?
+
+    /// Width the error label needs; hosts reserve exactly
+    /// this while `onLoadError` reports true
+    static let errorWidth: CGFloat = 180
 
     @State private var error: Error?
 
@@ -27,7 +44,11 @@ struct SearchFilterHeaderView: View {
                 Label(text, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .frame(maxWidth: 180, maxHeight: 44)
+                    // maxWidth, not width: a host that capped
+                    // this bar to protect its search field
+                    // (narrow iPhone) must truncate the label
+                    // instead of it overflowing over the field
+                    .frame(maxWidth: Self.errorWidth, height: 44, alignment: .trailing)
             } else if let filters {
                 if filters.isEmpty {
                     EmptyView()
@@ -37,6 +58,7 @@ struct SearchFilterHeaderView: View {
                         filters: filters,
                         search: $search,
                         enabledFilters: $enabledFilters,
+                        lockedFilterValue: lockedFilterValue,
                         onFilterButtonClick: onFilterButtonClick
                     )
                 }
@@ -50,6 +72,7 @@ struct SearchFilterHeaderView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("refresh-filters"))) { _ in
             error = nil
+            onLoadError?(false)
             Task {
                 await loadFilters(force: true)
             }
@@ -66,6 +89,8 @@ struct SearchFilterHeaderView: View {
         if !force, let cached = SearchFilterCache.cached(for: source) {
             filters = cached
             filtersEmpty = cached.isEmpty
+            error = nil
+            onLoadError?(false)
             if SearchFilterCache.isStale(for: source),
                let fresh = try? await SearchFilterCache.load(source: source, force: true),
                fresh != cached {
@@ -77,11 +102,16 @@ struct SearchFilterHeaderView: View {
         do {
             filters = try await SearchFilterCache.load(source: source, force: force)
             filtersEmpty = filters?.isEmpty ?? true
+            // a definition landing after an earlier failure
+            // replaces the error label, and its reserved width
+            error = nil
+            onLoadError?(false)
         } catch {
             if filters == nil {
                 withAnimation {
                     self.error = error
                 }
+                onLoadError?(true)
             }
         }
     }
@@ -108,6 +138,12 @@ enum SearchFilterCache {
     }
 
     private static let staleAfter: TimeInterval = 6 * 60 * 60
+    /// Prefetch deadline, matching the 20s per-source load
+    /// timeout used by search/listing loads: a source whose
+    /// getSearchFilters() hangs (stuck on its serial queue,
+    /// dead network) must not stall the prefetch chunks
+    /// behind it forever
+    private static let prefetchTimeoutSeconds: UInt64 = 20
     private static let lock = NSLock()
     private static var store: [String: Entry] = [:]
     private static var inFlight: [String: Task<[AidokuRunner.Filter], Error>] = [:]
@@ -162,35 +198,105 @@ enum SearchFilterCache {
         return Date().timeIntervalSince(entry.updatedAt) > staleAfter
     }
 
-    static func load(source: AidokuRunner.Source, force: Bool = false) async throws -> [AidokuRunner.Filter] {
+    /// Fetch (or join the in-flight fetch of) a definition.
+    /// `timeoutSeconds` bounds only this caller's wait, for
+    /// prefetch: on timeout the caller throws and the
+    /// in-flight entry is dropped so a later prefetch/search
+    /// retries with a fresh call instead of joining the hung
+    /// one forever. The abandoned fetch itself is not
+    /// cancelled (a source stuck on its serial queue would
+    /// not notice) and nothing is cached for the timeout —
+    /// no empty definition is ever stored — but if it does
+    /// eventually land, its result still warms the cache
+    /// from inside the task. Callers that pass no timeout
+    /// (search opening on the definition) wait as before.
+    static func load(
+        source: AidokuRunner.Source,
+        force: Bool = false,
+        timeoutSeconds: UInt64? = nil
+    ) async throws -> [AidokuRunner.Filter] {
         if !force, let cached = cached(for: source), !isStale(for: source) {
             return cached
         }
         lock.lock()
-        if let task = inFlight[source.key] {
-            lock.unlock()
-            return try await task.value
+        let task: Task<[AidokuRunner.Filter], Error>
+        if let existing = inFlight[source.key] {
+            task = existing
+        } else {
+            task = Task {
+                let result = try await source.getSearchFilters()
+                let entry = Entry(
+                    sourceKey: source.key,
+                    sourceVersion: source.version,
+                    updatedAt: Date(),
+                    filters: result
+                )
+                lock.lock()
+                store[source.key] = entry
+                lock.unlock()
+                persist(entry)
+                return result
+            }
+            inFlight[source.key] = task
         }
-        let task = Task { try await source.getSearchFilters() }
-        inFlight[source.key] = task
         lock.unlock()
+        // creator and joiners alike: leaving (done, failed,
+        // or timed out) drops the entry only if it still
+        // points at this task, so a retry that already
+        // replaced it is never evicted by a late exit
         defer {
             lock.lock()
-            inFlight[source.key] = nil
+            if inFlight[source.key] == task {
+                inFlight[source.key] = nil
+            }
             lock.unlock()
         }
-        let result = try await task.value
-        let entry = Entry(
-            sourceKey: source.key,
-            sourceVersion: source.version,
-            updatedAt: Date(),
-            filters: result
-        )
-        lock.lock()
-        store[source.key] = entry
-        lock.unlock()
-        persist(entry)
-        return result
+        return try await value(of: task, timeoutSeconds: timeoutSeconds)
+    }
+
+    private struct LoadTimeoutError: Error {}
+
+    /// Race the fetch against a deadline without a task
+    /// group: a group would still wait for the losing child,
+    /// and a source call stuck in its serial queue does not
+    /// respond to cancellation, so the timeout would never
+    /// fire (same pattern as the search/listing loads)
+    private static func value(
+        of task: Task<[AidokuRunner.Filter], Error>,
+        timeoutSeconds: UInt64?
+    ) async throws -> [AidokuRunner.Filter] {
+        guard let timeoutSeconds else { return try await task.value }
+        return try await withCheckedThrowingContinuation { continuation in
+            let box = ResumeOnce(continuation)
+            Task {
+                do {
+                    box.resume(.success(try await task.value))
+                } catch {
+                    box.resume(.failure(error))
+                }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                box.resume(.failure(LoadTimeoutError()))
+            }
+        }
+    }
+
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<[AidokuRunner.Filter], Error>?
+
+        init(_ continuation: CheckedContinuation<[AidokuRunner.Filter], Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ result: Result<[AidokuRunner.Filter], Error>) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result)
+        }
     }
 
     private static func persist(_ entry: Entry) {
@@ -216,16 +322,25 @@ enum SearchFilterCache {
             return
         }
         Task(priority: priority) {
-            guard let filters = try? await load(source: source) else { return }
+            // bounded wait: a hung source is skipped (and
+            // retried by the next prefetch/search) instead
+            // of this task — and the in-flight entry — never
+            // completing; onLoaded simply never fires
+            guard let filters = try? await load(
+                source: source,
+                timeoutSeconds: prefetchTimeoutSeconds
+            ) else { return }
             if let onLoaded { await onLoaded(filters) }
         }
     }
 
     /// Warm every installed source in the background, a few
     /// at a time so a long source list does not flood the
-    /// network (each source has its own serial queue, so a
-    /// slow one only delays itself). Fresh definitions are
-    /// skipped, so repeat calls are nearly free.
+    /// network. Each source waits at most
+    /// `prefetchTimeoutSeconds`: a hung one delays its chunk
+    /// by that much at most, never the chunks after it.
+    /// Fresh definitions are skipped, so repeat calls are
+    /// nearly free.
     static func prefetchAll(sources: [AidokuRunner.Source]) {
         lock.lock()
         guard !prefetchingAll else {
@@ -246,7 +361,19 @@ enum SearchFilterCache {
                 index += chunk.count
                 await withTaskGroup(of: Void.self) { group in
                     for source in chunk {
-                        group.addTask { _ = try? await load(source: source) }
+                        group.addTask {
+                            // per-source deadline: one hung
+                            // getSearchFilters() is skipped
+                            // after the timeout instead of
+                            // holding its whole chunk — and
+                            // every chunk after it — forever.
+                            // Nothing is cached for it, so the
+                            // next prefetchAll retries it
+                            _ = try? await load(
+                                source: source,
+                                timeoutSeconds: prefetchTimeoutSeconds
+                            )
+                        }
                     }
                 }
             }

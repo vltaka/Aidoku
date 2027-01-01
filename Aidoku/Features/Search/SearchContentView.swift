@@ -144,12 +144,16 @@ struct SearchContentView: View {
                 Text("有 \(viewModel.failedSources.count) 个来源搜索失败，结果可能不完整。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Spacer()
+                    // the text takes the row's spare width and
+                    // wraps; the retry button keeps its own
+                    // width instead of being squeezed by it
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if viewModel.isLoading {
                     ProgressView()
                         .progressViewStyle(.circular)
                 } else {
                     retryButton
+                        .fixedSize()
                 }
             }
             .listRowBackground(Color.clear)
@@ -177,7 +181,17 @@ struct SearchContentView: View {
                     Button {
                         searchText = item
                         dismissKeyboard()
-                        viewModel.search(query: item, delay: false)
+                        if searchEnabled {
+                            viewModel.search(query: item, delay: false)
+                        } else {
+                            // single-source scope: setting the
+                            // text already started that source's
+                            // grid search; running the grouped
+                            // search here too would fetch every
+                            // source behind it for nothing. Only
+                            // the shared history still updates
+                            viewModel.recordHistory(item)
+                        }
                     } label: {
                         HStack {
                             let imageName = if #available(iOS 18.0, *) {

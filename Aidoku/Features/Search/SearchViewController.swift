@@ -201,9 +201,9 @@ class SearchViewController: UIViewController {
             headerHostingController.view.heightAnchor.constraint(equalToConstant: 44)
         ])
         headerBarWidthConstraint = widthConstraint
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            customView: headerHostingController.view
-        )
+        let item = UIBarButtonItem(customView: headerHostingController.view)
+        if #available(iOS 26.0, *) { item.hidesSharedBackground = true }
+        navigationItem.rightBarButtonItem = item
 
         addChild(mainHostingController)
         view.addSubview(mainHostingController.view)

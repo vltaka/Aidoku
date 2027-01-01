@@ -39,14 +39,26 @@ class AggregateSearchViewController: UIViewController {
         didSet {
             updateHostingControllers()
             if scopeSource != nil, !searchText.isEmpty {
-                SearchHistoryStore.record(searchText)
+                // through the view model so its published
+                // history (what the empty-text rows render)
+                // picks the commit up too
+                viewModel.recordHistory(searchText)
                 syncSingleSourceSearch(delay: false, force: true)
             }
         }
     }
     private var programmaticSearchText = false
+    // a grouped search was interrupted by leaving this page
+    // (see viewWillDisappear); if the page comes back (tab
+    // switch back, cancelled swipe-back) it is re-run instead
+    // of leaving partial results sitting under a dead spinner
+    private var searchInterruptedOnLeave = false
     // single-source scope filter state
     private var sourceFilters: [AidokuRunner.Filter]?
+    // the definition load failed with nothing cached: the
+    // header shows its error label, which needs real width in
+    // the navigation bar (see updateFilterBarWidth)
+    private var sourceFiltersFailed = false
     private var enabledSourceFilters: [FilterValue] = []
 
     private var scopeSource: AidokuRunner.Source? {
@@ -100,9 +112,17 @@ class AggregateSearchViewController: UIViewController {
                 set: { [weak self] in
                     // a slow filter load for the previous scope
                     // source must not land on the new one
-                    guard self?.scopeSource?.key == scopeSource.key else { return }
-                    self?.sourceFilters = $0
-                    self?.updateFilterBarWidth()
+                    guard let self, self.scopeSource?.key == scopeSource.key else { return }
+                    sourceFilters = $0
+                    if $0 != nil {
+                        sourceFiltersFailed = false
+                    }
+                    // the definition reaches the header through
+                    // this plain closure binding, which SwiftUI
+                    // does not observe: without refreshing the
+                    // root view the buttons never appear even
+                    // though the definition has landed
+                    refreshFilterHeader()
                 }
             ),
             search: searchTextBinding,
@@ -139,6 +159,15 @@ class AggregateSearchViewController: UIViewController {
     private var filterBarWidthConstraint: NSLayoutConstraint?
     private let globeButton = UIButton(type: .system)
 
+    isolated deinit {
+        // backstop for leaving without a viewWillDisappear of
+        // our own (e.g. popToRoot while a detail page covers
+        // this one): the view model's search task retains the
+        // view model, so without this it would keep launching
+        // sources after the page is gone
+        viewModel.cancelSearch()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         configure()
@@ -153,6 +182,42 @@ class AggregateSearchViewController: UIViewController {
         navigationController?.setNavigationBarHidden(false, animated: animated)
         // keep the last result row clear of the floating tab capsule
         additionalSafeAreaInsets.bottom = 96
+        if searchInterruptedOnLeave {
+            searchInterruptedOnLeave = false
+            // only the grouped search was cancelled; in
+            // single-source scope the grid owns its search and
+            // switching back to aggregate re-runs via setScope
+            if scopeSource == nil, !searchText.isEmpty {
+                viewModel.forceResearch(query: searchText)
+            }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // Leaving the page (pop, dismissal, tab switch) must
+        // not let the grouped search keep launching sources
+        // into their serial queues behind whatever page comes
+        // next. Pushing a detail/source page on top and
+        // presenting a modal are not leaving: the search (and
+        // its results) must still be intact on return, so
+        // those disappearances don't cancel anything. During a
+        // push this controller is still in the stack under the
+        // new top; during a pop/dismissal it is on its way
+        // out; on a tab switch it stays top of its own stack.
+        let isPushingOnTop = !isMovingFromParent
+            && !isBeingDismissed
+            && navigationController?.topViewController !== self
+            && navigationController?.viewControllers.contains(self) == true
+        // a sheet presented from a child hosting controller
+        // (filter/author UI) also disappears this page without
+        // leaving it
+        let isPresentingModal = presentedViewController != nil
+            || children.contains { $0.presentedViewController != nil }
+        guard !isPushingOnTop, !isPresentingModal else { return }
+        if viewModel.cancelSearch() {
+            searchInterruptedOnLeave = true
+        }
     }
 
     private func configure() {
@@ -208,7 +273,7 @@ class AggregateSearchViewController: UIViewController {
         // the sources are actually in
         if !searchText.isEmpty {
             if scopeSource == nil {
-                viewModel.forceResearch()
+                viewModel.forceResearch(query: searchText)
             } else {
                 syncSingleSourceSearch(delay: false, force: true)
             }
@@ -239,7 +304,18 @@ class AggregateSearchViewController: UIViewController {
         applyScope()
         updateGlobeMenu()
         if scopeSource == nil {
-            viewModel.forceResearch()
+            // the word may have been typed or changed while
+            // the grouped search was disabled in single-source
+            // scope, so its remembered query is stale: search
+            // what the box actually holds now
+            viewModel.forceResearch(query: searchText)
+        } else {
+            // symmetric case: a word changed in aggregate
+            // scope must reach the single-source grid, whose
+            // controller may still hold the previous one.
+            // Not forced: an unchanged word/filters pair the
+            // grid already searched is left alone
+            syncSingleSourceSearch(delay: false)
         }
     }
 
@@ -258,12 +334,14 @@ class AggregateSearchViewController: UIViewController {
             }
             viewModel.searchFilters = enabledSourceFilters
             sourceFilters = SearchFilterCache.cached(for: scopeSource)
-            SearchFilterCache.prefetch(source: scopeSource)
+            sourceFiltersFailed = false
+            loadFilterDefinitions(for: scopeSource)
         } else {
             viewModel.sources = allSources
             viewModel.searchFilters = []
             enabledSourceFilters = []
             sourceFilters = nil
+            sourceFiltersFailed = false
         }
         updateScopeBar()
         updateSingleSourceController()
@@ -383,17 +461,69 @@ class AggregateSearchViewController: UIViewController {
             ])
             filterBarWidthConstraint = widthConstraint
             filterHostingController = hosting
-            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: hosting.view)
+            let item = UIBarButtonItem(customView: hosting.view)
+            // the filter buttons carry their own glass discs;
+            // the bar's shared glass would double-ring them
+            if #available(iOS 26.0, *) { item.hidesSharedBackground = true }
+            navigationItem.rightBarButtonItem = item
         } else {
             filterHostingController?.rootView = filterHeaderView
         }
         updateFilterBarWidth()
     }
 
+    /// Fetch the scope source's filter definition and apply it
+    /// the moment it lands. The header's own .task cannot be
+    /// relied on for this: while the definition is unknown the
+    /// hosting view is 0 wide in the navigation bar, and a
+    /// hidden hosting view's task may never run — the buttons
+    /// then only appeared after some unrelated refresh. The
+    /// cache deduplicates this with the header's load, so no
+    /// second source request is queued. A failure with nothing
+    /// cached is recorded so the header's error label gets
+    /// width instead of being squeezed into the 0-wide bar.
+    private func loadFilterDefinitions(for source: AidokuRunner.Source) {
+        Task { @MainActor [weak self] in
+            do {
+                let filters = try await SearchFilterCache.load(source: source)
+                guard let self, scopeSource?.key == source.key else { return }
+                sourceFilters = filters
+                sourceFiltersFailed = false
+                refreshFilterHeader()
+            } catch {
+                guard let self, scopeSource?.key == source.key else { return }
+                // a cached definition is already showing; a
+                // failed background refresh must not replace
+                // its buttons with the error label
+                guard sourceFilters == nil else { return }
+                sourceFiltersFailed = true
+                refreshFilterHeader()
+            }
+        }
+    }
+
+    /// Rebuild the filter header's SwiftUI content after the
+    /// values it renders from change (definition landed,
+    /// load failed): they reach it through plain closure
+    /// bindings, which SwiftUI does not observe.
+    private func refreshFilterHeader() {
+        if let filterHeaderView {
+            filterHostingController?.rootView = filterHeaderView
+        }
+        updateFilterBarWidth()
+    }
+
     private func updateFilterBarWidth() {
-        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
-            filterCount: sourceFilters?.count ?? 0
-        )
+        if sourceFiltersFailed, sourceFilters == nil {
+            // the header's error label caps itself at 180;
+            // give it that instead of the 0 a missing
+            // definition would otherwise size the bar to
+            filterBarWidthConstraint?.constant = 180
+        } else {
+            filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
+                filterCount: sourceFilters?.count ?? 0
+            )
+        }
         filterHostingController?.view.invalidateIntrinsicContentSize()
     }
 

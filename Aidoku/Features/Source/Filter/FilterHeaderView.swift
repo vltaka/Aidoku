@@ -24,6 +24,19 @@ struct FilterHeaderView: View {
     let filters: [AidokuRunner.Filter]
     @Binding var search: String
     @Binding var enabledFilters: [FilterValue]
+    /// Scope lock (browse listing filters): the value the
+    /// request is pinned to because the listing itself is
+    /// that sort/subclass (see
+    /// SourceHomeContentView.listingScopeConstraint, which
+    /// wins over a user selection on the same filter).
+    /// That filter's menu shows the locked value checked
+    /// with a lock and every option disabled, and its
+    /// button does not light up as user-selected — picking
+    /// another option there cannot take effect, so it must
+    /// not look selected either. The user's own entry for
+    /// the filter is left untouched underneath and applies
+    /// again on a listing where it is not locked.
+    let lockedFilterValue: FilterValue?
     // kept for call-site compatibility; there is no longer an
     // all-filters button for it to be called from
     let onFilterButtonClick: (() -> Void)?
@@ -37,6 +50,7 @@ struct FilterHeaderView: View {
         filters: [AidokuRunner.Filter],
         search: Binding<String> = .constant(""),
         enabledFilters: Binding<[FilterValue]>,
+        lockedFilterValue: FilterValue? = nil,
         onFilterButtonClick: (() -> Void)? = nil,
         onFilterSheetDismiss: (() -> Void)? = nil
     ) {
@@ -44,6 +58,7 @@ struct FilterHeaderView: View {
         self.filters = filters
         self._search = search
         self._enabledFilters = enabledFilters
+        self.lockedFilterValue = lockedFilterValue
         self.onFilterButtonClick = onFilterButtonClick
         self.onFilterSheetDismiss = onFilterSheetDismiss
     }
@@ -54,6 +69,12 @@ struct FilterHeaderView: View {
     /// would make them unreachable. Notes carry no value to
     /// edit, so they are the only ones left out.
     private var actionableFilters: [AidokuRunner.Filter] {
+        Self.actionableFilters(in: filters)
+    }
+
+    static func actionableFilters(
+        in filters: [AidokuRunner.Filter]
+    ) -> [AidokuRunner.Filter] {
         filters.filter { filter in
             if case .note = filter.value {
                 return false
@@ -70,6 +91,14 @@ struct FilterHeaderView: View {
     static func barWidth(filterCount: Int) -> CGFloat {
         guard filterCount > 0 else { return 0 }
         return min(CGFloat(filterCount) * 50 - 10, 290)
+    }
+
+    /// Same width from a definition directly: notes render no
+    /// button, so they must not claim width in the host's
+    /// constraint either — counting every filter left a
+    /// button-sized gap for each note
+    static func barWidth(filters: [AidokuRunner.Filter]?) -> CGFloat {
+        barWidth(filterCount: actionableFilters(in: filters ?? []).count)
     }
 
     var body: some View {
@@ -89,8 +118,14 @@ struct FilterHeaderView: View {
                     .frame(height: 44)
                 }
                 .scrollClipDisabledPlease()
+                // maxWidth, not width: a host with less room
+                // than the natural bar width (iPhone top bar /
+                // search row protecting its search field) caps
+                // this view narrower and the buttons scroll
+                // inside it, instead of the fixed-width scroll
+                // view overflowing centered over its neighbours
                 .frame(
-                    width: Self.barWidth(filterCount: actionableFilters.count),
+                    maxWidth: Self.barWidth(filterCount: actionableFilters.count),
                     height: 44
                 )
                 .animation(.easeInOut, value: enabledFilters)
@@ -140,17 +175,27 @@ struct FilterHeaderView: View {
                                         if canAscend {
                                             Image(systemName: current.ascending ? "chevron.up" : "chevron.down")
                                         }
+                                        if isLocked(filter) {
+                                            Image(systemName: "lock.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Image(systemName: "checkmark")
                                             .foregroundStyle(.tint)
                                     }
                                 }
                             }
+                            .disabled(isLocked(filter))
                         }
                     }
                     resetMenuItem(filter)
                 } label: {
                     iconLabel(for: filter)
                 }
+                // plain: the label already carries its own
+                // 40pt glass disc like the neighbouring
+                // buttons; the default style adds a second
+                // system glass circle around it (double ring)
+                .buttonStyle(.plain)
                 .accessibilityLabel(menuTitle(for: filter))
                 .help(menuTitle(for: filter))
 
@@ -172,17 +217,27 @@ struct FilterHeaderView: View {
                                     Text(option)
                                     Spacer()
                                     if selectValue(filter: filter, selectFilter: selectFilter) == value {
+                                        if isLocked(filter) {
+                                            Image(systemName: "lock.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Image(systemName: "checkmark")
                                             .foregroundStyle(.tint)
                                     }
                                 }
                             }
+                            .disabled(isLocked(filter))
                         }
                     }
                     resetMenuItem(filter)
                 } label: {
                     iconLabel(for: filter)
                 }
+                // plain: the label already carries its own
+                // 40pt glass disc like the neighbouring
+                // buttons; the default style adds a second
+                // system glass circle around it (double ring)
+                .buttonStyle(.plain)
                 .accessibilityLabel(menuTitle(for: filter))
                 .help(menuTitle(for: filter))
 
@@ -209,6 +264,10 @@ struct FilterHeaderView: View {
                                         multiSelectFilter: multiSelectFilter
                                     )
                                     if current.included.contains(id) {
+                                        if isLocked(filter) {
+                                            Image(systemName: "lock.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Image(systemName: "checkmark")
                                             .foregroundStyle(.tint)
                                     } else if multiSelectFilter.canExclude,
@@ -218,6 +277,7 @@ struct FilterHeaderView: View {
                                     }
                                 }
                             }
+                            .disabled(isLocked(filter))
                         }
                         .menuActionDismissDisabled()
                     }
@@ -225,6 +285,11 @@ struct FilterHeaderView: View {
                 } label: {
                     iconLabel(for: filter)
                 }
+                // plain: the label already carries its own
+                // 40pt glass disc like the neighbouring
+                // buttons; the default style adds a second
+                // system glass circle around it (double ring)
+                .buttonStyle(.plain)
                 .accessibilityLabel(menuTitle(for: filter))
                 .help(menuTitle(for: filter))
 
@@ -238,6 +303,12 @@ struct FilterHeaderView: View {
                 } label: {
                     iconLabel(for: filter)
                 }
+                // plain: the label already carries its own
+                // 40pt glass disc like the neighbouring
+                // buttons; the default style adds a second
+                // system glass circle around it (double ring)
+                .buttonStyle(.plain)
+                .disabled(isLocked(filter))
                 .accessibilityLabel(menuTitle(for: filter))
                 .help(menuTitle(for: filter))
 
@@ -247,6 +318,12 @@ struct FilterHeaderView: View {
                 } label: {
                     iconLabel(for: filter)
                 }
+                // plain: the label already carries its own
+                // 40pt glass disc like the neighbouring
+                // buttons; the default style adds a second
+                // system glass circle around it (double ring)
+                .buttonStyle(.plain)
+                .disabled(isLocked(filter))
                 .accessibilityLabel(menuTitle(for: filter))
                 .help(menuTitle(for: filter))
 
@@ -416,14 +493,42 @@ struct FilterHeaderView: View {
         enabledFilters.first { $0.id == id }
     }
 
+    private func isLocked(_ filter: AidokuRunner.Filter) -> Bool {
+        lockedFilterValue?.id == filter.id
+    }
+
     private func isActive(_ filter: AidokuRunner.Filter) -> Bool {
-        enabledValue(for: filter.id) != nil
+        // a locked filter is the listing's own scope, not a
+        // user selection: no accent disc, no badge, and no
+        // reset item (resetting the entry underneath would
+        // not change this listing's request anyway)
+        guard !isLocked(filter) else { return false }
+        // an entry whose type no longer matches the definition
+        // (saved against an older version of the source) is a
+        // ghost: it cannot be shown or edited here, so it must
+        // not light the button up as if it were in effect
+        guard let enabled = enabledValue(for: filter.id) else { return false }
+        switch (filter.value, enabled) {
+            case (.sort, .sort), (.select, .select),
+                 (.multiselect, .multiselect), (.check, .check),
+                 (.text, .text), (.range, .range):
+                return true
+            default:
+                return false
+        }
     }
 
     private func sortValue(
         filter: AidokuRunner.Filter,
         defaultValue: AidokuRunner.Filter.SortDefault?
     ) -> (index: Int, ascending: Bool) {
+        // the locked value is what the request sends, so it
+        // is what the menu checks, whatever the user picked
+        // on another listing
+        if let lockedFilterValue, lockedFilterValue.id == filter.id,
+           case let .sort(value) = lockedFilterValue {
+            return (Int(value.index), value.ascending)
+        }
         if let enabled = enabledValue(for: filter.id), case let .sort(value) = enabled {
             return (Int(value.index), value.ascending)
         }
@@ -434,6 +539,10 @@ struct FilterHeaderView: View {
         filter: AidokuRunner.Filter,
         selectFilter: AidokuRunner.SelectFilter
     ) -> String {
+        if let lockedFilterValue, lockedFilterValue.id == filter.id,
+           case let .select(_, value) = lockedFilterValue {
+            return value
+        }
         if let enabled = enabledValue(for: filter.id), case let .select(_, value) = enabled {
             return value
         }
@@ -444,6 +553,10 @@ struct FilterHeaderView: View {
         filter: AidokuRunner.Filter,
         multiSelectFilter: MultiSelectFilter
     ) -> (included: [String], excluded: [String]) {
+        if let lockedFilterValue, lockedFilterValue.id == filter.id,
+           case let .multiselect(_, included, excluded) = lockedFilterValue {
+            return (included, excluded)
+        }
         if let enabled = enabledValue(for: filter.id),
            case let .multiselect(_, included, excluded) = enabled {
             return (included, excluded)
@@ -477,6 +590,10 @@ struct FilterHeaderView: View {
     // apply together on the next search.
 
     private func setFilterValue(_ value: FilterValue?, for id: String) {
+        // a locked filter cannot be changed from here at
+        // all: writing the entry would only make the button
+        // show a selection the request overrides
+        guard lockedFilterValue?.id != id else { return }
         var newEnabledFilters = enabledFilters
         if let index = newEnabledFilters.firstIndex(where: { $0.id == id }) {
             if let value {

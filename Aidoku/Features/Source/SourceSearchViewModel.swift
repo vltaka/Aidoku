@@ -196,6 +196,15 @@ class SourceSearchViewModel: ObservableObject {
                         nextPage: page,
                         generation: gen
                     )
+                    // collected is empty and hasMore is set, so
+                    // there is no last cell to trigger loadMore
+                    // and no error to retry from: the page was
+                    // a dead end. Surface the load-more retry
+                    // bar instead — its button continues from
+                    // nextPage rather than starting over
+                    if gen == generation {
+                        loadMoreError = SourceError.message("连续多页没有新内容")
+                    }
                     return
                 }
             } catch {
@@ -306,6 +315,12 @@ class SourceSearchViewModel: ObservableObject {
                 }
                 emptyPages += 1
                 if emptyPages >= Self.maxEmptyPages {
+                    // giving up for now with hasMore still set:
+                    // the last cell is already on screen, so
+                    // willDisplay will not fire again to
+                    // continue. The retry bar is the way on —
+                    // it re-enters loadMore at nextPage
+                    loadMoreError = SourceError.message("连续多页没有新内容")
                     return
                 }
             } catch {

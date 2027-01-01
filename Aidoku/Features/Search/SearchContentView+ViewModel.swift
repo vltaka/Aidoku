@@ -245,13 +245,74 @@ extension SearchContentView.ViewModel {
         }
     }
 
-    /// Re-run the current query from scratch (scope or per-source
-    /// filters changed); the plain search() guard would skip it as
-    /// already-searched.
-    func forceResearch() {
-        let query = requestedQuery
-        guard !query.isEmpty else { return }
+    /// Re-run a query from scratch (scope or per-source filters
+    /// changed); the plain search() guard would skip it as
+    /// already-searched. The caller passes the search box's
+    /// current text when it may have changed while this grouped
+    /// search was disabled (single-source scope): requestedQuery
+    /// still holds the word from before that, so re-running it
+    /// would search the old word — or nothing at all when the
+    /// word was first typed in single-source scope.
+    func forceResearch(query overrideQuery: String? = nil) {
+        let query = overrideQuery ?? requestedQuery
+        requestedQuery = query
+        guard !query.isEmpty else {
+            generation += 1
+            searchTask?.cancel()
+            pendingQuery = nil
+            searchQuery = ""
+            completedQuery = nil
+            results = []
+            failedSources = []
+            attemptedSourceKeys = []
+            lastSearchAllFailed = false
+            isLoading = false
+            return
+        }
         startSearch(query: query, delay: false)
+    }
+
+    /// Stop the in-flight (or still debouncing) search because
+    /// the page is being left: bumping the generation stops the
+    /// fetch loop from launching the remaining sources into
+    /// their serial queues, which cancelling the task alone
+    /// would not guarantee for calls already queued. Partial
+    /// results stay on screen; the query is left neither
+    /// completed nor in flight, so searching the same text
+    /// again (or forceResearch on return) runs it afresh
+    /// instead of being skipped as already-searched/running.
+    /// Returns whether a search was actually interrupted, so
+    /// the caller knows whether returning needs a re-run.
+    @discardableResult
+    func cancelSearch() -> Bool {
+        let wasInFlight = isLoading || pendingQuery != nil || fetchInProgress
+        generation += 1
+        searchTask?.cancel()
+        searchTask = nil
+        pendingQuery = nil
+        // the cancelled fetch's defer only clears this if it
+        // still owns it; clearing now keeps fetchInProgress
+        // from blocking a same-query re-search while the old
+        // task is still unwinding out of a source queue
+        activeGeneration = nil
+        if wasInFlight {
+            // partial results are not this query's full set:
+            // deleting away and back must not restore them as
+            // completed
+            completedQuery = nil
+            lastSearchAllFailed = false
+        }
+        isLoading = false
+        return wasInFlight
+    }
+
+    /// Record a committed query in history without searching:
+    /// the single-source scope runs its own grid search, but
+    /// shares this history list, so its commits and history
+    /// taps must still land here (and refresh the published
+    /// list the history rows render from).
+    func recordHistory(_ query: String) {
+        updateHistory(query: query)
     }
 
     func updateFilters(_ filters: [FilterValue]) {

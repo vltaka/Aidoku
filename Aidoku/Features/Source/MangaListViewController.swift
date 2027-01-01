@@ -62,7 +62,75 @@ class MangaListViewController: MangaCollectionViewController {
     private var isLoading = false
     private var inFlightTask: Task<AidokuRunner.MangaPageResult?, Error>?
     private var inFlightGeneration = 0
+    /// Identity of the in-flight request, so exactly one of
+    /// the waiters on it (the original wait, a retry re-wait,
+    /// the timeout's late-landing handler) claims and applies
+    /// its result; the others stand down instead of applying
+    /// the same page twice and skipping the next one.
+    private var inFlightID: UUID?
+    /// A page load failed, timed out, or walked too many
+    /// empty/duplicate pages: automatic loading (the last
+    /// cell's willDisplay) must not re-fire the same page —
+    /// only the retry entry point continues, re-waiting on
+    /// the still-queued request when there is one instead of
+    /// queueing a duplicate behind it.
+    private var needsRetry = false
+    /// Consecutive pages that added no new entries. Walking
+    /// past them is capped so a source returning empty pages
+    /// forever does not page endlessly; hitting the cap
+    /// surfaces the continue entry point with nextPage kept.
+    private var emptyPageStreak = 0
+    private static let maxEmptyPages = 10
     private static let loadTimeoutSeconds: UInt64 = 20
+
+    /// Floating footer for a later-page failure or an
+    /// empty-page streak, mirroring the source search page:
+    /// the loaded entries stay on screen and this bar is the
+    /// retry/continue entry point, since the last cell's
+    /// willDisplay will not fire again for a cell already
+    /// shown. (A first-page failure still uses the
+    /// full-screen error view.)
+    private let loadMoreBarLabel = UILabel()
+    private let loadMoreBarButton = UIButton(configuration: .borderless())
+    private lazy var loadMoreBar: UIView = {
+        let bar = UIView()
+        bar.backgroundColor = .secondarySystemBackground
+        bar.layer.cornerRadius = 22
+        bar.layer.cornerCurve = .continuous
+        bar.layer.shadowColor = UIColor.black.cgColor
+        bar.layer.shadowOpacity = 0.15
+        bar.layer.shadowRadius = 8
+        bar.layer.shadowOffset = .init(width: 0, height: 2)
+        bar.isHidden = true
+
+        self.loadMoreBarLabel.text = "加载更多失败"
+        self.loadMoreBarLabel.font = .preferredFont(forTextStyle: .subheadline)
+        self.loadMoreBarLabel.textColor = .secondaryLabel
+        self.loadMoreBarLabel.adjustsFontForContentSizeCategory = true
+
+        var buttonConfig = UIButton.Configuration.borderless()
+        buttonConfig.title = NSLocalizedString("RETRY")
+        buttonConfig.image = .init(systemName: "arrow.clockwise")
+        buttonConfig.imagePadding = 6
+        buttonConfig.imagePlacement = .leading
+        buttonConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        self.loadMoreBarButton.configuration = buttonConfig
+        self.loadMoreBarButton.addTarget(self, action: #selector(loadMoreBarPressed), for: .touchUpInside)
+
+        let stackView = UIStackView(arrangedSubviews: [self.loadMoreBarLabel, self.loadMoreBarButton])
+        stackView.axis = .horizontal
+        stackView.alignment = .center
+        stackView.spacing = 4
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(stackView)
+        NSLayoutConstraint.activate([
+            stackView.topAnchor.constraint(equalTo: bar.topAnchor, constant: 6),
+            stackView.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -6),
+            stackView.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 16),
+            stackView.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10)
+        ])
+        return bar
+    }()
 
     init(
         source: AidokuRunner.Source,
@@ -90,7 +158,51 @@ class MangaListViewController: MangaCollectionViewController {
             installFilterHeader()
         }
 
+        view.addSubview(loadMoreBar)
+
         updateFavoriteButton()
+    }
+
+    override func constrain() {
+        super.constrain()
+
+        loadMoreBar.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            loadMoreBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            // clear of the floating tab capsule, like the
+            // source search page's retry bar
+            loadMoreBar.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+                constant: -76
+            ),
+            loadMoreBar.leadingAnchor.constraint(
+                greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor,
+                constant: 16
+            ),
+            loadMoreBar.trailingAnchor.constraint(
+                lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
+                constant: -16
+            )
+        ])
+    }
+
+    @objc private func loadMoreBarPressed() {
+        Task {
+            await retryLoad()
+        }
+    }
+
+    private func setLoadMoreBarVisible(_ visible: Bool, label: String? = nil, buttonTitle: String? = nil) {
+        if let label {
+            loadMoreBarLabel.text = label
+        }
+        if let buttonTitle {
+            loadMoreBarButton.configuration?.title = buttonTitle
+        }
+        guard loadMoreBar.isHidden == visible else { return }
+        loadMoreBar.isHidden = !visible
+        // let the last row scroll clear of the bar while it is up
+        collectionView.contentInset.bottom = visible ? 142 : 10
     }
 
     // MARK: - Favorite author/tag
@@ -205,6 +317,7 @@ class MangaListViewController: MangaCollectionViewController {
         filterHeaderController = headerController
         filterBarWidthConstraint = widthConstraint
         let item = UIBarButtonItem(customView: headerController.view)
+        if #available(iOS 26.0, *) { item.hidesSharedBackground = true }
         filterBarItem = item
         // first in the array is the rightmost button
         var items = navigationItem.rightBarButtonItems ?? []
@@ -268,6 +381,11 @@ class MangaListViewController: MangaCollectionViewController {
         loadGeneration += 1
         isLoading = false
         inFlightTask = nil
+        inFlightID = nil
+        needsRetry = false
+        emptyPageStreak = 0
+        errorView.hide()
+        setLoadMoreBarVisible(false)
         entries = []
         hashValues = []
         nextPage = 1
@@ -294,11 +412,17 @@ class MangaListViewController: MangaCollectionViewController {
 
 extension MangaListViewController {
     func loadEntries() async {
-        guard !isLoading else { return }
+        // needsRetry: a failed/timed-out page (or an empty-page
+        // streak) is waiting on its retry entry point; the
+        // last cell scrolling back into view must not fetch
+        // the same page again, least of all queue a duplicate
+        // behind a request still sitting in the source queue
+        guard !isLoading, !needsRetry, hasMore else { return }
         isLoading = true
         loadGeneration += 1
         let generation = loadGeneration
         errorView.hide()
+        setLoadMoreBarVisible(false)
 
         let page = nextPage
         let filters = baseFilters + enabledFilters
@@ -311,67 +435,177 @@ extension MangaListViewController {
                 return try await getEntries?(page)
             }
         }
+        let id = UUID()
         inFlightTask = task
         inFlightGeneration = generation
+        inFlightID = id
 
-        await waitForLoad(task: task, generation: generation)
+        await waitForLoad(task: task, generation: generation, page: page, id: id)
     }
 
-    /// Retry after a failure or timeout. If the original request
-    /// is still queued in the source, wait on it again rather
-    /// than queueing a duplicate behind it on the serial queue.
+    /// Retry after a failure or timeout, or continue after an
+    /// empty-page streak. If the original request is still
+    /// queued in the source, wait on it again rather than
+    /// queueing a duplicate behind it on the serial queue.
     func retryLoad() async {
-        if let task = inFlightTask, inFlightGeneration == loadGeneration, !isLoading {
+        guard !isLoading else { return }
+        needsRetry = false
+        // continuing after an empty-page streak walks another
+        // batch of pages, not just one
+        emptyPageStreak = 0
+        if let task = inFlightTask, let id = inFlightID, inFlightGeneration == loadGeneration {
             isLoading = true
             errorView.hide()
-            await waitForLoad(task: task, generation: loadGeneration)
+            setLoadMoreBarVisible(false)
+            await waitForLoad(task: task, generation: loadGeneration, page: nextPage, id: id)
         } else {
             await loadEntries()
         }
     }
 
+    /// Claim the in-flight request: only the first waiter to
+    /// claim it applies its outcome.
+    private func claimInFlight(id: UUID) -> Bool {
+        guard inFlightID == id else { return false }
+        inFlightTask = nil
+        inFlightID = nil
+        return true
+    }
+
     private func waitForLoad(
         task: Task<AidokuRunner.MangaPageResult?, Error>,
-        generation: Int
+        generation: Int,
+        page: Int,
+        id: UUID
     ) async {
         do {
             let result = try await Self.withTimeout(seconds: Self.loadTimeoutSeconds) {
                 try await task.value
             }
             guard generation == loadGeneration else { return }
-            isLoading = false
-            inFlightTask = nil
-            hideLoadingView()
-            if let result {
-                await apply(result: result, generation: generation)
-            }
+            // the timeout's late-landing handler may have
+            // claimed this page already; it owns isLoading
+            // until it finishes applying, so don't touch it
+            guard claimInFlight(id: id) else { return }
+            await finishLoad(result: result, generation: generation, page: page)
         } catch is LoadTimeoutError {
             guard generation == loadGeneration else { return }
             isLoading = false
-            // stop covering the page with the skeleton; show the
-            // error with retry instead. The request keeps running
-            // in the source queue — if it lands later, apply it.
+            needsRetry = true
+            // stop covering the page with the skeleton; show
+            // the retry entry point instead. The request keeps
+            // running in the source queue — if it lands later,
+            // apply it, whatever page it was for: a later
+            // page's late result used to be discarded just
+            // because entries were already on screen
             hideLoadingView()
-            errorView.setError(SourceError.message("请求超时，源可能还在排队"))
-            errorView.show()
+            showLoadError(SourceError.message("请求超时，源可能还在排队"))
             Task { [weak self] in
-                guard let result = try? await task.value else { return }
-                guard let self, generation == loadGeneration, entries.isEmpty, inFlightTask != nil else { return }
-                inFlightTask = nil
-                errorView.hide()
-                await apply(result: result, generation: generation)
+                do {
+                    let result = try await task.value
+                    guard let self, generation == loadGeneration, claimInFlight(id: id) else { return }
+                    needsRetry = false
+                    isLoading = true
+                    errorView.hide()
+                    setLoadMoreBarVisible(false)
+                    await finishLoad(result: result, generation: generation, page: page)
+                } catch {
+                    guard let self, generation == loadGeneration, claimInFlight(id: id) else { return }
+                    // the queued request finally failed; the
+                    // retry entry point now fetches the page
+                    // afresh instead of re-waiting on it
+                    needsRetry = true
+                    showLoadError(error)
+                }
             }
         } catch {
             guard generation == loadGeneration else { return }
+            guard claimInFlight(id: id) else { return }
             isLoading = false
-            inFlightTask = nil
+            needsRetry = true
             hideLoadingView()
-            errorView.setError(error)
-            errorView.show()
+            showLoadError(error)
         }
     }
 
-    private func apply(result: AidokuRunner.MangaPageResult, generation: Int) async {
+    /// First-page failures take the full screen; later pages
+    /// keep the loaded entries and get the footer bar.
+    private func showLoadError(_ error: Error) {
+        if entries.isEmpty {
+            setLoadMoreBarVisible(false)
+            errorView.setError(error)
+            errorView.show()
+        } else {
+            errorView.hide()
+            setLoadMoreBarVisible(
+                true,
+                label: "加载更多失败",
+                buttonTitle: NSLocalizedString("RETRY")
+            )
+        }
+    }
+
+    /// Apply a landed page (isLoading is held by the caller),
+    /// then keep paging on its own when the page added
+    /// nothing: an empty or all-duplicate page leaves the
+    /// entry count unchanged, so the last cell's willDisplay
+    /// never fires again and pagination would stall there.
+    private func finishLoad(
+        result: AidokuRunner.MangaPageResult?,
+        generation: Int,
+        page: Int
+    ) async {
+        guard let result else {
+            // no entry provider: nothing more to page through
+            hasMore = false
+            isLoading = false
+            hideLoadingView()
+            return
+        }
+        let newCount = await apply(result: result, generation: generation, page: page)
+        // stale generation: the reload that bumped it owns
+        // isLoading now. Same generation but nothing applied
+        // (page already landed): release the load here
+        guard generation == loadGeneration else { return }
+        guard let newCount else {
+            isLoading = false
+            hideLoadingView()
+            return
+        }
+        isLoading = false
+        guard newCount == 0, hasMore else {
+            emptyPageStreak = 0
+            hideLoadingView()
+            return
+        }
+        emptyPageStreak += 1
+        if emptyPageStreak >= Self.maxEmptyPages {
+            needsRetry = true
+            hideLoadingView()
+            if entries.isEmpty {
+                setLoadMoreBarVisible(false)
+                errorView.setError(SourceError.message("连续多页没有新内容"))
+                errorView.show()
+            } else {
+                setLoadMoreBarVisible(
+                    true,
+                    label: "连续多页没有新内容",
+                    buttonTitle: "继续加载"
+                )
+            }
+            return
+        }
+        await loadEntries()
+    }
+
+    /// Returns how many entries the page actually added, or
+    /// nil when the page is stale (filters changed, or this
+    /// page was already applied by another waiter).
+    private func apply(
+        result: AidokuRunner.MangaPageResult,
+        generation: Int,
+        page: Int
+    ) async -> Int? {
         let newBookmarks = await CoreDataManager.shared.container.performBackgroundTask { context in
             var items: Set<String> = []
             for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
@@ -382,13 +616,15 @@ extension MangaListViewController {
             }
             return items
         }
-        guard generation == loadGeneration else { return }
+        guard generation == loadGeneration, nextPage == page else { return nil }
         bookmarkedItems.formUnion(newBookmarks)
 
         hasMore = result.hasNextPage
-        entries += result.entries.filter { hashValues.insert($0.hashValue).inserted }
-        nextPage += 1
+        let newEntries = result.entries.filter { hashValues.insert($0.hashValue).inserted }
+        entries += newEntries
+        nextPage = page + 1
         updateDataSource()
+        return newEntries.count
     }
 
     private struct LoadTimeoutError: Error {}

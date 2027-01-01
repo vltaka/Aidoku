@@ -264,7 +264,15 @@ struct MangaDetailsHeaderView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .frame(height: coverWidth * 3 / 2, alignment: .top)
+                // minHeight, not height: the column matches
+                // the cover while the title fits (spacer keeps
+                // translate/author flush with the cover's
+                // bottom), but a long title — expanded past
+                // three lines, or with a two-line original
+                // title and author at large Dynamic Type —
+                // grows the header instead of overflowing the
+                // fixed height over the read-button row below
+                .frame(minHeight: coverWidth * 3 / 2, alignment: .top)
             }
             .frame(minHeight: coverWidth * 3 / 2, alignment: .top)
             // cover sits well below the top bar like the reference,
