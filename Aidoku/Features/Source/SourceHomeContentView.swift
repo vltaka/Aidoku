@@ -97,6 +97,16 @@ struct SourceHomeContentView: View {
     // listingCarouselKey, so re-entering a listing draws
     // instantly instead of refetching its first 100
     @State private var listingCarouselPools: [String: [AidokuRunner.Manga]] = [:]
+    // entering a listing (switch / filter change / first
+    // load) holds its content back until the carousel pool
+    // settles, so carousel and grid appear together (glak:
+    // no reserved space, no carousel skeleton above an
+    // already-shown grid). Cleared the moment the pool
+    // settles — complete (carousel drawn) or not (grid
+    // alone rather than holding the page forever).
+    // Pull-to-refresh does not set it: the old carousel and
+    // grid stay up until the new pair is ready
+    @State private var listingContentHeldForCarousel = false
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -251,6 +261,7 @@ struct SourceHomeContentView: View {
                             entries = []
                             listingHome = nil
                             loading = true
+                            listingContentHeldForCarousel = showsCarousel
                             // no carousel until the new pool
                             // draws: drop the old tint now
                             clearTintIfNoCarousel()
@@ -264,6 +275,7 @@ struct SourceHomeContentView: View {
                             // other.
                             entries = []
                             listingHome = nil
+                            listingContentHeldForCarousel = false
                             listingSelection = value
                             // a home without a carousel must not
                             // keep the listing's tint
@@ -317,6 +329,10 @@ struct SourceHomeContentView: View {
             .task {
                 guard !hasLoaded else { return }
                 hasLoaded = true
+                if showsCarousel,
+                   !source.features.providesHome || listingSelection != 0 {
+                    listingContentHeldForCarousel = true
+                }
                 await reload(initial: true)
             }
             .onChange(of: carouselSeed) { _ in
@@ -347,6 +363,7 @@ struct SourceHomeContentView: View {
                     entries = []
                     listingHome = nil
                     loading = true
+                    listingContentHeldForCarousel = showsCarousel
                     clearTintIfNoCarousel()
                     await loadListing()
                 }
@@ -368,6 +385,7 @@ struct SourceHomeContentView: View {
                 suspendedListingCarousel = showsCarousel
                     && (!source.features.providesHome || listingSelection != 0)
                     && (listingCarouselPoolRunning
+                        || listingContentHeldForCarousel
                         || (listingCarouselPoolSettled
                             && !listingCarouselItems.isEmpty))
                 cancelHomeCarouselDetail()
@@ -381,8 +399,11 @@ struct SourceHomeContentView: View {
 
     @ContentBuilder
     private func scrollContent(containerSize: CGSize) -> some View {
-        if loading {
-            // loading skeleton
+        if loading || listingContentHeldForCarousel {
+            // plain loading skeleton only: a non-home listing
+            // waits for its carousel pool here, then carousel
+            // and grid appear together — no reserved carousel
+            // space and no carousel skeleton (glak)
             loadingView(width: containerSize.width).transition(.opacity)
         } else if let home, listingSelection == 0 {
             // home page
@@ -652,6 +673,14 @@ extension SourceHomeContentView {
     }
 
     func loadListing() async {
+        // a (re)load with nothing on screen — first entry, a
+        // switch/filter change (entries already cleared), or
+        // the error page's retry — holds for the carousel pool
+        // so carousel and grid appear together; a pull-to-
+        // refresh with content up keeps showing it instead
+        if showsCarousel, entries.isEmpty, listingHome == nil {
+            listingContentHeldForCarousel = true
+        }
         page = 1
         await loadEntries(initial: true)
     }
@@ -659,10 +688,30 @@ extension SourceHomeContentView {
     func loadEntries(initial: Bool = false) async {
         // restored if a load-more fails, so it stays retryable
         let previousHasMore = hasMore
+        guard let listing = currentListing
+        else {
+            // no listing to load: never leave the hold (or
+            // the skeleton) up waiting for a pool walk that
+            // will never start
+            if initial {
+                loading = false
+                listingContentHeldForCarousel = false
+            }
+            return
+        }
+        // a load that started under another listing/filter
+        // set must not land under the current one: the
+        // initial load is not in loadListingTask, so a
+        // switch/filter change cannot cancel it, and its
+        // landing (or error) would otherwise overwrite the
+        // new listing's entries, clear its hold, or start
+        // its pool walk from the old listing's pages
+        let loadFilters = listingFilters
+        func isCurrentLoad() -> Bool {
+            currentListing?.id == listing.id
+                && listingFilters == loadFilters
+        }
         do {
-            guard let listing = currentListing
-            else { return }
-
             listingLoadState = .loading
 
             // Try to get Home-like layout first. With listing
@@ -670,6 +719,7 @@ extension SourceHomeContentView {
             // filter, so go straight to the filtered grid
             if initial && listingFilters.isEmpty {
                 if let home = try await source.getListingHome(listing: listing) {
+                    guard !Task.isCancelled, isCurrentLoad() else { return }
                     // Source provides custom Home-like layout for this
                     // listing. The selection already flipped when the
                     // switch started; only the layout lands here, in
@@ -694,6 +744,12 @@ extension SourceHomeContentView {
                 // If we have a listing home (Home-like layout), we shouldn't paginate
                 // This prevents loading more when scrolling in Home-like view
                 listingLoadState = .allLoaded
+                if initial {
+                    // the layout is already up; the pool walk is
+                    // what releases a held page, so it must run
+                    // even on this path
+                    startListingCarouselPool(listing: listing)
+                }
                 return
             }
 
@@ -710,7 +766,7 @@ extension SourceHomeContentView {
             // load new results
             let result = try await resultTask.value
 
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrentLoad() else { return }
 
             // a load-more that started before a listing switch must not
             // land: its page bump would skip a page of the new listing
@@ -735,9 +791,9 @@ extension SourceHomeContentView {
 
             // hide loading view (only ever shown when there was no
             // previous content to keep on screen)
-            loading = false
+            guard !Task.isCancelled, isCurrentLoad() else { return }
 
-            guard !Task.isCancelled else { return }
+            loading = false
 
             if initial {
                 // the one-step swap: the new entries land in a single
@@ -756,10 +812,16 @@ extension SourceHomeContentView {
                 }
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            // a stale load's error is not the current
+            // listing's: it must not clear the new listing's
+            // hold or replace it with the error page
+            guard !Task.isCancelled, isCurrentLoad() else { return }
 
             loading = false
             if initial {
+                // the error page replaces the held content;
+                // never leave the hold stuck behind it
+                listingContentHeldForCarousel = false
                 hasMore = false
                 listingLoadState = .notLoading
                 // the selection already flipped when the switch
@@ -845,10 +907,15 @@ extension SourceHomeContentView {
             else { return }
             if listingCarouselPoolSettled, !listingCarouselItems.isEmpty {
                 backfillListingCarouselDetails(key: listingCarouselKey)
-            } else {
+            } else if !loading {
                 // walk was cancelled mid-flight, or settled
                 // incomplete with no carousel drawn: (re)fetch
-                // the pool
+                // the pool. While the listing's own first fetch
+                // is still in flight (disappeared before it
+                // landed) that fetch starts the pool when it
+                // lands; starting here too would fetch the same
+                // pages twice on the source queue and could
+                // reveal the carousel over a still-empty grid
                 startListingCarouselPool(listing: listing)
             }
         }
@@ -1249,8 +1316,9 @@ extension SourceHomeContentView {
     }
 
     /// Tops the listing carousel pool up to the listing's
-    /// first 100 entries (filters applied) behind the
-    /// already-shown grid, and only then draws the carousel
+    /// first 100 entries (filters applied) while the
+    /// listing content is held back, and only then draws
+    /// the carousel and reveals the grid with it
     /// — same as the home carousel, no provisional draw that
     /// gets replaced once the pool completes (glak). Seeded
     /// with the entries already on screen so only the
@@ -1267,14 +1335,26 @@ extension SourceHomeContentView {
         if key == listingCarouselKey, !listingCarouselItems.isEmpty,
            listingCarouselPools[key] != nil {
             // already settled from the cached pool; only a
-            // cancelled detail backfill may need resuming
+            // cancelled detail backfill may need resuming.
+            // Same reveal animation as a walk that just
+            // settled, so carousel and grid always arrive in
+            // one pass, however the pool completed
+            withAnimation(.easeInOut(duration: 0.2)) {
+                listingContentHeldForCarousel = false
+            }
             backfillListingCarouselDetails(key: key)
             return
         }
+        // pull-to-refresh of the same listing keeps the old
+        // carousel up with the old grid until the new pool
+        // draws; entering a listing (held, items cleared by
+        // the switch) starts from nothing
+        let keptItems = key == listingCarouselKey && !listingContentHeldForCarousel
+            ? listingCarouselItems : []
         cancelListingCarouselWork()
         let generation = listingCarouselPoolGeneration
         listingCarouselKey = key
-        listingCarouselItems = []
+        listingCarouselItems = keptItems
         listingCarouselPool = []
         listingCarouselPoolComplete = false
         listingCarouselPoolSettled = false
@@ -1285,21 +1365,32 @@ extension SourceHomeContentView {
             listingCarouselPool = cached
             listingCarouselPoolComplete = true
             listingCarouselPoolSettled = true
-            drawListingCarousel()
+            withAnimation(.easeInOut(duration: 0.2)) {
+                drawListingCarousel()
+                listingContentHeldForCarousel = false
+            }
             clearTintIfNoCarousel()
             return
         }
         // no carousel until the pool completes: no tint either
-        clearTintIfNoCarousel()
+        // (a kept refresh carousel keeps its tint)
+        if keptItems.isEmpty {
+            clearTintIfNoCarousel()
+        }
 
         let seed = entries
         let startPage = max(page, 1)
-        // with entries on screen, hasMore already knows whether
-        // another page exists; with none (Home-like layout) the
-        // walk itself finds the end
-        let seedHasMore = seed.isEmpty || hasMore
-        // seed from what's already on screen: those entries
-        // are the listing's first pages, already fetched, so
+        // with entries fetched, hasMore already knows whether
+        // another page exists; an empty grid whose first page
+        // already landed (page advanced past 1, no next page)
+        // is a known-empty listing, not an unknown one — only
+        // the Home-like layout (no entries fetched yet) leaves
+        // the end for the walk itself to find
+        let seedKnownExhausted = !hasMore
+            && (!seed.isEmpty || (listingHome == nil && page > 1))
+        let seedHasMore = !seedKnownExhausted
+        // seed from what's already fetched: those entries
+        // are the listing's first pages, so
         // the walk only requests the pages still missing.
         // Entries on screen may already cover the whole pool
         // (scrolled deep, or a one-page listing): then the
@@ -1311,12 +1402,40 @@ extension SourceHomeContentView {
                 seedPool.append(manga)
             }
         }
-        if seedPool.count >= 100 || (!seedHasMore && !seedPool.isEmpty) {
+        // the pool is the listing's first 100; entries beyond
+        // twice that are only walked to replace coverless or
+        // duplicate entries, and a listing where most entries
+        // are unusable would otherwise hold the page for the
+        // full 120-page walk. Past 200 examined entries the
+        // usable pool on hand is the pool (drawn and cached
+        // like a completed one); ordinary listings reach 100
+        // usable long before this
+        if seedPool.count >= 100 || seed.count >= 200
+            || (!seedHasMore && !seedPool.isEmpty) {
             listingCarouselPool = Array(seedPool.prefix(100))
             listingCarouselPoolComplete = true
             listingCarouselPoolSettled = true
-            listingCarouselPools[key] = listingCarouselPool
-            drawListingCarousel()
+            if !listingCarouselPool.isEmpty {
+                listingCarouselPools[key] = listingCarouselPool
+            }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                drawListingCarousel()
+                listingContentHeldForCarousel = false
+            }
+            clearTintIfNoCarousel()
+            return
+        }
+        if !seedHasMore {
+            // known-exhausted with no usable cover at all
+            // (empty listing, or every entry coverless):
+            // settle now instead of fetching pages past the
+            // end to discover the same thing; grid alone, no
+            // carousel, nothing cached as complete
+            listingCarouselPoolSettled = true
+            withAnimation(.easeInOut(duration: 0.2)) {
+                listingCarouselItems = []
+                listingContentHeldForCarousel = false
+            }
             clearTintIfNoCarousel()
             return
         }
@@ -1327,15 +1446,9 @@ extension SourceHomeContentView {
                     listingCarouselPoolRunning = false
                 }
             }
-            // let the grid's cover requests reach the source
-            // queue first; the pool walk is background work and
-            // must not delay the covers already on screen. With
-            // no seed (Home-like layout) there is no grid and
-            // nothing on screen yet, so the walk goes at once
-            if !seedPool.isEmpty {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled { return }
-            }
+            // no let-the-grid-go-first delay: the grid is
+            // held back until this pool settles, so the walk
+            // is the critical path to showing anything
             var pool = seedPool
             var seen = seedSeen
             var nextPage = startPage
@@ -1346,6 +1459,10 @@ extension SourceHomeContentView {
             // short of 100 without completing it
             var exhausted = !seedHasMore
             var failed = false
+            // entries examined so far, usable or not; see the
+            // 200-entry bound at the seed settle above
+            var examined = seed.count
+            var examinedCapped = false
             // usable entries per fetched page, from the seed
             // (startPage - 1 pages are already on screen);
             // unknown with no seed, so the first batch is a
@@ -1356,7 +1473,8 @@ extension SourceHomeContentView {
             var usablePerPage = startPage > 1
                 ? Double(seedPool.count) / Double(startPage - 1)
                 : 0
-            while !exhausted, !failed, pool.count < 100,
+            while !exhausted, !failed, !examinedCapped,
+                  pool.count < 100,
                   nextPage <= startPage + 120 {
                 if Task.isCancelled { return }
                 let pagesNeeded = usablePerPage > 0
@@ -1372,26 +1490,39 @@ extension SourceHomeContentView {
                 // past a terminal page (error, empty page, or
                 // hasNextPage == false) is discarded, exactly
                 // as the old one-page-at-a-time walk stopped
-                // there
-                let results = await withTaskGroup(
-                    of: (Int, AidokuRunner.MangaPageResult?).self
-                ) { group in
-                    for batchPage in batchPages {
-                        group.addTask {
-                            let result = try? await fetchListingPage(
-                                listing: listing,
-                                page: batchPage
-                            )
-                            return (batchPage, result)
+                // there. The batch wait is bounded: a source
+                // call stuck in its serial queue never answers
+                // and does not respond to cancellation, and
+                // with the grid held behind this walk that
+                // would hold the page forever — on timeout the
+                // walk settles incomplete and the grid reveals
+                // alone (the stuck calls themselves may still
+                // land later; their results are discarded)
+                let batchResults = await Self.withPoolTimeout(seconds: 30) {
+                    await withTaskGroup(
+                        of: (Int, AidokuRunner.MangaPageResult?).self
+                    ) { group in
+                        for batchPage in batchPages {
+                            group.addTask {
+                                let result = try? await fetchListingPage(
+                                    listing: listing,
+                                    page: batchPage
+                                )
+                                return (batchPage, result)
+                            }
                         }
+                        var collected: [(Int, AidokuRunner.MangaPageResult?)] = []
+                        for await item in group {
+                            collected.append(item)
+                        }
+                        return collected.sorted { $0.0 < $1.0 }
                     }
-                    var collected: [(Int, AidokuRunner.MangaPageResult?)] = []
-                    for await item in group {
-                        collected.append(item)
-                    }
-                    return collected.sorted { $0.0 < $1.0 }
                 }
                 if Task.isCancelled { return }
+                guard let results = batchResults else {
+                    failed = true
+                    break
+                }
                 var fetchedUsable = 0
                 var fetchedPages = 0
                 for (_, result) in results {
@@ -1402,6 +1533,7 @@ extension SourceHomeContentView {
                         break
                     }
                     fetchedPages += 1
+                    examined += result.entries.count
                     for manga in result.entries where Self.hasUsableCover(manga) {
                         if seen.insert(manga.key).inserted {
                             pool.append(manga)
@@ -1424,29 +1556,74 @@ extension SourceHomeContentView {
                 if fetchedPages > 0, fetchedUsable > 0 {
                     usablePerPage = Double(fetchedUsable) / Double(fetchedPages)
                 }
+                if examined >= 200 {
+                    examinedCapped = true
+                }
             }
             guard !Task.isCancelled, listingCarouselKey == key,
                   listingCarouselPoolGeneration == generation
             else { return }
             let firstHundred = Array(pool.prefix(100))
             listingCarouselPool = firstHundred
-            // settled either way, but only a full 100 (or an
-            // exhausted listing) is complete: drawn and
-            // cached. An error/cap-shortened pool shows no
-            // carousel and stays uncached, so re-entering the
-            // listing refetches it
-            listingCarouselPoolComplete = pool.count >= 100 || exhausted
-            listingCarouselPoolSettled = true
-            if listingCarouselPoolComplete, !firstHundred.isEmpty {
-                listingCarouselPools[key] = firstHundred
-                drawListingCarousel()
+            // settled either way, but only a full 100, an
+            // exhausted listing, or the 200-examined bound is
+            // complete: drawn and cached. An error, timeout,
+            // or page-cap-shortened pool shows no carousel
+            // and stays uncached, so re-entering the listing
+            // refetches it
+            listingCarouselPoolComplete = pool.count >= 100
+                || exhausted || examinedCapped
+            // animated either way, and only now that the
+            // walk has actually ended: a completed pool
+            // reveals carousel and held grid together; an
+            // incomplete or empty pool reveals the grid
+            // alone (and drops a kept refresh carousel,
+            // which no longer matches the listing) instead
+            // of holding the page forever
+            withAnimation(.easeInOut(duration: 0.2)) {
+                listingCarouselPoolSettled = true
+                if listingCarouselPoolComplete, !firstHundred.isEmpty {
+                    listingCarouselPools[key] = firstHundred
+                    drawListingCarousel()
+                } else {
+                    listingCarouselItems = []
+                }
+                listingContentHeldForCarousel = false
             }
             clearTintIfNoCarousel()
         }
     }
 
+    /// Race an operation against a deadline, returning nil
+    /// on timeout, without a task group: a group would still
+    /// wait for the losing child, and a source call stuck in
+    /// its serial queue does not respond to cancellation, so
+    /// the timeout would never fire (same shape as
+    /// MangaListViewController.withTimeout)
+    private static func withPoolTimeout<T>(
+        seconds: UInt64,
+        operation: @escaping () async -> T
+    ) async -> T? {
+        await withCheckedContinuation { continuation in
+            let box = PoolTimeoutResumeOnce(continuation)
+            Task {
+                box.resume(await operation())
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                box.resume(nil)
+            }
+        }
+    }
+
     private func drawListingCarousel() {
-        guard !listingCarouselPool.isEmpty else { return }
+        // only a completed pool ever draws: the pull-to-
+        // refresh redraw reaches here with whatever pool is
+        // on hand, and an incomplete one (previous walk
+        // failed short of 100) must not flash a provisional
+        // carousel before the refetch replaces it
+        guard listingCarouselPoolComplete,
+              !listingCarouselPool.isEmpty else { return }
         listingCarouselFailedCoverKeys = []
         listingCarouselDetailedKeys = []
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1610,5 +1787,24 @@ extension SourceHomeContentView {
             default:
                 return []
         }
+    }
+}
+
+/// Resumes a pool-batch timeout continuation exactly once,
+/// whichever of the batch and the deadline lands first
+private final class PoolTimeoutResumeOnce<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+
+    init(_ continuation: CheckedContinuation<T?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: T?) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: value)
     }
 }

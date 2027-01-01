@@ -33,9 +33,8 @@ struct FavoritesView: View {
 
     private static let genericFilterIds: Set<String> = ["contentRating", "languages", "sources"]
 
-    private var displayedFilterDefinitions: [AidokuRunner.Filter] {
-        filterDefinitions + sourceFilterDefinitions
-    }
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var pickedSourceKey: String? {
         for filter in filters {
@@ -245,11 +244,12 @@ struct FavoritesView: View {
                 // with it; generic picks stay
                 sourceFilterSourceKey = pickedSourceKey
                 sourceFilterDefinitions = []
-                let genericOnly = filters.filter { Self.genericFilterIds.contains($0.id) }
-                if genericOnly != filters {
-                    filters = genericOnly
-                    return // onChange re-runs with the cleaned set
-                }
+                // load the new source's definitions before the
+                // cleanup below returns: the cleaned `filters`
+                // re-runs onChange with picked == key, which
+                // skips this branch — returning first left the
+                // new source with no filter buttons at all
+                // whenever the old source had active values
                 if let pickedSource {
                     if let cached = SearchFilterCache.cached(for: pickedSource) {
                         sourceFilterDefinitions = Self.usableSourceFilters(cached)
@@ -257,6 +257,11 @@ struct FavoritesView: View {
                     Task {
                         await loadSourceFilterDefinitions(for: pickedSource)
                     }
+                }
+                let genericOnly = filters.filter { Self.genericFilterIds.contains($0.id) }
+                if genericOnly != filters {
+                    filters = genericOnly
+                    return // onChange re-runs with the cleaned set
                 }
             }
             refreshResultsForFilters()
@@ -304,14 +309,71 @@ struct FavoritesView: View {
         }
     }
 
+    /// Generic three (rating / languages / source picker) and
+    /// the picked source's own filters as two segments, never
+    /// one scroll row: FilterHeaderView's row is a horizontal
+    /// ScrollView with clipping disabled (badges spill), and
+    /// bare in a toolbar item it reported less width than its
+    /// buttons draw — the row spilled right and the manage
+    /// capsule, laid out after it, covered the source picker
+    /// (glak: 源切换被管理挡住了). Every other host pins the
+    /// row's width to `barWidth`; do the same here. The
+    /// generic segment is exact-width and fixed-size, so the
+    /// source picker can never be squeezed or covered; the
+    /// source segment is the only compressible part — capped,
+    /// clipped to its own frame so its spill cannot slide
+    /// under manage either, and its extra buttons scroll
+    /// inside it (compact width shows two, regular six;
+    /// iPhone landscape is compact-width but roomy, so it
+    /// gets the regular cap too). The cap carries 2pt of
+    /// trailing padding inside the clip for the badge's
+    /// spill past the last visible disc, which the clip
+    /// otherwise shaves flat. Its minimum is zero, not one
+    /// button: in a narrow split view the segment gives up
+    /// its width entirely before the generic segment or
+    /// manage is squeezed. Both segments write only their
+    /// own filters' entries in the shared `filters`, so
+    /// neither swallows the other.
     @ViewBuilder
     private var filterButtons: some View {
-        if !displayedFilterDefinitions.isEmpty && !managing {
-            FilterHeaderView(
-                sourceKey: pickedSourceKey,
-                filters: displayedFilterDefinitions,
-                enabledFilters: $filters
-            )
+        if !managing, !filterDefinitions.isEmpty || !sourceFilterDefinitions.isEmpty {
+            HStack(spacing: 10) {
+                if !filterDefinitions.isEmpty {
+                    FilterHeaderView(
+                        sourceKey: pickedSourceKey,
+                        filters: filterDefinitions,
+                        enabledFilters: $filters
+                    )
+                    .frame(width: FilterHeaderView.barWidth(filters: filterDefinitions))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                }
+
+                if !sourceFilterDefinitions.isEmpty {
+                    FilterHeaderView(
+                        sourceKey: pickedSourceKey,
+                        filters: sourceFilterDefinitions,
+                        enabledFilters: $filters
+                    )
+                    // badge spill room, inside the clip below
+                    .padding(.trailing, 2)
+                    .frame(
+                        minWidth: 0,
+                        maxWidth: min(
+                            FilterHeaderView.barWidth(filters: sourceFilterDefinitions),
+                            horizontalSizeClass == .regular
+                                || verticalSizeClass == .compact ? 290 : 90
+                        ) + 2
+                    )
+                    .clipped()
+                    .layoutPriority(-1)
+                    // a new source starts its segment unscrolled;
+                    // without this the scroll offset of the old
+                    // source's longer row can carry over and
+                    // leave the new buttons shifted out of view
+                    .id(pickedSourceKey)
+                }
+            }
         }
     }
 
@@ -339,6 +401,10 @@ struct FavoritesView: View {
                 }
                 .buttonStyle(.plain)
             }
+            // never squeezed or truncated by a narrow bar:
+            // the source filter segment is the part that
+            // gives up width (see filterButtons)
+            .fixedSize(horizontal: true, vertical: false)
         } else {
             Button {
                 managing = true
@@ -346,6 +412,7 @@ struct FavoritesView: View {
                 glassCapsuleLabel(NSLocalizedString("MANAGE"))
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -787,6 +854,14 @@ struct FavoritesView: View {
             sourceFilterDefinitions = []
             filters = filters.filter {
                 Self.genericFilterIds.contains($0.id) && $0.id != "sources"
+            }
+        } else if let pickedSource {
+            // the source list changed under the picked source
+            // (e.g. it was updated): refresh its filter
+            // buttons so their count — and the segment width
+            // derived from it — follows the current source
+            Task {
+                await loadSourceFilterDefinitions(for: pickedSource)
             }
         }
 

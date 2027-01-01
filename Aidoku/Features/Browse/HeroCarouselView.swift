@@ -131,7 +131,7 @@ struct HeroCarouselView: View {
             // smaller than the cover width so covers overlap
             let step = coverWidth * 0.57
 
-            VStack(spacing: 18) {
+            VStack(spacing: Self.sectionSpacing) {
                 ZStack {
                     // identity by manga key, not position: a
                     // redrawn/replaced item gets a fresh cover
@@ -374,15 +374,24 @@ struct HeroCarouselView: View {
         return width
     }
 
+    // gap between cover, title block and dots
+    static let sectionSpacing: CGFloat = 18
+
     // cover + spacing + title block (98 at default Dynamic
     // Type; the live view scales it) + spacing + dots
-    static func totalHeight(containerSize: CGSize) -> CGFloat {
-        coverWidth(containerSize: containerSize) * 3 / 2 + 18 + 98 + 18 + 7
+    static func totalHeight(
+        containerSize: CGSize,
+        titleBlockHeight: CGFloat = 98
+    ) -> CGFloat {
+        coverWidth(containerSize: containerSize) * 3 / 2
+            + sectionSpacing + titleBlockHeight + sectionSpacing + 7
     }
 
     private var carouselHeight: CGFloat {
-        let coverHeight = Self.coverWidth(containerSize: containerSize) * 3 / 2
-        return coverHeight + 18 + titleBlockHeight + 18 + 7
+        Self.totalHeight(
+            containerSize: containerSize,
+            titleBlockHeight: titleBlockHeight
+        )
     }
 
     // status · author · page count on one line (glak)
