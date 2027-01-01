@@ -347,8 +347,11 @@ class NewSourceViewController: UIViewController {
         // search overlay, which host the buttons themselves
         searchController.searchBar.showsScopeBar = false
         if !browseHome {
-            addChild(searchFilterController)
-            searchFilterController.didMove(toParent: self)
+            // no addChild: the view goes in the navigation
+            // bar, outside this controller's view hierarchy;
+            // making it a child tripped UIKit's hierarchy
+            // check and crashed when SwiftUI inserted the
+            // filter buttons. Retained by searchFilterController
             let widthConstraint = searchFilterController.view.widthAnchor
                 .constraint(equalToConstant: 0)
             NSLayoutConstraint.activate([

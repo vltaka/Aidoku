@@ -189,8 +189,11 @@ class SearchViewController: UIViewController {
         // filter buttons in the top-right of the navigation
         // bar, no row under the search field (glak)
         searchController.searchBar.showsScopeBar = false
-        addChild(headerHostingController)
-        headerHostingController.didMove(toParent: self)
+        // no addChild: the view goes in the navigation bar,
+        // outside this controller's view hierarchy; making it
+        // a child tripped UIKit's hierarchy check and crashed
+        // when SwiftUI inserted the filter buttons. Retained
+        // by headerHostingController
         let widthConstraint = headerHostingController.view.widthAnchor
             .constraint(equalToConstant: FilterHeaderView.barWidth(filterCount: headerFilterCount))
         NSLayoutConstraint.activate([

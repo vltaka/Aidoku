@@ -206,9 +206,19 @@ enum SearchFilterCache {
 
     /// Warm one source without blocking the caller; a fresh
     /// cached definition needs no work at all.
-    static func prefetch(source: AidokuRunner.Source) {
-        guard cached(for: source) == nil || isStale(for: source) else { return }
-        Task(priority: .utility) { _ = try? await load(source: source) }
+    static func prefetch(
+        source: AidokuRunner.Source,
+        priority: TaskPriority = .utility,
+        onLoaded: (@MainActor ([AidokuRunner.Filter]) -> Void)? = nil
+    ) {
+        if let cached = cached(for: source), !isStale(for: source) {
+            if let onLoaded { Task { @MainActor in onLoaded(cached) } }
+            return
+        }
+        Task(priority: priority) {
+            guard let filters = try? await load(source: source) else { return }
+            if let onLoaded { await onLoaded(filters) }
+        }
     }
 
     /// Warm every installed source in the background, a few

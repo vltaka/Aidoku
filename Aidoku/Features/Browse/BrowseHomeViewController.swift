@@ -66,7 +66,6 @@ class BrowseHomeViewController: UIViewController {
     // menu source icons, loaded once and reused
     private var menuIconCache: [String: UIImage] = [:]
     private var menuIconRequested: Set<String> = []
-    private weak var sourceListController: SourceListViewController?
 
     // search overlay (current source, in-page)
     private var searchOverlay: UIView?
@@ -104,19 +103,18 @@ class BrowseHomeViewController: UIViewController {
         // as it was; every listing of a no-home source counts
         guard !currentSource.features.providesHome || listingSelection != 0
         else { return false }
-        // only offer the buttons where the listing's scope can
-        // be expressed exactly as a filter value; elsewhere
-        // they could only produce site-wide (wrong) results
-        // or silently do nothing, so they are not shown
+        // shown whenever the source defines filters: the
+        // aidoku.listing marker (source authoring rule) locks
+        // them to this listing even when the listing name
+        // matches no filter option — e.g. wnacg v7+ defines
+        // only 排序, its categories live in listings, so the
+        // old name-match gate hid the buttons on every listing
         let listingIndex = listingSelection
             - (currentSource.features.providesHome ? 1 : 0)
-        guard let listing = listings[safe: listingIndex],
+        guard listings[safe: listingIndex] != nil,
               let definitions = listingFilterDefinitions
         else { return false }
-        return SourceHomeContentView.listingScopeConstraint(
-            definitions: definitions,
-            listingName: listing.name
-        ) != nil
+        return !definitions.isEmpty
     }
 
     override func viewDidLoad() {
@@ -221,9 +219,11 @@ class BrowseHomeViewController: UIViewController {
         styleCapsule(sourceButton)
         sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
         sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        // a UIMenu item can't be long-pressed, so the switcher
-        // opens a list: tap switches, long-press offers 删除
-        sourceButton.addTarget(self, action: #selector(openSourceList), for: .touchUpInside)
+        // tap opens the source menu (original look); long-press
+        // the capsule offers 删除 per source (menu items
+        // themselves can't be long-pressed)
+        sourceButton.showsMenuAsPrimaryAction = true
+        sourceButton.addInteraction(UIContextMenuInteraction(delegate: self))
         sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
 
         styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
@@ -565,7 +565,15 @@ class BrowseHomeViewController: UIViewController {
 
         // warm the search filter cache so opening search does
         // not wait on the source fetching its filter definition
-        SearchFilterCache.prefetch(source: source)
+        // selected source: fetch now at user priority (before
+        // home content queues on the source's serial queue)
+        // and apply the moment it lands — the hidden hosting
+        // view's own .task may never run while width is 0
+        SearchFilterCache.prefetch(source: source, priority: .userInitiated) { [weak self] filters in
+            guard let self, self.currentSource?.key == source.key else { return }
+            self.listingFilterDefinitions = filters
+            self.updateListingFilterBar()
+        }
 
         let controller = NewSourceViewController(source: source, browseHome: true)
         controller.onListingsChange = { [weak self] listings, selection in
@@ -732,6 +740,7 @@ class BrowseHomeViewController: UIViewController {
             settingsButton.menu = nil
         }
         updateListingMenu()
+        updateSourceMenu()
     }
 
     private func menuIcon(for info: SourceInfo) -> UIImage {
@@ -744,45 +753,35 @@ class BrowseHomeViewController: UIViewController {
                 if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
                     menuIconCache[info.sourceId] = image.sourceIcon(size: 20)
                     // refresh so the loaded icon appears in the list
-                    sourceListController?.tableView.reloadData()
+                    updateSourceMenu()
                 }
             }
         }
         return Self.placeholderSourceIcon(size: 20)
     }
 
-    @objc private func openSourceList() {
-        let list = SourceListViewController(
-            sources: sources,
-            currentKey: currentSource?.key,
-            updateSourceIds: updateSourceIds,
-            iconProvider: { [weak self] info in
-                self?.menuIcon(for: info) ?? Self.placeholderSourceIcon(size: 20)
+    private func updateSourceMenu() {
+        var children: [UIMenuElement] = sources.map { info in
+            var title = "\(info.name) v\(info.version)"
+            if updateSourceIds.contains(info.sourceId) {
+                title += " •"
             }
-        )
-        list.onSelect = { [weak self] info in
-            self?.dismiss(animated: true) {
+            return UIAction(
+                title: title,
+                image: menuIcon(for: info),
+                attributes: info.disabled ? .disabled : [],
+                state: info.sourceId == currentSource?.key ? .on : .off
+            ) { [weak self] _ in
                 self?.selectSource(id: info.sourceId)
             }
         }
-        list.onAddSource = { [weak self] in
-            self?.dismiss(animated: true) {
-                self?.openAddSourcePage()
-            }
-        }
-        list.onDelete = { [weak self] info in
-            // confirm on the browse page, not inside the popover
-            self?.dismiss(animated: false) {
-                self?.confirmDeleteSource(info)
-            }
-        }
-        sourceListController = list
-        list.modalPresentationStyle = .popover
-        list.popoverPresentationController?.sourceView = sourceButton
-        list.popoverPresentationController?.sourceRect = sourceButton.bounds
-        list.popoverPresentationController?.permittedArrowDirections = [.up]
-        list.popoverPresentationController?.delegate = self
-        present(list, animated: true)
+        children.append(UIAction(
+            title: NSLocalizedString("资源"),
+            image: UIImage(systemName: "plus.square")
+        ) { [weak self] _ in
+            self?.openAddSourcePage()
+        })
+        sourceButton.menu = UIMenu(children: children)
     }
 
     private func confirmDeleteSource(_ info: SourceInfo) {
@@ -1458,122 +1457,29 @@ struct SearchHistoryView: View {
     }
 }
 
-extension BrowseHomeViewController: UIPopoverPresentationControllerDelegate {
-    // keep the source list a popover anchored to the capsule on
-    // iPhone too, like the menu it replaced
-    func adaptivePresentationStyle(
-        for controller: UIPresentationController
-    ) -> UIModalPresentationStyle {
-        .none
-    }
-}
-
-// Source switcher list: tap switches source, long-press a row
-// offers 删除 (a UIMenu item can't be long-pressed, which is how
-// the delete entry was lost with the old layout).
-private class SourceListViewController: UITableViewController {
-    private let sources: [SourceInfo]
-    private let currentKey: String?
-    private let updateSourceIds: Set<String>
-    private let iconProvider: (SourceInfo) -> UIImage
-
-    var onSelect: ((SourceInfo) -> Void)?
-    var onAddSource: (() -> Void)?
-    var onDelete: ((SourceInfo) -> Void)?
-
-    init(
-        sources: [SourceInfo],
-        currentKey: String?,
-        updateSourceIds: Set<String>,
-        iconProvider: @escaping (SourceInfo) -> UIImage
-    ) {
-        self.sources = sources
-        self.currentKey = currentKey
-        self.updateSourceIds = updateSourceIds
-        self.iconProvider = iconProvider
-        super.init(style: .plain)
-        // one row per source plus the 资源 row, capped so a long
-        // list scrolls instead of covering the page
-        preferredContentSize = CGSize(
-            width: 320,
-            height: min(CGFloat(sources.count + 1) * 44, 484)
-        )
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "source")
-        tableView.rowHeight = 44
-    }
-
-    override func numberOfSections(in tableView: UITableView) -> Int {
-        2
-    }
-
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? sources.count : 1
-    }
-
-    override func tableView(
-        _ tableView: UITableView,
-        cellForRowAt indexPath: IndexPath
-    ) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "source", for: indexPath)
-        var content = cell.defaultContentConfiguration()
-        if indexPath.section == 0 {
-            let info = sources[indexPath.row]
-            // name + version only; 18+/language made the menu too crowded
-            var title = "\(info.name) v\(info.version)"
-            if updateSourceIds.contains(info.sourceId) {
-                title += " •"
-            }
-            content.text = title
-            content.image = iconProvider(info)
-            content.textProperties.color = info.disabled ? .secondaryLabel : .label
-            cell.accessoryType = info.sourceId == currentKey ? .checkmark : .none
-            cell.selectionStyle = info.disabled ? .none : .default
-        } else {
-            content.text = NSLocalizedString("资源")
-            content.image = UIImage(systemName: "plus.square")
-            cell.accessoryType = .none
-            cell.selectionStyle = .default
-        }
-        cell.contentConfiguration = content
-        return cell
-    }
-
-    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        if indexPath.section == 0 {
-            let info = sources[indexPath.row]
-            guard !info.disabled else { return }
-            onSelect?(info)
-        } else {
-            onAddSource?()
-        }
-    }
-
-    override func tableView(
-        _ tableView: UITableView,
-        contextMenuConfigurationForRowAt indexPath: IndexPath,
-        point: CGPoint
+extension BrowseHomeViewController: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard indexPath.section == 0 else { return nil }
-        let info = sources[indexPath.row]
+        guard !sources.isEmpty else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            UIMenu(children: [
+            guard let self else { return nil }
+            let deleteItems = self.sources.map { info in
                 UIAction(
-                    title: NSLocalizedString("DELETE"),
+                    title: info.name,
                     image: UIImage(systemName: "trash"),
                     attributes: .destructive
-                ) { _ in
-                    self?.onDelete?(info)
+                ) { [weak self] _ in
+                    self?.confirmDeleteSource(info)
                 }
+            }
+            return UIMenu(children: [
+                UIMenu(
+                    title: NSLocalizedString("DELETE"),
+                    image: UIImage(systemName: "trash"),
+                    children: deleteItems
+                )
             ])
         }
     }

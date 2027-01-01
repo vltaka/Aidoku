@@ -278,8 +278,12 @@ class AggregateSearchViewController: UIViewController {
             hosting.view.backgroundColor = .clear
             hosting.view.clipsToBounds = false
             hosting.view.translatesAutoresizingMaskIntoConstraints = false
-            addChild(hosting)
-            hosting.didMove(toParent: self)
+            // no addChild: a child controller's view must live
+            // in the parent's view hierarchy, but this one goes
+            // in the navigation bar — UIKit's hierarchy check
+            // threw when SwiftUI inserted the filter buttons
+            // (tap search -> crash). Retained by
+            // filterHostingController, like the old scope bar
             let widthConstraint = hosting.view.widthAnchor.constraint(equalToConstant: 0)
             NSLayoutConstraint.activate([
                 widthConstraint,

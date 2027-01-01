@@ -884,21 +884,23 @@ extension SourceHomeContentView {
         listing: AidokuRunner.Listing,
         page: Int
     ) async throws -> AidokuRunner.MangaPageResult {
-        guard !listingFilters.isEmpty,
-              let definitions = SearchFilterCache.cached(for: source),
-              let constraint = Self.listingScopeConstraint(
-                  definitions: definitions,
-                  listingName: listing.name
-              )
-        else {
+        guard !listingFilters.isEmpty else {
             return try await source.getMangaList(listing: listing, page: page)
         }
-        // order per the source authoring rule: synthesized
-        // scope constraint, user filters, aidoku.listing marker
+        // the marker is the authoritative scope (source
+        // authoring rule: a source must recognize it and lock
+        // filters to this listing); the name-matched constraint
+        // rides along when one exists, for sources that scope
+        // by filter value. Without either, results would be
+        // site-wide — but the marker is always sent, so a
+        // rule-abiding source never returns those
+        let constraint = SearchFilterCache.cached(for: source).flatMap {
+            Self.listingScopeConstraint(definitions: $0, listingName: listing.name)
+        }
         let marker = FilterValue.select(id: "aidoku.listing", value: listing.id)
-        let filters = [constraint]
+        let filters = (constraint.map { [$0] } ?? [])
             + listingFilters.filter {
-                $0.id != constraint.id && $0.id != marker.id
+                $0.id != constraint?.id && $0.id != marker.id
             }
             + [marker]
         return try await source.getSearchMangaList(

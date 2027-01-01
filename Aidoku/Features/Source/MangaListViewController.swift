@@ -191,8 +191,11 @@ class MangaListViewController: MangaCollectionViewController {
         headerController.view.backgroundColor = .clear
         headerController.view.clipsToBounds = false
         headerController.view.translatesAutoresizingMaskIntoConstraints = false
-        addChild(headerController)
-        headerController.didMove(toParent: self)
+        // no addChild: the view goes in the navigation bar,
+        // outside this controller's view hierarchy; making it
+        // a child tripped UIKit's hierarchy check and crashed
+        // when SwiftUI inserted the filter buttons. Retained
+        // by filterHeaderController
         let widthConstraint = headerController.view.widthAnchor
             .constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
