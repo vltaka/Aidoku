@@ -1188,9 +1188,9 @@ class BrowseHomeViewController: UIViewController {
                     }
                 } label: {
                     Label {
-                        Text(sourceMenuTitle(for: info, currentSourceId: currentSourceId))
+                        Text(self.sourceMenuTitle(for: info, currentSourceId: currentSourceId))
                     } icon: {
-                        Image(uiImage: menuIcon(for: info))
+                        Image(uiImage: self.menuIcon(for: info))
                     }
                 } primaryAction: { [weak self] in
                     // judge by the list as it is NOW, not the
