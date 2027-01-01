@@ -18,6 +18,9 @@ struct SourceHomeContentView: View {
     // new browse home layout (glak): hero carousel above the home
     // sections, and a callback for the page background tint
     var showsCarousel: Bool = false
+    // browse-home listing filters (glak): applied to the
+    // current non-home listing in place; empty = plain listing
+    var listingFilters: [FilterValue] = []
     // browse-home: scroll-content top inset clearing the
     // container's glass top bar, which the content scrolls
     // under; 0 in the old layout (no-op)
@@ -36,6 +39,25 @@ struct SourceHomeContentView: View {
     // another pool item instead of sitting white (glak)
     @State private var carouselPoolItems: [AidokuRunner.Manga] = []
     @State private var carouselFailedCoverKeys: Set<String> = []
+
+    // listing carousel (glak): every non-home listing gets the
+    // hero carousel too, drawn from that listing's first 100
+    // entries (with the listing filters applied, when set).
+    // Separate from the home carousel above so switching back
+    // to home never redraws it. The pool is fetched page by
+    // page in the background until it holds 100 or the listing
+    // runs out, and only then drawn from, so the 8 really are
+    // random across the first 100 — not just the first page
+    @State private var listingCarouselItems: [AidokuRunner.Manga] = []
+    @State private var listingCarouselPool: [AidokuRunner.Manga] = []
+    @State private var listingCarouselKey: String = ""
+    @State private var listingCarouselFailedCoverKeys: Set<String> = []
+    @State private var listingCarouselTask: Task<(), Never>?
+    @State private var listingCarouselDetailTask: Task<(), Never>?
+    // pools already fetched this session, keyed like
+    // listingCarouselKey, so re-entering a listing draws
+    // instantly instead of refetching its first 100
+    @State private var listingCarouselPools: [String: [AidokuRunner.Manga]] = [:]
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -85,6 +107,7 @@ struct SourceHomeContentView: View {
         listings: Binding<[AidokuRunner.Listing]>,
         headerListingSelection: Binding<Int>,
         showsCarousel: Bool = false,
+        listingFilters: [FilterValue] = [],
         topContentInset: CGFloat = 0,
         onTintChange: ((UIColor?, Bool) -> Void)? = nil
     ) {
@@ -92,6 +115,7 @@ struct SourceHomeContentView: View {
         self._listings = listings
         self._headerListingSelection = headerListingSelection
         self.showsCarousel = showsCarousel
+        self.listingFilters = listingFilters
         self.topContentInset = topContentInset
         self.onTintChange = onTintChange
         self._path = StateObject(wrappedValue: NavigationCoordinator(rootViewController: holdingViewController))
@@ -231,6 +255,30 @@ struct SourceHomeContentView: View {
             }
             .onChange(of: carouselSeed) { _ in
                 updateCarousel(force: true)
+                // pull-to-refresh redraws the listing carousel
+                // from its pool too (reload() refetches the pool)
+                drawListingCarousel()
+            }
+            .onChange(of: listingFilters) { _ in
+                // filters apply to the current listing in place;
+                // on home they are hidden and only take effect
+                // when a listing is entered (loadEntries reads
+                // them then), so nothing reloads here
+                guard showsCarousel,
+                      !source.features.providesHome || listingSelection != 0,
+                      hasLoaded
+                else { return }
+                listingSwitchInFlight = true
+                loadListingTask?.cancel()
+                loadListingTask = Task {
+                    defer { listingSwitchInFlight = false }
+                    error = nil
+                    entries = []
+                    listingHome = nil
+                    loading = true
+                    reader.scrollTo(0)
+                    await loadListing()
+                }
             }
             .environmentObject(path)
             .onAppear {
@@ -238,6 +286,8 @@ struct SourceHomeContentView: View {
             }
             .onDisappear {
                 carouselDetailTask?.cancel()
+                listingCarouselTask?.cancel()
+                listingCarouselDetailTask?.cancel()
             }
             .onChange(of: geometry.size.width) { width in
                 containerWidth = width
@@ -261,18 +311,18 @@ struct SourceHomeContentView: View {
             } else {
                 // Display listing with listing.kind
                 VStack(spacing: 24) {
-                    // sources without a home page still get the hero
-                    // carousel, above their first listing
-                    if showsCarousel && !source.features.providesHome && listingSelection == 0 && !carouselItems.isEmpty {
+                    // every non-home listing gets the hero
+                    // carousel (glak), drawn from its first 100
+                    if showsCarousel && !listingCarouselItems.isEmpty {
                         HeroCarouselView(
                             source: source,
-                            items: carouselItems,
+                            items: listingCarouselItems,
                             // viewport reaches the page top now;
                             // deduct the top inset so the carousel
                             // sizes exactly as before (iPhone cap)
                             containerSize: carouselContainerSize(containerSize),
                             onTintChange: onTintChange,
-                            onCoverFailure: handleCarouselCoverFailure,
+                            onCoverFailure: handleListingCarouselCoverFailure,
                             isDraggingBinding: $carouselDragging
                         )
                         .padding(.top, 8)
@@ -342,13 +392,27 @@ struct SourceHomeContentView: View {
     @ContentBuilder
     private func homeView(for home: Home, partial: Bool, containerSize: CGSize) -> some View {
         VStack(spacing: showsCarousel ? 12 : 24) {
-            if showsCarousel && listingSelection == 0 && !carouselItems.isEmpty {
+            if showsCarousel && listingSelection == 0 && source.features.providesHome && !carouselItems.isEmpty {
                 HeroCarouselView(
                     source: source,
                     items: carouselItems,
                     containerSize: carouselContainerSize(containerSize),
                     onTintChange: onTintChange,
                     onCoverFailure: handleCarouselCoverFailure,
+                    isDraggingBinding: $carouselDragging
+                )
+                .padding(.top, 8)
+            } else if showsCarousel
+                && (!source.features.providesHome || listingSelection != 0)
+                && !listingCarouselItems.isEmpty {
+                // a listing with a Home-like layout gets the
+                // listing carousel above its sections (glak)
+                HeroCarouselView(
+                    source: source,
+                    items: listingCarouselItems,
+                    containerSize: carouselContainerSize(containerSize),
+                    onTintChange: onTintChange,
+                    onCoverFailure: handleListingCarouselCoverFailure,
                     isDraggingBinding: $carouselDragging
                 )
                 .padding(.top, 8)
@@ -421,6 +485,11 @@ extension SourceHomeContentView {
         if source.features.providesHome && listingSelection == 0 {
             await loadHome()
         } else {
+            if !initial {
+                // pull-to-refresh: the listing's first 100 may
+                // have changed; drop its cached carousel pool
+                listingCarouselPools.removeValue(forKey: listingCarouselPoolKey())
+            }
             await loadListing()
         }
     }
@@ -493,8 +562,10 @@ extension SourceHomeContentView {
 
             listingLoadState = .loading
 
-            // Try to get Home-like layout first
-            if initial {
+            // Try to get Home-like layout first. With listing
+            // filters applied there is no Home-like layout to
+            // filter, so go straight to the filtered grid
+            if initial && listingFilters.isEmpty {
                 if let home = try await source.getListingHome(listing: listing) {
                     // Source provides custom Home-like layout for this
                     // listing. The selection already flipped when the
@@ -505,10 +576,10 @@ extension SourceHomeContentView {
                         entries = []
                         loading = false
                     }
-                    // a no-home source whose first listing uses the
-                    // Home-like layout still gets its carousel,
-                    // fed from that listing's sections
-                    updateCarousel()
+                    // the listing carousel pool comes from the
+                    // listing's own first 100, fetched behind
+                    // the Home-like layout
+                    startListingCarouselPool(listing: listing)
 
                     listingLoadState = .allLoaded
                     return
@@ -527,7 +598,7 @@ extension SourceHomeContentView {
             // a switch) or the current content (on a reload); the
             // results land in one step below.
             let resultTask = Task {
-                try await source.getMangaList(listing: listing, page: page)
+                try await fetchListingPage(listing: listing, page: page)
             }
 
             hasMore = false
@@ -573,7 +644,7 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = result.entries
                 }
-                updateCarousel()
+                startListingCarouselPool(listing: listing)
             } else {
                 // append to existing entries
                 withAnimation(.easeIn(duration: 0.2)) {
@@ -615,7 +686,9 @@ extension SourceHomeContentView {
     /// Re-runs only when the pool actually changes, unless forced
     /// (pull-to-refresh).
     func updateCarousel(force: Bool = false) {
-        guard showsCarousel else { return }
+        // the home carousel only; listings have their own
+        // (startListingCarouselPool) and must not redraw this
+        guard showsCarousel, source.features.providesHome else { return }
         // only manga with a loadable cover enter the pool, on
         // every path (home sections and listing entries alike),
         // de-duplicated by key
@@ -782,19 +855,315 @@ extension SourceHomeContentView {
         }
     }
 
+
+    // MARK: Listing filters + listing carousel (glak)
+
+    /// One page of the current listing, filters applied.
+    ///
+    /// The source protocol has no listing+filters call:
+    /// getMangaList(listing:page:) takes no filters, and
+    /// filters only exist on getSearchMangaList. A filtered
+    /// listing therefore goes through search ONLY when the
+    /// listing's scope can be expressed exactly as a filter
+    /// value synthesized from the definitions (see
+    /// listingScopeConstraint). No exact scope, no search:
+    /// the plain listing is returned and the filters simply
+    /// do not take effect on this listing. Wrong-scope
+    /// (site-wide) results are never an acceptable fallback.
+    /// Alongside the synthesized constraint, an
+    /// `aidoku.listing` select marker carrying the listing
+    /// id is always sent (source authoring rule): a source
+    /// that recognizes it can lock the filters to exactly
+    /// this listing; a source that ignores it is still
+    /// scoped by the name-matched constraint. The
+    /// synthesized constraint also wins over a user
+    /// selection on the same filter, so picking another
+    /// subclass/sort in the buttons cannot escape the
+    /// listing the user is standing in; the remaining
+    /// filters apply inside that scope.
+    private func fetchListingPage(
+        listing: AidokuRunner.Listing,
+        page: Int
+    ) async throws -> AidokuRunner.MangaPageResult {
+        guard !listingFilters.isEmpty,
+              let definitions = SearchFilterCache.cached(for: source),
+              let constraint = Self.listingScopeConstraint(
+                  definitions: definitions,
+                  listingName: listing.name
+              )
+        else {
+            return try await source.getMangaList(listing: listing, page: page)
+        }
+        // order per the source authoring rule: synthesized
+        // scope constraint, user filters, aidoku.listing marker
+        let marker = FilterValue.select(id: "aidoku.listing", value: listing.id)
+        let filters = [constraint]
+            + listingFilters.filter {
+                $0.id != constraint.id && $0.id != marker.id
+            }
+            + [marker]
+        return try await source.getSearchMangaList(
+            query: nil,
+            page: page,
+            filters: filters
+        )
+    }
+
+    /// The filter value that pins search results to exactly
+    /// this listing, or nil when that cannot be proven from
+    /// the definitions. Cases, all exact-name only:
+    /// - "大类·子类": a select/multiselect titled 大类 with a
+    ///   子类 option. If such a filter exists but has no 子类
+    ///   option, nil — never fall through to a same-named
+    ///   option elsewhere, which would scope to something
+    ///   else. Duplicate titled filters are ambiguous: nil.
+    /// - plain name matching a filter title: its 全部/All
+    ///   option (the whole category).
+    /// - plain name matching an option (incl. a sort option,
+    ///   e.g. 日排行 in the sort filter): that option, but
+    ///   only when exactly one filter in the whole set has
+    ///   it; two matches could mean two different scopes.
+    /// Anything else (更新 vs a sort option named 最新, a
+    /// ranking with no matching option, no definitions):
+    /// nil, and the caller keeps the plain listing.
+    static func listingScopeConstraint(
+        definitions: [AidokuRunner.Filter],
+        listingName: String
+    ) -> FilterValue? {
+        guard !definitions.isEmpty else { return nil }
+        let name = listingName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+
+        func options(of filter: AidokuRunner.Filter) -> [String]? {
+            switch filter.value {
+                case let .select(selectFilter):
+                    return selectFilter.options
+                case let .multiselect(multiSelectFilter):
+                    return multiSelectFilter.options
+                case let .sort(_, sortOptions, _):
+                    return sortOptions
+                default:
+                    return nil
+            }
+        }
+        func value(filter: AidokuRunner.Filter, option: String) -> FilterValue? {
+            switch filter.value {
+                case let .select(selectFilter):
+                    guard let index = selectFilter.options.firstIndex(of: option)
+                    else { return nil }
+                    return .select(
+                        id: filter.id,
+                        value: selectFilter.ids?[safe: index] ?? option
+                    )
+                case let .multiselect(multiSelectFilter):
+                    guard let index = multiSelectFilter.options.firstIndex(of: option)
+                    else { return nil }
+                    return .multiselect(
+                        id: filter.id,
+                        included: [multiSelectFilter.ids?[safe: index] ?? option],
+                        excluded: []
+                    )
+                case let .sort(_, sortOptions, _):
+                    guard let index = sortOptions.firstIndex(of: option)
+                    else { return nil }
+                    return .sort(.init(id: filter.id, index: index, ascending: false))
+                default:
+                    return nil
+            }
+        }
+        func titled(_ title: String) -> [AidokuRunner.Filter] {
+            definitions.filter {
+                ($0.title ?? "").trimmingCharacters(in: .whitespaces) == title
+                    || $0.id == title
+            }
+        }
+
+        if let separator = name.firstIndex(of: "·") {
+            let category = String(name[..<separator])
+                .trimmingCharacters(in: .whitespaces)
+            let subclass = String(name[name.index(after: separator)...])
+                .trimmingCharacters(in: .whitespaces)
+            let matches = titled(category).filter { options(of: $0) != nil }
+            guard matches.count == 1, let filter = matches.first else { return nil }
+            // exact category filter found: only its subclass
+            // option scopes correctly; missing option = nil
+            return value(filter: filter, option: subclass)
+        }
+
+        let titledMatches = titled(name).filter { options(of: $0) != nil }
+        if titledMatches.count == 1, let filter = titledMatches.first {
+            for allOption in ["全部", "All", "all"] {
+                if let constraint = value(filter: filter, option: allOption) {
+                    return constraint
+                }
+            }
+            // titled category without an "all" option cannot
+            // be expressed; do not guess a subclass
+            return nil
+        }
+        guard titledMatches.isEmpty else { return nil }
+
+        var optionMatches: [FilterValue] = []
+        for filter in definitions {
+            if let constraint = value(filter: filter, option: name) {
+                optionMatches.append(constraint)
+            }
+        }
+        return optionMatches.count == 1 ? optionMatches.first : nil
+    }
+
+    private func listingCarouselPoolKey() -> String {
+        let listingId = currentListing?.id ?? ""
+        let filters = listingFilters
+            .map { "\($0.id)=\($0)" }
+            .joined(separator: "&")
+        return "\(source.key)|\(listingId)|\(filters)"
+    }
+
+    /// Fetches the listing's first 100 entries (filters
+    /// applied) behind the already-shown grid, then draws 8.
+    /// Seeded with the entries already on screen so only the
+    /// missing pages are requested; a pool fetched earlier
+    /// this session draws immediately. A listing/filter
+    /// switch cancels the fetch, and results only land if the
+    /// key is still current.
+    private func startListingCarouselPool(listing: AidokuRunner.Listing) {
+        guard showsCarousel else { return }
+        let key = listingCarouselPoolKey()
+        if key == listingCarouselKey, !listingCarouselItems.isEmpty,
+           listingCarouselPools[key] != nil {
+            return
+        }
+        listingCarouselTask?.cancel()
+        listingCarouselKey = key
+        listingCarouselItems = []
+        listingCarouselPool = []
+        listingCarouselFailedCoverKeys = []
+
+        if let cached = listingCarouselPools[key] {
+            listingCarouselPool = cached
+            drawListingCarousel()
+            return
+        }
+
+        let seed = entries
+        let startPage = max(page, 1)
+        // with entries on screen, hasMore already knows whether
+        // another page exists; with none (Home-like layout) the
+        // walk itself finds the end
+        let seedHasMore = seed.isEmpty || hasMore
+        let source = source
+        listingCarouselTask = Task {
+            // let the grid's cover requests reach the source
+            // queue first; the pool walk is background work and
+            // must not delay the covers already on screen
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return }
+            var pool: [AidokuRunner.Manga] = []
+            var seen: Set<String> = []
+            for manga in seed where Self.hasUsableCover(manga) {
+                if seen.insert(manga.key).inserted {
+                    pool.append(manga)
+                }
+            }
+            // entries on screen may already cover 100 (the user
+            // scrolled deep before switching back); the pool is
+            // the first 100 either way
+            var nextPage = startPage
+            var hasMore = seedHasMore && pool.count < 100
+            // a listing whose first page is also its last (or a
+            // Home-like layout, where nothing is paginated yet)
+            // still needs its pages walked from where the grid
+            // left off; the walk stops at 100, at the listing's
+            // end, or after a sane number of pages
+            while hasMore, pool.count < 100, nextPage <= startPage + 20 {
+                if Task.isCancelled { return }
+                let result: AidokuRunner.MangaPageResult
+                do {
+                    result = try await fetchListingPage(
+                        listing: listing,
+                        page: nextPage
+                    )
+                } catch {
+                    break
+                }
+                if Task.isCancelled { return }
+                for manga in result.entries where Self.hasUsableCover(manga) {
+                    if seen.insert(manga.key).inserted {
+                        pool.append(manga)
+                    }
+                }
+                hasMore = result.hasNextPage && !result.entries.isEmpty
+                nextPage += 1
+            }
+            guard !Task.isCancelled, listingCarouselKey == key else { return }
+            let firstHundred = Array(pool.prefix(100))
+            listingCarouselPools[key] = firstHundred
+            listingCarouselPool = firstHundred
+            drawListingCarousel()
+        }
+    }
+
+    private func drawListingCarousel() {
+        guard !listingCarouselPool.isEmpty else { return }
+        listingCarouselFailedCoverKeys = []
+        withAnimation(.easeInOut(duration: 0.2)) {
+            listingCarouselItems = Array(listingCarouselPool.shuffled().prefix(8))
+        }
+        backfillListingCarouselDetails(key: listingCarouselKey)
+    }
+
+    private func handleListingCarouselCoverFailure(key: String) {
+        guard let index = listingCarouselItems.firstIndex(where: { $0.key == key })
+        else { return }
+        listingCarouselFailedCoverKeys.insert(key)
+        let currentKeys = Set(listingCarouselItems.map { $0.key })
+        let candidates = listingCarouselPool.filter {
+            !currentKeys.contains($0.key)
+                && !listingCarouselFailedCoverKeys.contains($0.key)
+                && Self.hasUsableCover($0)
+        }
+        guard let replacement = candidates.randomElement() else { return }
+        listingCarouselItems[index] = replacement
+        backfillListingCarouselDetails(key: listingCarouselKey)
+    }
+
+    /// Same cover-first detail backfill as the home carousel,
+    /// for the listing carousel's items.
+    private func backfillListingCarouselDetails(key: String) {
+        listingCarouselDetailTask?.cancel()
+        let items = listingCarouselItems
+        guard !items.isEmpty else { return }
+        let source = source
+        listingCarouselDetailTask = Task {
+            await Self.prefetchCarouselCovers(source: source, items: items)
+            for item in items {
+                if Task.isCancelled { return }
+                guard let fetched = try? await source.getMangaUpdate(
+                    manga: item,
+                    needsDetails: true,
+                    needsChapters: false
+                ) else { continue }
+                if Task.isCancelled { return }
+                guard listingCarouselKey == key,
+                      let index = listingCarouselItems.firstIndex(
+                          where: { $0.key == item.key }
+                      )
+                else { continue }
+                var merged = listingCarouselItems[index].copy(from: fetched)
+                if let cover = listingCarouselItems[index].cover, !cover.isEmpty {
+                    merged.cover = cover
+                }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    listingCarouselItems[index] = merged
+                }
+            }
+        }
+    }
+
     private func carouselPool() -> [AidokuRunner.Manga] {
         if let home, source.features.providesHome {
             return Self.carouselPool(from: home)
-        }
-        // no home page: the first listing feeds the carousel,
-        // whether it renders as a grid (entries) or with a
-        // Home-like layout (listingHome sections); listings beyond
-        // the first don't feed it
-        if !source.features.providesHome && listingSelection == 0 {
-            if let listingHome {
-                return Self.carouselPool(from: listingHome)
-            }
-            return entries
         }
         return carouselItems
     }

@@ -8,7 +8,8 @@
 //  or a single source); results are grouped by source (the
 //  existing SearchContentView), tapping a group opens that
 //  source's results. No 历史/订阅流 segmented row; a single-source
-//  scope shows that source's filter chips under the search bar.
+//  scope shows that source's filter buttons in the top-right
+//  of the navigation bar.
 //
 
 import AidokuRunner
@@ -83,6 +84,7 @@ class AggregateSearchViewController: UIViewController {
                     // source must not land on the new one
                     guard self?.scopeSource?.key == scopeSource.key else { return }
                     self?.sourceFilters = $0
+                    self?.updateFilterBarWidth()
                 }
             ),
             search: searchTextBinding,
@@ -110,6 +112,7 @@ class AggregateSearchViewController: UIViewController {
     // which source the filter hosting controller was built for;
     // switching single-source scope A→B must rebuild it (below)
     private var filterHostingSourceKey: String?
+    private var filterBarWidthConstraint: NSLayoutConstraint?
     private let globeButton = UIButton(type: .system)
 
     override func viewDidLoad() {
@@ -166,6 +169,7 @@ class AggregateSearchViewController: UIViewController {
     @MainActor
     private func loadSources() async {
         allSources = await SourceManager.shared.getLoadedSources(sorted: true)
+        SearchFilterCache.prefetchAll(sources: allSources)
         // a remembered scope whose source is gone falls back to aggregate
         if !scopeSourceKey.isEmpty && scopeSource == nil {
             scopeSourceKey = ""
@@ -223,7 +227,7 @@ class AggregateSearchViewController: UIViewController {
                 enabledSourceFilters = []
             }
             viewModel.searchFilters = enabledSourceFilters
-            sourceFilters = SearchFilterCache.cached(for: scopeSource.key)
+            sourceFilters = SearchFilterCache.cached(for: scopeSource)
             SearchFilterCache.prefetch(source: scopeSource)
         } else {
             viewModel.sources = allSources
@@ -235,20 +239,23 @@ class AggregateSearchViewController: UIViewController {
         updateHostingControllers()
     }
 
-    // the filter chips row lives in the search bar's scope container,
-    // shown only for a single-source scope
+    // the filter buttons live in the top-right of the
+    // navigation bar, shown only for a single-source scope —
+    // no row under the search field (glak)
     private func updateScopeBar() {
-        let showsFilters = scopeSource != nil
-        searchController.searchBar.showsScopeBar = showsFilters
-        guard showsFilters, let scopeSource, let filterHeaderView else {
-            filterHostingController?.view.removeFromSuperview()
+        searchController.searchBar.showsScopeBar = false
+        guard let scopeSource, let filterHeaderView else {
+            if let filterHostingController {
+                navigationItem.rightBarButtonItem = nil
+                filterHostingController.willMove(toParent: nil)
+                filterHostingController.view.removeFromSuperview()
+                filterHostingController.removeFromParent()
+            }
             filterHostingController = nil
             filterHostingSourceKey = nil
+            filterBarWidthConstraint = nil
             return
         }
-        searchController.searchBar.scopeButtonTitles = [""]
-        searchController.searchBar.scopeBarBackgroundImage = UIImage()
-        (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
 
         if filterHostingSourceKey != scopeSource.key {
             // A→B direct switch: swapping rootView for the same
@@ -257,7 +264,12 @@ class AggregateSearchViewController: UIViewController {
             // re-runs — an uncached B stayed blank forever while
             // its saved filters silently applied. A fresh hosting
             // controller gives B a fresh identity and load
-            filterHostingController?.view.removeFromSuperview()
+            if let filterHostingController {
+                navigationItem.rightBarButtonItem = nil
+                filterHostingController.willMove(toParent: nil)
+                filterHostingController.view.removeFromSuperview()
+                filterHostingController.removeFromParent()
+            }
             filterHostingController = nil
             filterHostingSourceKey = scopeSource.key
         }
@@ -266,26 +278,27 @@ class AggregateSearchViewController: UIViewController {
             hosting.view.backgroundColor = .clear
             hosting.view.clipsToBounds = false
             hosting.view.translatesAutoresizingMaskIntoConstraints = false
+            addChild(hosting)
+            hosting.didMove(toParent: self)
+            let widthConstraint = hosting.view.widthAnchor.constraint(equalToConstant: 0)
+            NSLayoutConstraint.activate([
+                widthConstraint,
+                hosting.view.heightAnchor.constraint(equalToConstant: 44)
+            ])
+            filterBarWidthConstraint = widthConstraint
             filterHostingController = hosting
+            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: hosting.view)
         } else {
             filterHostingController?.rootView = filterHeaderView
         }
-        guard
-            let hosting = filterHostingController,
-            let containerView = searchController.searchBar.value(forKey: "_scopeBarContainerView") as? UIView,
-            hosting.view.superview !== containerView
-        else {
-            return
-        }
-        hosting.view.removeFromSuperview()
-        containerView.clipsToBounds = false
-        containerView.addSubview(hosting.view)
-        NSLayoutConstraint.activate([
-            hosting.view.topAnchor.constraint(equalTo: containerView.topAnchor),
-            hosting.view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-            hosting.view.leadingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.leadingAnchor),
-            hosting.view.trailingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.trailingAnchor)
-        ])
+        updateFilterBarWidth()
+    }
+
+    private func updateFilterBarWidth() {
+        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
+            filterCount: sourceFilters?.count ?? 0
+        )
+        filterHostingController?.view.invalidateIntrinsicContentSize()
     }
 
     private func saveSourceFilters() {
@@ -316,7 +329,7 @@ class AggregateSearchViewController: UIViewController {
                 self?.navigationController?.pushViewController(sourceController, animated: true)
             }
         } else {
-            // that source's results page, with its filter chips row
+            // that source's results page, with its filter buttons
             let sourceController = NewSourceViewController(
                 source: result.source,
                 onlySearch: true,

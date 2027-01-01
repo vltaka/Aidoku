@@ -147,10 +147,6 @@ struct FavoritesView: View {
                     authorsSection
                     tagsSection
 
-                    if !filterDefinitions.isEmpty {
-                        FilterHeaderView(filters: filterDefinitions, enabledFilters: $filters)
-                    }
-
                     resultsSection(containerWidth: geometry.size.width)
                 }
                 .padding(.top, 10)
@@ -159,6 +155,12 @@ struct FavoritesView: View {
         .navigationTitle(NSLocalizedString("FAVORITES"))
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 8) {
+                    // filter buttons in the top-right, same row
+                    // as the manage button (glak)
+                    if !filterDefinitions.isEmpty && !managing {
+                        FilterHeaderView(filters: filterDefinitions, enabledFilters: $filters)
+                    }
                 if managing {
                     HStack {
                         Button(role: .destructive) {
@@ -181,6 +183,7 @@ struct FavoritesView: View {
                     Button(NSLocalizedString("MANAGE")) {
                         managing = true
                     }
+                }
                 }
             }
         }

@@ -66,6 +66,7 @@ class BrowseHomeViewController: UIViewController {
     // menu source icons, loaded once and reused
     private var menuIconCache: [String: UIImage] = [:]
     private var menuIconRequested: Set<String> = []
+    private weak var sourceListController: SourceListViewController?
 
     // search overlay (current source, in-page)
     private var searchOverlay: UIView?
@@ -75,6 +76,9 @@ class BrowseHomeViewController: UIViewController {
     private var enabledSearchFilters: [FilterValue] = []
     private var searchText: String = ""
     private var searchResultsBottomConstraint: NSLayoutConstraint?
+    private var searchFilterWidthConstraint: NSLayoutConstraint?
+    private var searchFieldTrailingToFilter: NSLayoutConstraint?
+    private var searchFieldTrailingToOverlay: NSLayoutConstraint?
     // recent searches shown while the query is empty (same store
     // as aggregate search). AnyView + a reload token: replacing
     // rootView with the same view type keeps the old @State
@@ -82,6 +86,38 @@ class BrowseHomeViewController: UIViewController {
     // a fresh identity (and a fresh read of the store)
     private var searchHistoryHostingController: UIHostingController<AnyView>?
     private var searchHistoryReloadToken = 0
+
+    // listing filters (glak): on a non-home listing the source's
+    // filter buttons sit between the listing button and the
+    // search pill and filter the current listing in place.
+    // Session-only and separate from the search overlay's saved
+    // selection, so sorting a category never rewrites what
+    // search opens with; kept across listing switches (sort
+    // stays), reset on source switch
+    private var listingFilterDefinitions: [AidokuRunner.Filter]?
+    private var enabledListingFilters: [FilterValue] = []
+    private var listingFilterHostingController: UIHostingController<AnyView>?
+    private var listingFilterWidthConstraint: NSLayoutConstraint?
+    private var listingFiltersVisible: Bool {
+        guard let currentSource else { return false }
+        // home (selection 0 of a home source) keeps the top bar
+        // as it was; every listing of a no-home source counts
+        guard !currentSource.features.providesHome || listingSelection != 0
+        else { return false }
+        // only offer the buttons where the listing's scope can
+        // be expressed exactly as a filter value; elsewhere
+        // they could only produce site-wide (wrong) results
+        // or silently do nothing, so they are not shown
+        let listingIndex = listingSelection
+            - (currentSource.features.providesHome ? 1 : 0)
+        guard let listing = listings[safe: listingIndex],
+              let definitions = listingFilterDefinitions
+        else { return false }
+        return SourceHomeContentView.listingScopeConstraint(
+            definitions: definitions,
+            listingName: listing.name
+        ) != nil
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -129,7 +165,14 @@ class BrowseHomeViewController: UIViewController {
     // moves to a second row instead of squeezing everything
     private func layoutTopBarForWidth(_ width: CGFloat) {
         guard UIDevice.current.userInterfaceIdiom == .pad, width > 0 else { return }
-        let needsSecondRow = width < 740
+        // listing filter buttons appearing/disappearing change
+        // the width the single row needs; viewWillLayoutSubviews
+        // re-runs this every layout, and the guard below keeps
+        // it a no-op until the row actually has to move
+        let filterWidth = listingFiltersVisible
+            ? (listingFilterWidthConstraint?.constant ?? 0) + 10
+            : 0
+        let needsSecondRow = width < 740 + filterWidth
         guard needsSecondRow != searchPillOnSecondRow else { return }
         searchPillOnSecondRow = needsSecondRow
         if needsSecondRow {
@@ -178,7 +221,9 @@ class BrowseHomeViewController: UIViewController {
         styleCapsule(sourceButton)
         sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
         sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        sourceButton.showsMenuAsPrimaryAction = true
+        // a UIMenu item can't be long-pressed, so the switcher
+        // opens a list: tap switches, long-press offers 删除
+        sourceButton.addTarget(self, action: #selector(openSourceList), for: .touchUpInside)
         sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
 
         styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
@@ -220,6 +265,25 @@ class BrowseHomeViewController: UIViewController {
         topRow.addArrangedSubview(importButton)
         topRow.addArrangedSubview(settingsButton)
         topRow.addArrangedSubview(listingButton)
+        // filter buttons between the listing button and the
+        // search pill (glak); hidden on the home listing, and
+        // a hidden arranged subview collapses out of the row
+        let listingFilters = UIHostingController(rootView: AnyView(EmptyView()))
+        listingFilters.view.backgroundColor = .clear
+        listingFilters.view.clipsToBounds = false
+        listingFilters.view.translatesAutoresizingMaskIntoConstraints = false
+        listingFilters.view.isHidden = true
+        addChild(listingFilters)
+        topRow.addArrangedSubview(listingFilters.view)
+        listingFilters.didMove(toParent: self)
+        listingFilterHostingController = listingFilters
+        let listingFilterWidth = listingFilters.view.widthAnchor
+            .constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            listingFilterWidth,
+            listingFilters.view.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        listingFilterWidthConstraint = listingFilterWidth
         if UIDevice.current.userInterfaceIdiom == .pad {
             topRow.addArrangedSubview(searchPillButton)
             // compressible between 140 and 220; deactivated entirely
@@ -415,6 +479,13 @@ class BrowseHomeViewController: UIViewController {
         checkUpdateCount()
 
         let usable = sources.filter { !$0.disabled }
+        // warm every source's search filter definition in the
+        // background (disk-cached, fresh ones skipped) so the
+        // filter buttons are instant whichever source search
+        // opens on — not only after switching to it
+        SearchFilterCache.prefetchAll(sources: usable.compactMap {
+            SourceManager.shared.store.source(for: $0.sourceId)
+        })
         emptyLabel.isHidden = !usable.isEmpty
         guard !usable.isEmpty else {
             setCurrentSource(nil)
@@ -480,6 +551,9 @@ class BrowseHomeViewController: UIViewController {
         importButton.isHidden = source?.id != LocalSourceRunner.sourceKey
         listings = []
         listingSelection = 0
+        enabledListingFilters = []
+        listingFilterDefinitions = source.flatMap { SearchFilterCache.cached(for: $0) }
+        refreshListingFilterBar()
         // don't keep the previous source's tint/icon while the new
         // source loads
         setTintGradientColor(nil)
@@ -499,6 +573,7 @@ class BrowseHomeViewController: UIViewController {
             self.listings = listings
             self.listingSelection = selection
             self.updateListingMenu()
+            self.updateListingFilterBar()
         }
         controller.onTintChange = { [weak self] color, animated in
             self?.applyTint(color, animated: animated)
@@ -529,6 +604,60 @@ class BrowseHomeViewController: UIViewController {
         view.bringSubviewToFront(aggregateButton)
         settingsButton.menu = controller.makeSourceMenu()
         updateListingMenu()
+        updateListingFilterBar()
+    }
+
+    // MARK: Listing filters
+    private func listingFilterBarView(source: AidokuRunner.Source) -> AnyView {
+        AnyView(
+            SearchFilterHeaderView(
+                source: source,
+                filters: Binding(
+                    get: { [weak self] in self?.listingFilterDefinitions },
+                    set: { [weak self] in
+                        guard self?.currentSource?.key == source.key else { return }
+                        self?.listingFilterDefinitions = $0
+                        self?.updateListingFilterBar()
+                    }
+                ),
+                search: .constant(""),
+                enabledFilters: Binding(
+                    get: { [weak self] in self?.enabledListingFilters ?? [] },
+                    set: { [weak self] in
+                        guard let self, self.currentSource?.key == source.key else { return }
+                        self.enabledListingFilters = $0
+                        self.sourceController?.listingFilters = $0
+                        self.refreshListingFilterBar()
+                    }
+                ),
+                filtersEmpty: Binding(get: { false }, set: { _ in })
+            )
+            .id(source.key)
+        )
+    }
+
+    private func refreshListingFilterBar() {
+        if let currentSource {
+            listingFilterHostingController?.rootView =
+                listingFilterBarView(source: currentSource)
+        } else {
+            listingFilterHostingController?.rootView = AnyView(EmptyView())
+        }
+        updateListingFilterBar()
+    }
+
+    private func updateListingFilterBar() {
+        let width = FilterHeaderView.barWidth(
+            filterCount: listingFilterDefinitions?.count ?? 0
+        )
+        listingFilterWidthConstraint?.constant = width
+        listingFilterHostingController?.view.isHidden =
+            !listingFiltersVisible || width == 0
+        listingFilterHostingController?.view.invalidateIntrinsicContentSize()
+        // the row may now need the search pill on its own row
+        if viewIfLoaded != nil {
+            layoutTopBarForWidth(view.bounds.width)
+        }
     }
 
     private func applyTint(_ color: UIColor?, animated: Bool = true) {
@@ -597,29 +726,11 @@ class BrowseHomeViewController: UIViewController {
                 }
             }
         }
-        let currentKey = currentSource?.key
-        var children: [UIMenuElement] = sources.map { info in
-            // name + version only; 18+/language made the menu too crowded
-            var title = "\(info.name) v\(info.version)"
-            if updateSourceIds.contains(info.sourceId) {
-                title += " •"
-            }
-            let action = UIAction(
-                title: title,
-                image: menuIcon(for: info),
-                attributes: info.disabled ? [.disabled] : [],
-                state: info.sourceId == currentKey ? .on : .off
-            ) { [weak self] _ in
-                self?.selectSource(id: info.sourceId)
-            }
-            return action
+        if currentSource == nil {
+            sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
+            sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
+            settingsButton.menu = nil
         }
-        children.append(UIMenu(title: "", options: .displayInline, children: [
-            UIAction(title: NSLocalizedString("资源"), image: UIImage(systemName: "plus.square")) { [weak self] _ in
-                self?.openAddSourcePage()
-            }
-        ]))
-        sourceButton.menu = UIMenu(children: children)
         updateListingMenu()
     }
 
@@ -632,12 +743,100 @@ class BrowseHomeViewController: UIViewController {
             Task { @MainActor in
                 if let image = try? await ImagePipeline.shared.image(for: iconUrl) {
                     menuIconCache[info.sourceId] = image.sourceIcon(size: 20)
-                    // rebuild so the loaded icon appears in the menu
-                    updateTopBar()
+                    // refresh so the loaded icon appears in the list
+                    sourceListController?.tableView.reloadData()
                 }
             }
         }
         return Self.placeholderSourceIcon(size: 20)
+    }
+
+    @objc private func openSourceList() {
+        let list = SourceListViewController(
+            sources: sources,
+            currentKey: currentSource?.key,
+            updateSourceIds: updateSourceIds,
+            iconProvider: { [weak self] info in
+                self?.menuIcon(for: info) ?? Self.placeholderSourceIcon(size: 20)
+            }
+        )
+        list.onSelect = { [weak self] info in
+            self?.dismiss(animated: true) {
+                self?.selectSource(id: info.sourceId)
+            }
+        }
+        list.onAddSource = { [weak self] in
+            self?.dismiss(animated: true) {
+                self?.openAddSourcePage()
+            }
+        }
+        list.onDelete = { [weak self] info in
+            // confirm on the browse page, not inside the popover
+            self?.dismiss(animated: false) {
+                self?.confirmDeleteSource(info)
+            }
+        }
+        sourceListController = list
+        list.modalPresentationStyle = .popover
+        list.popoverPresentationController?.sourceView = sourceButton
+        list.popoverPresentationController?.sourceRect = sourceButton.bounds
+        list.popoverPresentationController?.permittedArrowDirections = [.up]
+        list.popoverPresentationController?.delegate = self
+        present(list, animated: true)
+    }
+
+    private func confirmDeleteSource(_ info: SourceInfo) {
+        if info.sourceId == LocalSourceRunner.sourceKey {
+            // same warning as the old layout: deleting the local
+            // source also deletes every imported local file
+            presentAlert(
+                title: NSLocalizedString("REMOVE_LOCAL_SOURCE"),
+                message: NSLocalizedString("REMOVE_LOCAL_SOURCE_TEXT"),
+                actions: [
+                    UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel),
+                    UIAlertAction(title: NSLocalizedString("OK"), style: .destructive) { [weak self] _ in
+                        self?.deleteSource(info)
+                    }
+                ]
+            )
+        } else {
+            presentAlert(
+                title: "\(NSLocalizedString("DELETE"))「\(info.name)」？",
+                message: "",
+                actions: [
+                    UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel),
+                    UIAlertAction(title: NSLocalizedString("DELETE"), style: .destructive) { [weak self] _ in
+                        self?.deleteSource(info)
+                    }
+                ]
+            )
+        }
+    }
+
+    private func deleteSource(_ info: SourceInfo) {
+        let wasCurrent = currentSource?.key == info.sourceId
+        if wasCurrent {
+            closeCurrentSourceSearch()
+        }
+        Task { @MainActor in
+            if info.sourceId == LocalSourceRunner.sourceKey {
+                await LocalFileManager.shared.removeAllLocalFiles()
+            }
+            // skip the update notification like the old layout's
+            // uninstall did; the reload below is the refresh, and
+            // a notification would race it and rebuild the page twice
+            await SourceManager.shared.remove(sourceKey: info.sourceId, skipUpdateNotification: true)
+            menuIconCache.removeValue(forKey: info.sourceId)
+            menuIconRequested.remove(info.sourceId)
+            if wasCurrent {
+                // drop the deleted source's page first, then let
+                // loadSources pick the first remaining source
+                // (or show the empty state when none are left)
+                setCurrentSource(nil)
+                AppSettings.browse.lastSourceKey.set("")
+            }
+            await loadSources(keepCurrent: !wasCurrent)
+        }
     }
 
     private static func placeholderSourceIcon(size: CGFloat = 22) -> UIImage {
@@ -681,8 +880,31 @@ class BrowseHomeViewController: UIViewController {
             case plain(offset: Int, name: String)
             case group(category: String)
         }
+        // a plain listing whose name is also a 大类 (源同时给
+        // "同人志" 和 "同人志·汉化"…) merges into that group:
+        // top level keeps only the arrow row, the plain listing
+        // becomes the submenu's first item 「全部」
+        var categories: Set<String> = []
+        for name in options {
+            if let separator = name.firstIndex(of: "·") {
+                let category = String(name[..<separator])
+                    .trimmingCharacters(in: .whitespaces)
+                let subclass = String(name[name.index(after: separator)...])
+                    .trimmingCharacters(in: .whitespaces)
+                if !category.isEmpty && !subclass.isEmpty {
+                    categories.insert(category)
+                }
+            }
+        }
         var nodes: [ListingMenuNode] = []
         var groupItems: [String: [(offset: Int, name: String)]] = [:]
+        var groupNodes: Set<String> = []
+        func ensureGroupNode(_ category: String) {
+            if !groupNodes.contains(category) {
+                groupNodes.insert(category)
+                nodes.append(.group(category: category))
+            }
+        }
         for (offset, name) in options.enumerated() {
             if let separator = name.firstIndex(of: "·") {
                 let category = String(name[..<separator])
@@ -690,12 +912,18 @@ class BrowseHomeViewController: UIViewController {
                 let subclass = String(name[name.index(after: separator)...])
                     .trimmingCharacters(in: .whitespaces)
                 if !category.isEmpty && !subclass.isEmpty {
-                    if groupItems[category] == nil {
-                        nodes.append(.group(category: category))
-                    }
+                    ensureGroupNode(category)
                     groupItems[category, default: []].append((offset: offset, name: subclass))
                     continue
                 }
+            }
+            let trimmed = name.trimmingCharacters(in: .whitespaces)
+            if categories.contains(trimmed) {
+                ensureGroupNode(trimmed)
+                // 「全部」 always first, wherever the plain
+                // listing sits relative to its subclasses
+                groupItems[trimmed, default: []].insert((offset: offset, name: "全部"), at: 0)
+                continue
             }
             nodes.append(.plain(offset: offset, name: name))
         }
@@ -781,7 +1009,7 @@ class BrowseHomeViewController: UIViewController {
         } else {
             enabledSearchFilters = []
         }
-        searchFilters = SearchFilterCache.cached(for: currentSource.key)
+        searchFilters = SearchFilterCache.cached(for: currentSource)
         searchText = ""
 
         let overlay = UIView()
@@ -853,29 +1081,46 @@ class BrowseHomeViewController: UIViewController {
             fieldBackground.topAnchor.constraint(equalTo: cancelButton.topAnchor),
             fieldBackground.heightAnchor.constraint(equalToConstant: 44),
             fieldBackground.leadingAnchor.constraint(equalTo: cancelButton.trailingAnchor, constant: 10),
-            fieldBackground.trailingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16),
 
             field.topAnchor.constraint(equalTo: fieldBackground.topAnchor),
             field.bottomAnchor.constraint(equalTo: fieldBackground.bottomAnchor),
             field.leadingAnchor.constraint(equalTo: fieldBackground.leadingAnchor, constant: 16),
             field.trailingAnchor.constraint(equalTo: fieldBackground.trailingAnchor, constant: -16),
 
-            filterHeader.view.topAnchor.constraint(equalTo: fieldBackground.bottomAnchor, constant: 6),
-            filterHeader.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
-            filterHeader.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+            // filter buttons at the top-right, in the same row
+            // as the search field — no row under it (glak); the
+            // field gives up the width they take
+            filterHeader.view.centerYAnchor.constraint(equalTo: fieldBackground.centerYAnchor),
+            filterHeader.view.trailingAnchor.constraint(
+                equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16
+            ),
             filterHeader.view.heightAnchor.constraint(equalToConstant: 44),
 
-            results.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
+            results.view.topAnchor.constraint(equalTo: fieldBackground.bottomAnchor, constant: 6),
             results.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
             results.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
 
-            history.view.topAnchor.constraint(equalTo: filterHeader.view.bottomAnchor),
+            history.view.topAnchor.constraint(equalTo: fieldBackground.bottomAnchor, constant: 6),
             history.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
             history.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
             // bottom tracks the results view, so the keyboard
             // constraint below moves both together
             history.view.bottomAnchor.constraint(equalTo: results.view.bottomAnchor)
         ])
+        let filterWidth = filterHeader.view.widthAnchor.constraint(
+            equalToConstant: FilterHeaderView.barWidth(filterCount: searchFilters?.count ?? 0)
+        )
+        let fieldToFilter = fieldBackground.trailingAnchor.constraint(
+            equalTo: filterHeader.view.leadingAnchor, constant: -10
+        )
+        let fieldToOverlay = fieldBackground.trailingAnchor.constraint(
+            equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16
+        )
+        searchFilterWidthConstraint = filterWidth
+        searchFieldTrailingToFilter = fieldToFilter
+        searchFieldTrailingToOverlay = fieldToOverlay
+        filterWidth.isActive = true
+        updateSearchFilterBarLayout()
         // bottom follows the keyboard (see keyboardWillChangeFrame)
         searchResultsBottomConstraint = results.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor)
         searchResultsBottomConstraint?.isActive = true
@@ -902,6 +1147,7 @@ class BrowseHomeViewController: UIViewController {
                     // not land in this source's overlay
                     guard self?.currentSource?.key == source.key else { return }
                     self?.searchFilters = $0
+                    self?.updateSearchFilterBarLayout()
                 }
             ),
             search: Binding(
@@ -986,6 +1232,16 @@ class BrowseHomeViewController: UIViewController {
     private func refreshSearchFilterHeader() {
         guard let currentSource else { return }
         searchFilterHostingController?.rootView = searchFilterHeaderView(source: currentSource)
+        updateSearchFilterBarLayout()
+    }
+
+    private func updateSearchFilterBarLayout() {
+        let width = FilterHeaderView.barWidth(filterCount: searchFilters?.count ?? 0)
+        searchFilterWidthConstraint?.constant = width
+        searchFilterHostingController?.view.invalidateIntrinsicContentSize()
+        // the field only gives up width once buttons exist
+        searchFieldTrailingToFilter?.isActive = width > 0
+        searchFieldTrailingToOverlay?.isActive = width == 0
     }
 
     private func saveSearchFilters() {
@@ -1062,6 +1318,9 @@ class BrowseHomeViewController: UIViewController {
             self.searchOverlay = nil
             self.searchField = nil
             self.searchResultsBottomConstraint = nil
+            self.searchFilterWidthConstraint = nil
+            self.searchFieldTrailingToFilter = nil
+            self.searchFieldTrailingToOverlay = nil
             (self.tabBarController as? TabBarController)?.setTabCapsuleSuppressed(false)
         }
     }
@@ -1195,6 +1454,127 @@ struct SearchHistoryView: View {
             .scrollDismissesKeyboardImmediately()
             .listStyle(.grouped)
             .environment(\.defaultMinListRowHeight, 10)
+        }
+    }
+}
+
+extension BrowseHomeViewController: UIPopoverPresentationControllerDelegate {
+    // keep the source list a popover anchored to the capsule on
+    // iPhone too, like the menu it replaced
+    func adaptivePresentationStyle(
+        for controller: UIPresentationController
+    ) -> UIModalPresentationStyle {
+        .none
+    }
+}
+
+// Source switcher list: tap switches source, long-press a row
+// offers 删除 (a UIMenu item can't be long-pressed, which is how
+// the delete entry was lost with the old layout).
+private class SourceListViewController: UITableViewController {
+    private let sources: [SourceInfo]
+    private let currentKey: String?
+    private let updateSourceIds: Set<String>
+    private let iconProvider: (SourceInfo) -> UIImage
+
+    var onSelect: ((SourceInfo) -> Void)?
+    var onAddSource: (() -> Void)?
+    var onDelete: ((SourceInfo) -> Void)?
+
+    init(
+        sources: [SourceInfo],
+        currentKey: String?,
+        updateSourceIds: Set<String>,
+        iconProvider: @escaping (SourceInfo) -> UIImage
+    ) {
+        self.sources = sources
+        self.currentKey = currentKey
+        self.updateSourceIds = updateSourceIds
+        self.iconProvider = iconProvider
+        super.init(style: .plain)
+        // one row per source plus the 资源 row, capped so a long
+        // list scrolls instead of covering the page
+        preferredContentSize = CGSize(
+            width: 320,
+            height: min(CGFloat(sources.count + 1) * 44, 484)
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "source")
+        tableView.rowHeight = 44
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int {
+        2
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        section == 0 ? sources.count : 1
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        cellForRowAt indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "source", for: indexPath)
+        var content = cell.defaultContentConfiguration()
+        if indexPath.section == 0 {
+            let info = sources[indexPath.row]
+            // name + version only; 18+/language made the menu too crowded
+            var title = "\(info.name) v\(info.version)"
+            if updateSourceIds.contains(info.sourceId) {
+                title += " •"
+            }
+            content.text = title
+            content.image = iconProvider(info)
+            content.textProperties.color = info.disabled ? .secondaryLabel : .label
+            cell.accessoryType = info.sourceId == currentKey ? .checkmark : .none
+            cell.selectionStyle = info.disabled ? .none : .default
+        } else {
+            content.text = NSLocalizedString("资源")
+            content.image = UIImage(systemName: "plus.square")
+            cell.accessoryType = .none
+            cell.selectionStyle = .default
+        }
+        cell.contentConfiguration = content
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 0 {
+            let info = sources[indexPath.row]
+            guard !info.disabled else { return }
+            onSelect?(info)
+        } else {
+            onAddSource?()
+        }
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        contextMenuConfigurationForRowAt indexPath: IndexPath,
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard indexPath.section == 0 else { return nil }
+        let info = sources[indexPath.row]
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(children: [
+                UIAction(
+                    title: NSLocalizedString("DELETE"),
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive
+                ) { _ in
+                    self?.onDelete?(info)
+                }
+            ])
         }
     }
 }

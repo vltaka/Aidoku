@@ -8,9 +8,11 @@
 import AidokuRunner
 import SwiftUI
 
-/// The source's search filters as a right-aligned row of round
-/// icon buttons (glak): one button per filter, no all-filters
-/// panel and no text chips. Tapping a button opens only that
+/// The source's search filters as a compact row of icon
+/// buttons for the top-right of the navigation bar (glak),
+/// in the same row as the favorite heart where there is one:
+/// one button per filter, no all-filters panel, no text chips,
+/// and no separate row under the search field. Tapping a button opens only that
 /// filter — a menu for sort/select/multiselect, a tap-to-cycle
 /// for check, a small editor sheet for text/range. Every edit
 /// touches only that filter's own entry in `enabledFilters`, so
@@ -29,7 +31,6 @@ struct FilterHeaderView: View {
 
     @State private var editorFilter: AidokuRunner.Filter?
 
-    @Environment(\.colorScheme) private var colorScheme
 
     init(
         sourceKey: String? = nil,
@@ -61,36 +62,37 @@ struct FilterHeaderView: View {
         }
     }
 
+    /// Width of the button row at its natural size, capped so a
+    /// source with many filters scrolls inside the navigation
+    /// bar instead of pushing the title and heart off it.
+    /// Callers hosting this in a bar button item size the
+    /// hosting view from the same formula.
+    static func barWidth(filterCount: Int) -> CGFloat {
+        guard filterCount > 0 else { return 0 }
+        return min(CGFloat(filterCount) * 52 - 8, 304)
+    }
+
     var body: some View {
         Group {
             if actionableFilters.isEmpty {
-                EmptyView()
+                Color.clear.frame(width: 0, height: 44)
             } else {
-                GeometryReader { geometry in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(
-                                Array(actionableFilters.enumerated()),
-                                id: \.offset
-                            ) { _, filter in
-                                filterButton(filter)
-                            }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(
+                            Array(actionableFilters.enumerated()),
+                            id: \.offset
+                        ) { _, filter in
+                            filterButton(filter)
                         }
-                        .padding(.horizontal, 16)
-                        // at least as wide as the row's container,
-                        // aligned trailing, so the buttons hug the
-                        // right edge when they fit and scroll when
-                        // they don't
-                        .frame(
-                            minWidth: geometry.size.width,
-                            minHeight: 40,
-                            alignment: .trailing
-                        )
                     }
-                    .scrollClipDisabledPlease()
+                    .frame(height: 44)
                 }
-                .frame(height: 40)
-                .padding(.top, -11)
+                .scrollClipDisabledPlease()
+                .frame(
+                    width: Self.barWidth(filterCount: actionableFilters.count),
+                    height: 44
+                )
                 .animation(.easeInOut, value: enabledFilters)
             }
         }
@@ -271,39 +273,20 @@ struct FilterHeaderView: View {
         let badgeCount = badgeCount(for: filter)
         let showsExcludedBadge = checkState(for: filter) == 2
         let icon = Image(systemName: iconName(for: filter))
-            .font(.system(size: 15, weight: .medium))
+            .font(.system(size: 18, weight: .medium))
             .foregroundStyle(iconColor(active: active))
-            .frame(width: 36, height: 36)
+            .frame(width: 44, height: 44)
 
         return ZStack(alignment: .topTrailing) {
-            Group {
-                if #available(iOS 26.0, *) {
-                    icon.glassEffect(
-                        active
-                            ? .regular.tint(.accentColor.opacity(colorScheme == .light ? 0.35 : 1))
-                            : .regular,
-                        in: .circle
-                    )
-                } else {
-                    icon
-                        .background(
-                            Circle()
-                                .fill(
-                                    active
-                                        ? Color.accentColor.opacity(colorScheme == .light ? 0.15 : 1)
-                                        : Color(uiColor: .secondarySystemFill)
-                                )
-                        )
-                        .overlay {
-                            if !active {
-                                Circle()
-                                    .stroke(
-                                        Color(uiColor: .tertiarySystemFill),
-                                        style: .init(lineWidth: 1)
-                                    )
-                            }
-                        }
-                }
+            // no circle of its own: in the navigation bar the
+            // system glass capsule behind the bar items is the
+            // background, like the heart beside it. Only an
+            // active filter gets a filled accent disc so the
+            // state still reads at a glance
+            if active {
+                icon.background(Circle().fill(Color.accentColor))
+            } else {
+                icon
             }
 
             if let badgeCount, badgeCount > 0 {
@@ -313,25 +296,23 @@ struct FilterHeaderView: View {
                     .padding(.horizontal, 4)
                     .frame(minWidth: 16, minHeight: 16)
                     .background(Capsule().fill(Color.red))
-                    .offset(x: 6, y: -6)
+                    .offset(x: 2, y: -2)
             } else if showsExcludedBadge {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 16, height: 16)
                     .background(Circle().fill(Color.red))
-                    .offset(x: 6, y: -6)
+                    .offset(x: 2, y: -2)
             }
         }
         .contentShape(Circle())
     }
 
     private func iconColor(active: Bool) -> Color {
-        if active {
-            colorScheme == .light ? .accentColor : .white
-        } else {
-            .primary.opacity(0.65)
-        }
+        // theme colour, never grey (glak); white only on the
+        // filled accent disc of an active filter
+        active ? .white : .accentColor
     }
 
     // MARK: - Icons

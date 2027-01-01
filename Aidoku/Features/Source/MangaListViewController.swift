@@ -17,8 +17,9 @@ class MangaListViewController: MangaCollectionViewController {
 
     /// The preset condition this page was opened with (an author, a
     /// tag), always part of the query. When `getFilteredEntries` is
-    /// set, the page also shows the source's search filters above
-    /// the results (glak), and changing them re-runs the query with
+    /// set, the page also shows the source's search filters in
+    /// the top-right of the navigation bar (glak), and changing
+    /// them re-runs the query with
     /// the preset plus the chosen filters.
     var baseFilters: [FilterValue] = []
     var getFilteredEntries: ((Int, [FilterValue]) async throws -> AidokuRunner.MangaPageResult)?
@@ -35,8 +36,8 @@ class MangaListViewController: MangaCollectionViewController {
     }
     private var filtersEmpty = false
     private var filterHeaderController: UIHostingController<AnyView>?
-    private var filterHeaderHeightConstraint: NSLayoutConstraint?
-    private var filterHeaderMeasuredWidth: CGFloat = 0
+    private var filterBarItem: UIBarButtonItem?
+    private var filterBarWidthConstraint: NSLayoutConstraint?
 
     private var favoriteButtonItem: UIBarButtonItem?
     private var favoriteCancellable: AnyCancellable?
@@ -151,7 +152,7 @@ class MangaListViewController: MangaCollectionViewController {
 
         if let favoriteButtonItem {
             favoriteButtonItem.image = image
-            favoriteButtonItem.tintColor = isFavorite ? .systemRed : .secondaryLabel
+            favoriteButtonItem.tintColor = isFavorite ? .systemRed : view.tintColor
             favoriteButtonItem.accessibilityLabel = isFavorite ? "取消收藏" : "收藏"
         } else {
             let item = UIBarButtonItem(
@@ -160,12 +161,14 @@ class MangaListViewController: MangaCollectionViewController {
                 target: self,
                 action: #selector(toggleFavorite)
             )
-            item.tintColor = isFavorite ? .systemRed : .secondaryLabel
+            item.tintColor = isFavorite ? .systemRed : view.tintColor
             item.accessibilityLabel = isFavorite ? "取消收藏" : "收藏"
             favoriteButtonItem = item
-            // first in the array is the rightmost button
+            // first in the array is the rightmost button: the
+            // filter buttons sit at the far right, the heart
+            // just to their left, in the same row
             var items = navigationItem.rightBarButtonItems ?? []
-            items.insert(item, at: 0)
+            items.append(item)
             navigationItem.rightBarButtonItems = items
         }
     }
@@ -180,33 +183,30 @@ class MangaListViewController: MangaCollectionViewController {
         updateFavoriteButton()
     }
 
-    /// Host the filter icon buttons without a full-width material
-    /// behind them. Each button supplies its own background, like
-    /// the source search row.
+    /// Host the filter icon buttons in the top-right of the
+    /// navigation bar, in the same row as the favorite heart —
+    /// no separate row above the results (glak).
     private func installFilterHeader() {
         let headerController = UIHostingController(rootView: makeFilterHeaderView())
         headerController.view.backgroundColor = .clear
+        headerController.view.clipsToBounds = false
         headerController.view.translatesAutoresizingMaskIntoConstraints = false
-        // hidden until the filters land: the page never shows the
-        // header's loading spinner as an empty black strip (glak)
-        headerController.view.isHidden = true
         addChild(headerController)
-        view.addSubview(headerController.view)
         headerController.didMove(toParent: self)
-        // the height is set explicitly from the measured content
-        // (see updateFilterHeaderHeight): left to its intrinsic
-        // size, the hosting view came out taller than the filter
-        // row it holds and the difference showed as a black band
-        // between the filters and the results (glak)
-        let heightConstraint = headerController.view.heightAnchor.constraint(equalToConstant: 0)
+        let widthConstraint = headerController.view.widthAnchor
+            .constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
-            headerController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            headerController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            heightConstraint
+            widthConstraint,
+            headerController.view.heightAnchor.constraint(equalToConstant: 44)
         ])
         filterHeaderController = headerController
-        filterHeaderHeightConstraint = heightConstraint
+        filterBarWidthConstraint = widthConstraint
+        let item = UIBarButtonItem(customView: headerController.view)
+        filterBarItem = item
+        // first in the array is the rightmost button
+        var items = navigationItem.rightBarButtonItems ?? []
+        items.insert(item, at: 0)
+        navigationItem.rightBarButtonItems = items
     }
 
     private func makeFilterHeaderView() -> AnyView {
@@ -228,11 +228,6 @@ class MangaListViewController: MangaCollectionViewController {
             get: { [weak self] in self?.filtersEmpty ?? false },
             set: { [weak self] in self?.filtersEmpty = $0 }
         )
-        // the filter row pulls itself up by 11 points: inside the
-        // search bar it was made for, that tucks it into place, but
-        // at the top of a page it leaves the row floating above its
-        // own frame with dead space under it — the padding here
-        // cancels the tuck for this embedding only
         return AnyView(
             SearchFilterHeaderView(
                 source: source,
@@ -241,7 +236,6 @@ class MangaListViewController: MangaCollectionViewController {
                 enabledFilters: enabledFiltersBinding,
                 filtersEmpty: filtersEmptyBinding
             )
-            .padding(.top, 11)
         )
     }
 
@@ -255,31 +249,14 @@ class MangaListViewController: MangaCollectionViewController {
     private func refreshFilterHeader() {
         guard let filterHeaderController else { return }
         filterHeaderController.rootView = makeFilterHeaderView()
-        // hidden while the filters are still loading (or failed,
-        // or the source simply has none): no strip at all then
-        filterHeaderController.view.isHidden = filterDefinitions?.isEmpty ?? true
-        updateFilterHeaderHeight()
-        view.setNeedsLayout()
-    }
-
-    /// Measure the header's content and pin the header view to
-    /// exactly that height; the results' top inset is driven from
-    /// the same constant, so the two can never drift apart.
-    private func updateFilterHeaderHeight() {
-        guard
-            let filterHeaderController,
-            let filterHeaderHeightConstraint,
-            view.bounds.width > 0
-        else {
-            return
-        }
-        filterHeaderMeasuredWidth = view.bounds.width
-        let fitting = filterHeaderController.sizeThatFits(
-            in: CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)
+        // size the bar item to the buttons that actually exist:
+        // zero while the filters are still loading (or failed,
+        // or the source simply has none), so no empty gap sits
+        // in the navigation bar then
+        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
+            filterCount: filterDefinitions?.count ?? 0
         )
-        if abs(filterHeaderHeightConstraint.constant - fitting.height) > 0.5 {
-            filterHeaderHeightConstraint.constant = fitting.height
-        }
+        filterHeaderController.view.invalidateIntrinsicContentSize()
     }
 
     private func reloadWithFilters() {
@@ -295,22 +272,6 @@ class MangaListViewController: MangaCollectionViewController {
         updateDataSource()
         Task {
             await loadEntries()
-        }
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-
-        guard let filterHeaderController else { return }
-        if view.bounds.width != filterHeaderMeasuredWidth {
-            updateFilterHeaderHeight()
-        }
-        let height = filterHeaderController.view.isHidden
-            ? 0
-            : (filterHeaderHeightConstraint?.constant ?? filterHeaderController.view.frame.height)
-        if collectionView.contentInset.top != height {
-            collectionView.contentInset.top = height
-            collectionView.verticalScrollIndicatorInsets.top = height
         }
     }
 

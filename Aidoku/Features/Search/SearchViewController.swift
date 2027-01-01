@@ -82,6 +82,10 @@ class SearchViewController: UIViewController {
             path: NavigationCoordinator(rootViewController: self)
         )
     }
+    private var headerFilterCount: Int {
+        1 + (sourceLanguages.isEmpty ? 0 : 1) + (sources.isEmpty ? 0 : 1)
+    }
+
     private var headerView: FilterHeaderView {
         var filters: [AidokuRunner.Filter] = [
             .init(
@@ -136,6 +140,7 @@ class SearchViewController: UIViewController {
     }
 
     private lazy var mainHostingController = UIHostingController(rootView: mainView)
+    private var headerBarWidthConstraint: NSLayoutConstraint?
     private lazy var headerHostingController = {
         let headerHostingController = UIHostingController(rootView: headerView)
         headerHostingController.view.backgroundColor = .clear
@@ -171,12 +176,8 @@ class SearchViewController: UIViewController {
 
         // the same two settings the source search page carries: its
         // comment there spells out that the large title's collapse
-        // animation forces the search bar — with the filter row the
-        // scope container holds — and the content safe area to
-        // relayout in the same instant, which is what shoved the
-        // filter row up over the search field here while scrolling
-        // (and left it misplaced after the tab jump in, until a
-        // round trip forced the bar to lay out again). This page's
+        // animation forces the search bar and the content safe
+        // area to relayout in the same instant. This page's
         // navigation bar has large titles on, and the search bar
         // hides on scroll by default, so both animations were live.
         navigationItem.largeTitleDisplayMode = .never
@@ -185,25 +186,21 @@ class SearchViewController: UIViewController {
         searchController.searchBar.delegate = self
         searchController.delegate = self
 
-        // add search filters to scope bar
-        searchController.searchBar.showsScopeBar = true
-        searchController.searchBar.scopeButtonTitles = [""]
-        (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
-
-        if
-            let containerView = searchController.searchBar.value(forKey: "_scopeBarContainerView") as? UIView,
-            !containerView.subviews.contains(where: { String(describing: $0.classForCoder).contains("UIHostingView") })
-        {
-            containerView.clipsToBounds = false
-            containerView.addSubview(headerHostingController.view)
-
-            NSLayoutConstraint.activate([
-                headerHostingController.view.topAnchor.constraint(equalTo: containerView.topAnchor),
-                headerHostingController.view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-                headerHostingController.view.leadingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.leadingAnchor),
-                headerHostingController.view.trailingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.trailingAnchor)
-            ])
-        }
+        // filter buttons in the top-right of the navigation
+        // bar, no row under the search field (glak)
+        searchController.searchBar.showsScopeBar = false
+        addChild(headerHostingController)
+        headerHostingController.didMove(toParent: self)
+        let widthConstraint = headerHostingController.view.widthAnchor
+            .constraint(equalToConstant: FilterHeaderView.barWidth(filterCount: headerFilterCount))
+        NSLayoutConstraint.activate([
+            widthConstraint,
+            headerHostingController.view.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        headerBarWidthConstraint = widthConstraint
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            customView: headerHostingController.view
+        )
 
         addChild(mainHostingController)
         view.addSubview(mainHostingController.view)
@@ -244,14 +241,8 @@ class SearchViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // fixes scope bar being hidden when dismissing and re-presenting the view
-        if let containerView = searchController.searchBar.value(forKey: "_scopeBarContainerView") as? UIView {
-            containerView.alpha = 1
-            containerView.isHidden = false
-        }
         // the history list lays out against a zero top inset until the
-        // search bar finishes activating, so for a moment it paints
-        // over the filter chips; keep it hidden until the transition
+        // search bar finishes activating; keep it hidden until the transition
         // is over, then fade it in at its settled position. Note: tab
         // selection delivers animated == false here, so this must not
         // be gated on the flag (the first attempt was, and never hid)
@@ -331,6 +322,10 @@ class SearchViewController: UIViewController {
     private func updateHostingControllers() {
         mainHostingController.rootView = mainView
         headerHostingController.rootView = headerView
+        headerBarWidthConstraint?.constant = FilterHeaderView.barWidth(
+            filterCount: headerFilterCount
+        )
+        headerHostingController.view.invalidateIntrinsicContentSize()
     }
 
     private func loadSources() async {

@@ -68,6 +68,18 @@ class NewSourceViewController: UIViewController {
         headerListingSelection = selection
     }
 
+    // browse-home listing filters (glak): set from the browse
+    // top bar while a non-home listing is selected; the home
+    // content reloads the current listing through the search
+    // endpoint with these applied (see SourceHomeContentView)
+    var listingFilters: [FilterValue] = [] {
+        didSet {
+            if listingFilters != oldValue {
+                updateHostingControllers()
+            }
+        }
+    }
+
     // browse-home top bar's import button (local-files source);
     // same sheet the old layout's navbar plus opens
     func presentLocalImport() {
@@ -97,11 +109,16 @@ class NewSourceViewController: UIViewController {
     }
     private var filtersEmpty: Bool = false {
         didSet {
-            if onlySearch && filtersEmpty {
-                searchController.searchBar.showsScopeBar = false
-            }
+            updateFilterBarVisibility()
         }
     }
+    // filter buttons in the navigation bar (glak): the base
+    // right-hand buttons loadNavbarButtons installed, plus the
+    // filter item while searching
+    private var baseRightBarButtonItems: [UIBarButtonItem] = []
+    private var filterBarItem: UIBarButtonItem?
+    private var filterBarWidthConstraint: NSLayoutConstraint?
+    private var isSearchShowing = false
 
     private var searchBinding: Binding<String> {
         .init(
@@ -183,6 +200,7 @@ class NewSourceViewController: UIViewController {
             listings: listingsBinding,
             headerListingSelection: headerListingSelectionBinding,
             showsCarousel: browseHome,
+            listingFilters: browseHome ? listingFilters : [],
             topContentInset: browseHome ? topContentInset : 0,
             onTintChange: onTintChange
         )
@@ -214,9 +232,6 @@ class NewSourceViewController: UIViewController {
     // MARK: Hosting Controllers
     private lazy var searchFilterController = {
         let searchFilterController = UIHostingController(rootView: searchFilterHeaderView)
-        if !onlySearch {
-            searchFilterController.view.alpha = 0
-        }
         searchFilterController.view.backgroundColor = .clear
         searchFilterController.view.clipsToBounds = false
         searchFilterController.view.translatesAutoresizingMaskIntoConstraints = false
@@ -326,25 +341,23 @@ class NewSourceViewController: UIViewController {
 
         searchBar.text = searchText
 
-        // add search filters to scope bar
-        searchController.searchBar.showsScopeBar = onlySearch
-        searchController.searchBar.scopeButtonTitles = [""]
-        searchController.searchBar.scopeBarBackgroundImage = UIImage()
-        (searchController.searchBar.value(forKey: "_scopeBar") as? UIView)?.isHidden = true
-
-        if
-            let containerView = searchController.searchBar.value(forKey: "_scopeBarContainerView") as? UIView,
-            !containerView.subviews.contains(where: { String(describing: $0.classForCoder).contains("UIHostingView") })
-        {
-            containerView.clipsToBounds = false
-            containerView.addSubview(searchFilterController.view)
-
+        // filter buttons in the top-right of the navigation
+        // bar while searching, no row under the search field
+        // (glak). Browse-home mode has its own top bar and
+        // search overlay, which host the buttons themselves
+        searchController.searchBar.showsScopeBar = false
+        if !browseHome {
+            addChild(searchFilterController)
+            searchFilterController.didMove(toParent: self)
+            let widthConstraint = searchFilterController.view.widthAnchor
+                .constraint(equalToConstant: 0)
             NSLayoutConstraint.activate([
-                searchFilterController.view.topAnchor.constraint(equalTo: containerView.topAnchor),
-                searchFilterController.view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-                searchFilterController.view.leadingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.leadingAnchor),
-                searchFilterController.view.trailingAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.trailingAnchor)
+                widthConstraint,
+                searchFilterController.view.heightAnchor.constraint(equalToConstant: 44)
             ])
+            filterBarWidthConstraint = widthConstraint
+            filterBarItem = UIBarButtonItem(customView: searchFilterController.view)
+            updateFilterBarVisibility()
         }
 
         // replace search bar view with listings header view
@@ -475,45 +488,27 @@ extension NewSourceViewController {
         // hide listing selector
         listingHeaderController.view.isHidden = true
 
-        // show scope bar (for filters header)
-        // shifts main scroll view down slightly to improve animation
-        if !filtersEmpty, let scrollView = findScrollView(in: mainHostingController.view) {
-            let searchBar = searchController.searchBar
-            let previousHeight = searchBar.frame.height
-            searchBar.showsScopeBar = true
-            let newHeight = searchBar.frame.height
-            let heightDifference = abs(previousHeight - newHeight)
-
-            let translationTransform = CGAffineTransform.identity.translatedBy(x: 0, y: -heightDifference)
-            scrollView.transform = translationTransform
-        }
+        isSearchShowing = true
+        updateFilterBarVisibility()
 
         searchOverlayView.isHidden = false
 
         searchViewController.onAppear()
 
-        // fade in search overlay (background) and search filters, and hide navbar background
+        // fade in search overlay (background), and hide navbar background
         UIView.animate(withDuration: 0.2) {
             self.searchOverlayView.alpha = 1
-            self.searchFilterController.view.alpha = 1
             self.setNavigationBarOpaque(true)
 
             // show search bar drawer if it was hidden
             if !self.source.hasListings {
                 self.navigationItem.searchController = self.searchController
-                // prevent the scope bar background from appearing
-                self.searchController.searchBar.scopeBarBackgroundImage = UIImage()
             }
         } completion: { _ in
             // fade in search content
             self.searchViewController.view.isHidden = false
             UIView.animate(withDuration: 0.1) {
                 self.searchViewController.view.alpha = 1
-            }
-
-            // reset scroll view shift
-            if let mainScrollView = self.findScrollView(in: self.mainHostingController.view) {
-                mainScrollView.transform = .identity
             }
         }
 
@@ -561,7 +556,8 @@ extension NewSourceViewController {
 
         window.addSubview(searchViewController.view)
 
-        searchController.searchBar.showsScopeBar = false
+        isSearchShowing = false
+        updateFilterBarVisibility()
 
         UIView.animate(withDuration: 0.1) {
             // fade out search content
@@ -579,9 +575,6 @@ extension NewSourceViewController {
 
             // show listings header
             self.listingHeaderController.view.isHidden = false
-
-            // hide search filters
-            self.searchFilterController.view.alpha = 0
 
             // fix for ios 15 navbar background not updating size properly
             if UIDevice.current.systemVersion.hasPrefix("15.") {
@@ -637,6 +630,26 @@ extension NewSourceViewController {
         searchFilterController.rootView = searchFilterHeaderView
         listingHeaderController.rootView = listingsHeaderView
         mainHostingController.rootView = mainView
+        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
+            filterCount: filters?.count ?? 0
+        )
+        searchFilterController.view.invalidateIntrinsicContentSize()
+        updateFilterBarVisibility()
+    }
+
+    /// The filter buttons join the right-hand navigation bar
+    /// buttons while searching (always, for an only-search
+    /// source), unless the source hides filters while a query
+    /// is typed or it has no filters at all.
+    private func updateFilterBarVisibility() {
+        guard !browseHome, let filterBarItem else { return }
+        let hidesWhileSearching = (source.config?.hidesFiltersWhileSearching ?? false)
+            && !searchText.isEmpty
+        let shows = (onlySearch || isSearchShowing) && !filtersEmpty && !hidesWhileSearching
+        // first in the array is the rightmost button
+        navigationItem.rightBarButtonItems = shows
+            ? [filterBarItem] + baseRightBarButtonItems
+            : baseRightBarButtonItems
     }
 
     // load navbar buttons (search, website, settings)
@@ -782,7 +795,9 @@ extension NewSourceViewController {
             )
         }
 
+        baseRightBarButtonItems = rightBarButtonItems
         navigationItem.rightBarButtonItems = rightBarButtonItems
+        updateFilterBarVisibility()
     }
 
     // find a uiscrollview in a view hierarchy
@@ -815,14 +830,7 @@ extension NewSourceViewController {
     }
 
     private func handleFilterHeaderVisibility() {
-        guard source.config?.hidesFiltersWhileSearching ?? false else { return }
-        if searchText.isEmpty {
-            UIView.animate(withDuration: 0.2) {
-                self.searchController.searchBar.showsScopeBar = true
-            }
-        } else {
-            self.searchController.searchBar.showsScopeBar = false
-        }
+        updateFilterBarVisibility()
     }
 }
 

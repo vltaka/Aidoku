@@ -26,7 +26,8 @@ struct SearchFilterHeaderView: View {
                 let text = error.aidokuDescription()
                 Label(text, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal)
+                    .lineLimit(1)
+                    .frame(maxWidth: 180, maxHeight: 44)
             } else if let filters {
                 if filters.isEmpty {
                     EmptyView()
@@ -42,8 +43,9 @@ struct SearchFilterHeaderView: View {
             } else {
                 // filters load in the background (a source may fetch
                 // them over the network); no spinner blocking the
-                // search page, icon buttons appear when ready
-                Color.clear.frame(height: 1)
+                // search page, icon buttons appear in the
+                // navigation bar when ready
+                Color.clear.frame(width: 0, height: 44)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("refresh-filters"))) { _ in
@@ -53,52 +55,119 @@ struct SearchFilterHeaderView: View {
             }
         }
         .task {
-            guard filters == nil else { return }
             await self.loadFilters()
         }
     }
 
     func loadFilters(force: Bool = false) async {
-        // cached definition shows instantly on reopen
-        if !force, let cached = SearchFilterCache.cached(for: source.key) {
+        // cached (memory or disk) definition shows instantly;
+        // a stale one refreshes in the background and swaps in
+        // when it lands, never blocking the buttons
+        if !force, let cached = SearchFilterCache.cached(for: source) {
             filters = cached
             filtersEmpty = cached.isEmpty
+            if SearchFilterCache.isStale(for: source),
+               let fresh = try? await SearchFilterCache.load(source: source, force: true),
+               fresh != cached {
+                filters = fresh
+                filtersEmpty = fresh.isEmpty
+            }
             return
         }
         do {
             filters = try await SearchFilterCache.load(source: source, force: force)
             filtersEmpty = filters?.isEmpty ?? true
         } catch {
-            withAnimation {
-                self.error = error
+            if filters == nil {
+                withAnimation {
+                    self.error = error
+                }
             }
         }
     }
 }
 
-/// In-memory cache of each source's search filter definition.
-/// getSearchFilters() runs source code and may hit the network,
-/// so reopening search must not wait on it again; the browse
-/// home prefetches the current source's filters in the
-/// background so the first open is usually instant too.
+/// Search filter definitions, cached in memory and on disk.
+///
+/// getSearchFilters() runs source code, may hit the network,
+/// and queues behind everything else on the source's serial
+/// queue — waiting on it when search opens is why the filter
+/// buttons used to appear late (or only after switching
+/// scope, which re-asked). So: definitions persist to disk
+/// keyed by source key + version, every installed source is
+/// prefetched in the background when browse loads, and
+/// opening search renders the cached definition instantly.
+/// A definition older than `staleAfter` (or from an older
+/// source version) refreshes in the background and swaps in.
 enum SearchFilterCache {
-    private static let lock = NSLock()
-    private static var store: [String: [AidokuRunner.Filter]] = [:]
-    private static var inFlight: [String: Task<[AidokuRunner.Filter], Error>] = [:]
+    private struct Entry: Codable {
+        var sourceKey: String
+        var sourceVersion: Int
+        var updatedAt: Date
+        var filters: [AidokuRunner.Filter]
+    }
 
-    static func cached(for key: String) -> [AidokuRunner.Filter]? {
+    private static let staleAfter: TimeInterval = 6 * 60 * 60
+    private static let lock = NSLock()
+    private static var store: [String: Entry] = [:]
+    private static var inFlight: [String: Task<[AidokuRunner.Filter], Error>] = [:]
+    private static var prefetchingAll = false
+
+    private static var directory: URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        )[0]
+        return base.appendingPathComponent("SearchFilterCache", isDirectory: true)
+    }
+
+    private static func fileURL(for key: String) -> URL {
+        // source keys can contain characters unfit for file
+        // names; a stable hash keeps one file per source
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return directory.appendingPathComponent(String(hash, radix: 16) + ".json")
+    }
+
+    /// Memory first, then disk (loaded once into memory).
+    /// A version mismatch is a miss: the source updated and
+    /// its filter definition may have changed with it.
+    private static func entry(for source: AidokuRunner.Source) -> Entry? {
         lock.lock()
-        defer { lock.unlock() }
-        return store[key]
+        if let entry = store[source.key] {
+            lock.unlock()
+            return entry.sourceVersion == source.version ? entry : nil
+        }
+        lock.unlock()
+        guard let data = try? Data(contentsOf: fileURL(for: source.key)),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              entry.sourceKey == source.key,
+              entry.sourceVersion == source.version
+        else { return nil }
+        lock.lock()
+        store[source.key] = entry
+        lock.unlock()
+        return entry
+    }
+
+    static func cached(for source: AidokuRunner.Source) -> [AidokuRunner.Filter]? {
+        entry(for: source)?.filters
+    }
+
+    static func isStale(for source: AidokuRunner.Source) -> Bool {
+        guard let entry = entry(for: source) else { return true }
+        return Date().timeIntervalSince(entry.updatedAt) > staleAfter
     }
 
     static func load(source: AidokuRunner.Source, force: Bool = false) async throws -> [AidokuRunner.Filter] {
-        lock.lock()
-        if !force, let cached = store[source.key] {
-            lock.unlock()
+        if !force, let cached = cached(for: source), !isStale(for: source) {
             return cached
         }
-        if !force, let task = inFlight[source.key] {
+        lock.lock()
+        if let task = inFlight[source.key] {
             lock.unlock()
             return try await task.value
         }
@@ -111,17 +180,69 @@ enum SearchFilterCache {
             lock.unlock()
         }
         let result = try await task.value
+        let entry = Entry(
+            sourceKey: source.key,
+            sourceVersion: source.version,
+            updatedAt: Date(),
+            filters: result
+        )
         lock.lock()
-        store[source.key] = result
+        store[source.key] = entry
         lock.unlock()
+        persist(entry)
         return result
     }
 
+    private static func persist(_ entry: Entry) {
+        DispatchQueue.global(qos: .utility).async {
+            guard let data = try? JSONEncoder().encode(entry) else { return }
+            try? FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true
+            )
+            try? data.write(to: fileURL(for: entry.sourceKey), options: .atomic)
+        }
+    }
+
+    /// Warm one source without blocking the caller; a fresh
+    /// cached definition needs no work at all.
     static func prefetch(source: AidokuRunner.Source) {
+        guard cached(for: source) == nil || isStale(for: source) else { return }
+        Task(priority: .utility) { _ = try? await load(source: source) }
+    }
+
+    /// Warm every installed source in the background, a few
+    /// at a time so a long source list does not flood the
+    /// network (each source has its own serial queue, so a
+    /// slow one only delays itself). Fresh definitions are
+    /// skipped, so repeat calls are nearly free.
+    static func prefetchAll(sources: [AidokuRunner.Source]) {
         lock.lock()
-        let needed = store[source.key] == nil && inFlight[source.key] == nil
+        guard !prefetchingAll else {
+            lock.unlock()
+            return
+        }
+        prefetchingAll = true
         lock.unlock()
-        guard needed else { return }
-        Task { _ = try? await load(source: source) }
+        Task(priority: .utility) {
+            // disk reads for the freshness check stay off the
+            // caller's (usually main) thread
+            let pending = sources.filter {
+                cached(for: $0) == nil || isStale(for: $0)
+            }
+            var index = 0
+            while index < pending.count {
+                let chunk = Array(pending[index..<min(index + 3, pending.count)])
+                index += chunk.count
+                await withTaskGroup(of: Void.self) { group in
+                    for source in chunk {
+                        group.addTask { _ = try? await load(source: source) }
+                    }
+                }
+            }
+            lock.lock()
+            prefetchingAll = false
+            lock.unlock()
+        }
     }
 }

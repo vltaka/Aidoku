@@ -230,6 +230,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
         Task {
             await SourceManager.shared.start()
+            // warm search filter definitions (disk-cached) so
+            // filter buttons are instant when search opens
+            SearchFilterCache.prefetchAll(
+                sources: await SourceManager.shared.getLoadedSources()
+            )
             await BackupManager.shared.scheduleAutoBackup()
             if #available(iOS 18.0, *) {
                 DictionaryManager.shared.autoUpdateDictionaries()
