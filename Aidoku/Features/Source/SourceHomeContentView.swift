@@ -276,7 +276,6 @@ struct SourceHomeContentView: View {
                     entries = []
                     listingHome = nil
                     loading = true
-                    reader.scrollTo(0)
                     await loadListing()
                 }
             }
