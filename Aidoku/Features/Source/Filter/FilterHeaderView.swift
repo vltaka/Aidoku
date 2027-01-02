@@ -795,9 +795,13 @@ struct FilterHeaderView: View {
                 ?? newEnabledFilters.count
             newEnabledFilters.insert(value, at: index)
         }
-        if newEnabledFilters != enabledFilters {
-            enabledFilters = newEnabledFilters
-        }
+        // always write, even when unchanged: tapping the
+        // default option （最新） or reset while the selection
+        // already is the default must still reach the host,
+        // so it can clear to the default listing and fetch
+        // it again — swallowing the tap here left an empty
+        // page with no way to re-ask (glak)
+        enabledFilters = newEnabledFilters
     }
 
     private func selectSort(

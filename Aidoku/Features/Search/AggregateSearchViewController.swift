@@ -268,7 +268,11 @@ class AggregateSearchViewController: UIViewController {
     @MainActor
     private func loadSources() async {
         allSources = await SourceManager.shared.getLoadedSources(sorted: true)
-        SearchFilterCache.prefetchAll(sources: allSources)
+        // no prefetchAll here: browse already warms other
+        // sources' definitions, and re-asking on search open
+        // queued stale definitions ahead of the search
+        // itself on each source's serial queue. Single-source
+        // scope loads its definition on demand below
         // a remembered scope whose source is gone falls back to aggregate
         if !scopeSourceKey.isEmpty && scopeSource == nil {
             scopeSourceKey = ""

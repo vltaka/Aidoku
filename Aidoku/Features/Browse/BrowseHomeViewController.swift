@@ -27,6 +27,9 @@ class BrowseHomeViewController: UIViewController {
     // overwriting the new source's state — a key check alone
     // misses switching away and back to the same source
     private var sourceGeneration = 0
+    // generation whose filter-definition prefetch already
+    // started (deferred until listings land, see below)
+    private var definitionPrefetchStartedGeneration = -1
     // same idea for loadSources: a newer load supersedes an
     // older one still awaiting, so a stale source list (or a
     // stale "pick the first source") can't land last
@@ -579,13 +582,11 @@ class BrowseHomeViewController: UIViewController {
         checkUpdateCount()
 
         let usable = sources.filter { !$0.disabled }
-        // warm every source's search filter definition in the
-        // background (disk-cached, fresh ones skipped) so the
-        // filter buttons are instant whichever source search
-        // opens on — not only after switching to it
-        SearchFilterCache.prefetchAll(sources: usable.compactMap {
-            SourceManager.shared.store.source(for: $0.sourceId)
-        })
+        // other sources' definitions warm after the current
+        // source is picked and its content is loading (see
+        // prefetchOtherSourceDefinitions): starting here put
+        // getSearchFilters on the current source's serial
+        // queue ahead of its home/listing content
         emptyLabel.isHidden = !usable.isEmpty
         guard !usable.isEmpty else {
             // deleted in source settings while its search
@@ -626,6 +627,7 @@ class BrowseHomeViewController: UIViewController {
                 )
             }
             updateTopBar()
+            prefetchOtherSourceDefinitions(usable: usable)
             await viewModel.loadExternalSources()
             guard generation == loadSourcesGeneration else { return }
             viewModel.loadUpdates()
@@ -660,6 +662,7 @@ class BrowseHomeViewController: UIViewController {
             updateTopBar()
         }
 
+        prefetchOtherSourceDefinitions(usable: usable)
         // external lists (for update badges) load after first paint
         await viewModel.loadExternalSources()
         guard generation == loadSourcesGeneration else { return }
@@ -667,6 +670,19 @@ class BrowseHomeViewController: UIViewController {
         updateSourceIds = Set(viewModel.updatesSources.map { $0.sourceId })
         checkUpdateCount()
         updateTopBar()
+    }
+
+    /// Warm every other source's filter definition in the
+    /// background (disk-cached, fresh ones skipped) so the
+    /// filter buttons are instant whichever source search
+    /// opens on. The current source is excluded: its own
+    /// definition fetch is deferred until its listings land
+    /// (onListingsChange), so it never queues ahead of the
+    /// content the user is waiting for
+    private func prefetchOtherSourceDefinitions(usable: [SourceInfo]) {
+        SearchFilterCache.prefetchAll(sources: usable
+            .filter { $0.sourceId != currentSource?.key }
+            .compactMap { SourceManager.shared.store.source(for: $0.sourceId) })
     }
 
     private func selectSource(id: String) {
@@ -738,19 +754,15 @@ class BrowseHomeViewController: UIViewController {
         }
         guard let source else { return }
 
-        // warm the search filter cache so opening search does
-        // not wait on the source fetching its filter definition
-        // selected source: fetch now at user priority (before
-        // home content queues on the source's serial queue)
-        // and apply the moment it lands — the hidden hosting
-        // view's own .task may never run while width is 0
-        SearchFilterCache.prefetch(source: source, priority: .userInitiated) { [weak self] filters in
-            guard let self,
-                  generation == self.sourceGeneration,
-                  self.currentSource?.key == source.key
-            else { return }
-            self.applyListingDefinitions(filters)
-        }
+        // the filter definition fetch starts in
+        // onListingsChange, once listings have landed:
+        // starting it here queued getSearchFilters ahead of
+        // the home/listing content on the source's serial
+        // queue and delayed what the user is waiting for.
+        // A fresh cached definition is already in
+        // listingFilterDefinitions above, so buttons are
+        // instant either way; only a missing/stale one
+        // waits, behind content instead of in front of it
 
         let controller = NewSourceViewController(source: source, browseHome: true)
         // a removed page can still report late (its loads were
@@ -764,6 +776,16 @@ class BrowseHomeViewController: UIViewController {
             else { return }
             self.listings = listings
             self.listingSelection = selection
+            if self.definitionPrefetchStartedGeneration != generation {
+                self.definitionPrefetchStartedGeneration = generation
+                SearchFilterCache.prefetch(source: source, priority: .userInitiated) { [weak self] filters in
+                    guard let self,
+                          generation == self.sourceGeneration,
+                          self.currentSource?.key == source.key
+                    else { return }
+                    self.applyListingDefinitions(filters)
+                }
+            }
             // after an in-place source update, reselect the
             // listing the user was on if the new version
             // moved it; matched by id, then name
@@ -917,9 +939,19 @@ class BrowseHomeViewController: UIViewController {
                         let applied = self.listingFilterDefinitions.map { definitions in
                             self.prunedFilters(incoming, against: definitions)
                         } ?? incoming
+                        let unchanged = applied == self.enabledListingFilters
                         self.enabledListingFilters = applied
                         self.sourceController?.listingFilters = applied
                         self.refreshListingFilterBar()
+                        if unchanged {
+                            // tapping 最新/reset while already
+                            // on the default writes the same
+                            // selection, so no onChange fires
+                            // downstream; force the reload
+                            // explicitly: clear to the default
+                            // listing and fetch it again (glak)
+                            self.sourceController?.reloadListingFilters()
+                        }
                     }
                 ),
                 filtersEmpty: Binding(get: { false }, set: { _ in }),

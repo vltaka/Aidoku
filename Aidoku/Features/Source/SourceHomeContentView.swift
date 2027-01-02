@@ -125,16 +125,6 @@ struct SourceHomeContentView: View {
     // source answers that one request with an empty page
     @State private var listingEntriesCache: [String: [AidokuRunner.Manga]] = [:]
     @State private var listingEntriesHasMoreCache: [String: Bool] = [:]
-    // default-combination prefetches in flight, by cache
-    // key: entering a listing with filters already selected
-    // (carried over from another category) never fetched
-    // its default combination, so clearing the filters
-    // there refetched right after the pool flood and hit
-    // the same empty page as 韩漫 did — in every category,
-    // not just that one. One background page-1 fetch per
-    // such listing caches the default up front, so clearing
-    // restores from cache like a visited combination
-    @State private var listingDefaultPrefetchKeys: Set<String> = []
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -988,12 +978,18 @@ extension SourceHomeContentView {
                 filters: normalizedListingFilters(for: listing, selection: loadFilters)
             )
 
-            // a listing/filter set already fetched this
+            // a filtered listing set already fetched this
             // session restores from cache with no source
             // request at all (see listingEntriesCache);
             // pull-to-refresh drops the cache entry first,
-            // so it still refetches
-            if initial, let cached = listingEntriesCache[loadCacheKey],
+            // so it still refetches. The default (unfiltered)
+            // listing never restores: tapping 最新/reset
+            // clears the filters and fetches the plain
+            // listing again (glak), so a stale or empty
+            // default can always be re-asked
+            if initial,
+               !normalizedListingFilters(for: listing, selection: loadFilters).isEmpty,
+               let cached = listingEntriesCache[loadCacheKey],
                !cached.isEmpty {
                 hasMore = listingEntriesHasMoreCache[loadCacheKey] ?? false
                 listingLoadState = hasMore ? .notLoading : .allLoaded
@@ -1003,7 +999,6 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = cached
                 }
-                prefetchDefaultListingEntries(listing: listing, selection: loadFilters)
                 startListingCarouselPool(listing: listing, selection: loadFilters)
                 return
             }
@@ -1029,16 +1024,16 @@ extension SourceHomeContentView {
             // an empty page claiming a next page is the
             // same transient answer, not a real first page
             if result.entries.isEmpty, initial || result.hasNextPage {
-                // backoff, not one quick retry: the empty
-                // answer follows the pool/detail flood, and
-                // the source needs seconds, not 500ms, to
-                // answer normally again (glak必现). A load-more
+                // short backoff: the empty answer can follow
+                // the pool/detail flood, but a genuinely empty
+                // listing must not sit through 7s of sleeps
+                // plus three fetches before 无结果 shows. A load-more
                 // empty page claiming a next page is the same
                 // transient answer; landing it would advance
                 // past a page never shown
-                for delay in [1, 2, 4] as [UInt64] {
+                for delay in [0.5, 1, 2] as [Double] {
                     if Task.isCancelled || !isCurrentLoad() { break }
-                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     if Task.isCancelled || !isCurrentLoad() { break }
                     if let retry = try? await fetchListingPage(listing: listing, page: page, selection: loadFilters),
                        !retry.entries.isEmpty {
@@ -1046,10 +1041,9 @@ extension SourceHomeContentView {
                         break
                     }
                 }
-                // the default-combination prefetch may have
-                // landed while this load was retrying (clearing
-                // filters moments after entering filtered):
-                // restore it instead of landing the empty page
+                // an earlier visit this session may have
+                // cached this combination: restore it instead
+                // of landing the empty page
                 if initial, result.entries.isEmpty,
                    let cached = listingEntriesCache[loadCacheKey],
                    !cached.isEmpty {
@@ -1076,21 +1070,7 @@ extension SourceHomeContentView {
                 return
             }
 
-            // load bookmark icons for stuff that's in our library
-            let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
-                var keys: [String] = []
-                for manga in result.entries where CoreDataManager.shared.hasLibraryManga(
-                    mangaId: manga.identifier,
-                    context: context
-                ) {
-                    keys.append(manga.key)
-                }
-                return keys
-            }
-            // hide loading view (only ever shown when there was no
-            // previous content to keep on screen)
             guard !Task.isCancelled, isCurrentLoad() else { return }
-            bookmarkedItems.formUnion(bookmarkedKeys)
 
             // paging state only advances once the result is
             // really landing: advancing before the bookmark
@@ -1121,7 +1101,6 @@ extension SourceHomeContentView {
                     listingEntriesCache[loadCacheKey] = deduped
                     listingEntriesHasMoreCache[loadCacheKey] = hasMore
                 }
-                prefetchDefaultListingEntries(listing: listing, selection: loadFilters)
                 startListingCarouselPool(listing: listing, selection: loadFilters)
             } else {
                 // append only what is not already on screen:
@@ -1136,6 +1115,23 @@ extension SourceHomeContentView {
                 withAnimation(.easeIn(duration: 0.2)) {
                     entries += appended
                 }
+            }
+            // bookmark icons load after the entries land:
+            // the per-entry library lookup used to sit on
+            // the critical path to revealing the grid
+            let landedEntries = result.entries
+            Task {
+                let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
+                    var keys: [String] = []
+                    for manga in landedEntries where CoreDataManager.shared.hasLibraryManga(
+                        mangaId: manga.identifier,
+                        context: context
+                    ) {
+                        keys.append(manga.key)
+                    }
+                    return keys
+                }
+                bookmarkedItems.formUnion(bookmarkedKeys)
             }
         } catch {
             // a stale load's error is not the current
@@ -1765,40 +1761,6 @@ extension SourceHomeContentView {
         return "\(source.key)@\(source.version)|\(listing?.id ?? "")|\(listing?.name ?? "")|\(filterKey)"
     }
 
-    /// Cache this listing's default (unfiltered) first page
-    /// in the background when it was entered with filters
-    /// on, so clearing them later restores from cache in
-    /// every category — not only ones whose default was
-    /// visited first. One plain page-1 request, queued
-    /// ahead of the carousel pool walk; a failure or an
-    /// empty answer caches nothing and the next filtered
-    /// entry tries again. Landing only fills an absent
-    /// entry, so a pull-to-refresh of the default in the
-    /// meantime is never overwritten by this older page
-    private func prefetchDefaultListingEntries(listing: AidokuRunner.Listing, selection: [FilterValue]) {
-        guard showsCarousel,
-              !Self.isRankingListing(listing),
-              !normalizedListingFilters(for: listing, selection: selection).isEmpty
-        else { return }
-        let key = listingCacheKey(listing: listing, filters: [])
-        guard listingEntriesCache[key] == nil,
-              !listingDefaultPrefetchKeys.contains(key)
-        else { return }
-        listingDefaultPrefetchKeys.insert(key)
-        Task {
-            defer { listingDefaultPrefetchKeys.remove(key) }
-            guard let result = try? await source.getMangaList(listing: listing, page: 1),
-                  !result.entries.isEmpty,
-                  listingEntriesCache[key] == nil
-            else { return }
-            var seen: Set<String> = []
-            let deduped = result.entries.filter { seen.insert($0.key).inserted }
-            guard !deduped.isEmpty else { return }
-            listingEntriesCache[key] = deduped
-            listingEntriesHasMoreCache[key] = result.hasNextPage
-        }
-    }
-
     /// Tops the listing carousel pool up to the listing's
     /// first 100 entries (filters applied) while the
     /// listing content is held back, and only then draws
@@ -1972,7 +1934,7 @@ extension SourceHomeContentView {
                     ? Int(ceil(Double(100 - pool.count) / usablePerPage))
                     : 1
                 let batchCount = min(
-                    max(pagesNeeded, 1), 4,
+                    max(pagesNeeded, 1), 2,
                     startPage + 121 - nextPage
                 )
                 let batchPages = Array(nextPage..<(nextPage + batchCount))
