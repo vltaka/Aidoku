@@ -1776,10 +1776,11 @@ extension SourceHomeContentView {
                     queue: queue,
                     priority: BrowseRequestQueue.Priority.cover,
                     generation: queueGeneration,
-                    label: "carousel cover request"
-                ) {
-                    await source.getModifiedImageRequest(url: url, context: nil)
-                } else { continue }
+                    label: "carousel cover request",
+                    operation: {
+                        await source.getModifiedImageRequest(url: url, context: nil)
+                    }
+                ) else { continue }
                 urlRequest = built
             }
             if Task.isCancelled { return }
