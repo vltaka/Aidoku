@@ -383,8 +383,8 @@ class SearchViewController: UIViewController {
         hasLoadedSources = true
 
         // ensure filters don't reference removed sources
-        let prunedFilters = filters.compactMap {
-            switch $0 {
+        let prunedFilters: [FilterValue] = filters.compactMap { (filter: FilterValue) -> FilterValue? in
+            switch filter {
                 case let .multiselect(id, included, excluded):
                     if id == "sources" {
                         let validSourceIds = Set(sources.map { $0.key })
@@ -402,7 +402,7 @@ class SearchViewController: UIViewController {
                 default:
                     break
             }
-            return $0
+            return filter
         }
         // assigning unconditionally re-saves and rebuilds
         // the hosting controllers on every source load
@@ -429,8 +429,8 @@ class SearchViewController: UIViewController {
         }
 
         // ensure filters don't reference removed languages
-        let prunedFilters = filters.compactMap {
-            switch $0 {
+        let prunedFilters: [FilterValue] = filters.compactMap { (filter: FilterValue) -> FilterValue? in
+            switch filter {
                 case let .multiselect(id, included, excluded):
                     if id == "languages" {
                         let validLanguages = Set(sourceLanguages.map { $0.value })
@@ -448,7 +448,7 @@ class SearchViewController: UIViewController {
                 default:
                     break
             }
-            return $0
+            return filter
         }
         if prunedFilters != filters {
             filters = prunedFilters
