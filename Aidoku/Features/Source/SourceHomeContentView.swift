@@ -19,15 +19,22 @@ struct SourceHomeContentView: View {
     // sections, and a callback for the page background tint
     var showsCarousel: Bool = false
     // browse-home listing filters (glak): applied to the
-    // current non-home listing in place; empty = plain listing
-    var listingFilters: [FilterValue] = []
+    // current non-home listing in place; empty = plain listing.
+    // A Binding, not a plain value: onChange/Task closures
+    // capture this struct by value, so a plain property read
+    // inside them is the previous render's selection — every
+    // filter change reloaded with the one before it (点今年
+    // 出默认, 点重置今年才出). The binding reads the
+    // container's current value from any captured copy
+    @Binding var listingFilters: [FilterValue]
     // bumped by the container when the filter definition
     // lands/changes under an already-showing filtered
     // listing: the request that produced the current grid
     // may have gone out marker-only (no definition yet, so
     // no scope constraint and no default normalization),
-    // and only a reload makes the grid match the menu
-    var listingReloadToken: Int = 0
+    // and only a reload makes the grid match the menu.
+    // Binding for the same stale-capture reason as above
+    @Binding var listingReloadToken: Int
     // browse-home: scroll-content top inset clearing the
     // container's glass top bar, which the content scrolls
     // under; 0 in the old layout (no-op)
@@ -253,8 +260,8 @@ struct SourceHomeContentView: View {
         listings: Binding<[AidokuRunner.Listing]>,
         headerListingSelection: Binding<Int>,
         showsCarousel: Bool = false,
-        listingFilters: [FilterValue] = [],
-        listingReloadToken: Int = 0,
+        listingFilters: Binding<[FilterValue]> = .constant([]),
+        listingReloadToken: Binding<Int> = .constant(0),
         topContentInset: CGFloat = 0,
         onTintChange: ((UIColor?, Bool) -> Void)? = nil
     ) {
@@ -262,8 +269,8 @@ struct SourceHomeContentView: View {
         self._listings = listings
         self._headerListingSelection = headerListingSelection
         self.showsCarousel = showsCarousel
-        self.listingFilters = listingFilters
-        self.listingReloadToken = listingReloadToken
+        self._listingFilters = listingFilters
+        self._listingReloadToken = listingReloadToken
         // start on the listing the container already
         // selected (an in-place source update preserves it
         // and selects it before this view exists): starting
@@ -501,14 +508,21 @@ struct SourceHomeContentView: View {
                 // from its pool too (reload() refetches the pool)
                 drawListingCarousel()
             }
-            .onChange(of: listingFilters) { _ in
+            .onChange(of: listingFilters) { newFilters in
+                // the new value is taken from the parameter
+                // and handed to the reload explicitly: this
+                // closure captures the previous render's
+                // struct, so reading the property here (or
+                // in the reload's Task) applied the previous
+                // selection — 今年 showed the default order
+                // and 重置 then showed 今年
                 // every filter write logs, reset included:
                 // a reset that never reached the reload used
                 // to leave no trace at all (glak repeated
                 // 汉化->今年->重置, the log showed no reset)
                 LogManager.logger.info(
                     "[Listing] filters changed to "
-                        + Self.describeFilters(listingFilters)
+                        + Self.describeFilters(newFilters)
                         + " header=\(headerListingSelection)"
                         + " listing=\(listingSelection)"
                         + " hasLoaded=\(hasLoaded)"
@@ -552,17 +566,21 @@ struct SourceHomeContentView: View {
                    Self.isRankingListing(listing) {
                     return
                 }
-                reloadCurrentListingForFilters()
+                reloadCurrentListingForFilters(filters: newFilters)
             }
             .onChange(of: listingReloadToken) { _ in
                 // the filter definition landed/changed under
                 // a filtered listing (see listingReloadToken);
-                // same pending-switch rule as a filter change
+                // same pending-switch rule as a filter change.
+                // listingFilters is a binding, so this read is
+                // the container's current selection even from
+                // this captured struct; pass it explicitly so
+                // the reload's Task cannot drift from it
                 guard showsCarousel, hasLoaded,
                       !source.features.providesHome || headerListingSelection != 0,
                       headerListingSelection == listingSelection
                 else { return }
-                reloadCurrentListingForFilters()
+                reloadCurrentListingForFilters(filters: listingFilters)
             }
             .environmentObject(path)
             .onAppear {
@@ -819,18 +837,22 @@ extension SourceHomeContentView {
 
     /// Switch / filter change / reload: everything the
     /// outgoing page still has queued in the app is
-    /// dropped unsubmitted, so the incoming first page
-    /// waits behind at most the one request already
-    /// running inside the source — never behind the
-    /// previous page's pool walk and detail backfill
+    /// dropped unsubmitted, and the request already
+    /// running inside the source is cancelled directly
+    /// (glak: 已经没有用了) instead of being waited out —
+    /// the incoming first page never sits behind the
+    /// previous page's pool walk, detail backfill, or
+    /// its one in-flight request
     private func clearBrowseQueue(reason: String) {
         browseQueueGeneration += 1
-        let dropped = browseQueue.clearQueued(
+        let cleared = browseQueue.clearQueued(
             keepingGeneration: browseQueueGeneration
         )
         LogManager.logger.info(
             "[Listing] queue clear reason=\(reason)"
-                + " generation=\(browseQueueGeneration) dropped=\(dropped)"
+                + " generation=\(browseQueueGeneration)"
+                + " dropped=\(cleared.dropped)"
+                + " cancelledInFlight=\(cleared.cancelledInFlight)"
         )
     }
 
@@ -897,6 +919,7 @@ extension SourceHomeContentView {
                         + " priority=\(priority) waitedMs=\(waitedMs)"
                 )
                 return try await runOperation(
+                    queue: queue, generation: generation,
                     priority: priority, label: label, operation: operation
                 )
             case .granted:
@@ -910,34 +933,72 @@ extension SourceHomeContentView {
                 defer { queue.release() }
                 if Task.isCancelled { throw CancellationError() }
                 return try await runOperation(
+                    queue: queue, generation: generation,
                     priority: priority, label: label, operation: operation
                 )
         }
     }
 
-    /// Submit one queued request, bounding first-page
-    /// requests with the first-screen timeout. The race
-    /// uses the pool timeout's resume-once shape: a task
-    /// group would still wait for the losing child, and a
-    /// source call stuck in its serial queue does not
-    /// respond to cancellation. On timeout the operation
-    /// task is cancelled (a request still queued app-side
-    /// is dropped; one already inside the source may
-    /// ignore it and its result is discarded)
+    /// Submit one queued request. The operation runs in
+    /// its own task registered with the queue, so a
+    /// switch / filter change cancels that exact request
+    /// directly (clearQueued) instead of relying on the
+    /// caller's task being cancelled — some callers run
+    /// in unstructured tasks whose cancellation never
+    /// reached the request, leaving it occupying the
+    /// source (and this queue's gate) for a page that no
+    /// longer exists. Cancellation resumes the waiter at
+    /// once and releases the gate even if the source
+    /// call itself ignores cancellation; its late result
+    /// is discarded. First-page requests keep their 20s
+    /// bound. The race uses the pool timeout's
+    /// resume-once shape: a task group would still wait
+    /// for the losing child
     private static func runOperation<T>(
+        queue: BrowseRequestQueue,
+        generation: Int,
         priority: Int,
         label: String,
         operation: @escaping () async throws -> T
     ) async throws -> T {
-        guard priority == BrowseRequestQueue.Priority.firstPage else {
-            return try await operation()
-        }
-        let result = await withPoolTimeout(seconds: 20) {
-            do {
-                return Result<T, Error>.success(try await operation())
-            } catch {
-                return Result<T, Error>.failure(error)
+        let id = UUID()
+        defer { queue.unregisterInFlight(id: id) }
+        let result: Result<T, Error>? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let box = PoolTimeoutResumeOnce(continuation)
+                // register before submitting: if a switch
+                // already superseded this generation (it
+                // landed between the grant and here), the
+                // request is never submitted at all
+                let handle = OperationCancelHandle()
+                let registered = queue.registerInFlight(
+                    id: id, generation: generation
+                ) {
+                    handle.cancel()
+                    box.resume(.failure(CancellationError()))
+                }
+                guard registered, !Task.isCancelled else {
+                    box.resume(.failure(CancellationError()))
+                    return
+                }
+                handle.set(Task {
+                    do {
+                        box.resume(.success(try await operation()))
+                    } catch {
+                        box.resume(.failure(error))
+                    }
+                })
+                if priority == BrowseRequestQueue.Priority.firstPage {
+                    box.setTimeoutTask(Task {
+                        try? await Task.sleep(nanoseconds: 20_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        handle.cancel()
+                        box.resume(nil)
+                    })
+                }
             }
+        } onCancel: {
+            queue.cancelInFlight(id: id)
         }
         guard let result else {
             LogManager.logger.error(
@@ -1114,7 +1175,7 @@ extension SourceHomeContentView {
     /// filters (or their definition) changed: skeleton,
     /// held for the carousel pool, exactly like a switch
     /// to the same listing
-    func reloadCurrentListingForFilters() {
+    func reloadCurrentListingForFilters(filters: [FilterValue]) {
         clearBrowseQueue(reason: "filter change")
         listingSwitchInFlight = true
         // was the existing snapshot made for the load this
@@ -1176,12 +1237,12 @@ extension SourceHomeContentView {
             clearTintIfNoCarousel()
             LogManager.logger.info(
                 "[Listing] filter reload fetch filters="
-                    + Self.describeFilters(listingFilters)
+                    + Self.describeFilters(filters)
             )
             guard listingSwitchGeneration == switchGeneration,
                   !Task.isCancelled
             else { return }
-            await loadListing()
+            await loadListing(filters: filters)
         }
     }
 
@@ -1452,7 +1513,7 @@ extension SourceHomeContentView {
         }
     }
 
-    func loadListing() async {
+    func loadListing(filters: [FilterValue]? = nil) async {
         // a (re)load with nothing on screen — first entry, a
         // switch/filter change (entries already cleared), or
         // the error page's retry — holds for the carousel pool
@@ -1462,10 +1523,10 @@ extension SourceHomeContentView {
             listingContentHeldForCarousel = true
         }
         page = 1
-        await loadEntries(initial: true)
+        await loadEntries(initial: true, filters: filters)
     }
 
-    func loadEntries(initial: Bool = false) async {
+    func loadEntries(initial: Bool = false, filters: [FilterValue]? = nil) async {
         if initial {
             // invalidate any load-more still in flight from
             // before this (re)load, even of the same listing
@@ -1493,7 +1554,13 @@ extension SourceHomeContentView {
         // landing (or error) would otherwise overwrite the
         // new listing's entries, clear its hold, or start
         // its pool walk from the old listing's pages
-        let loadFilters = listingFilters
+        // explicit filters from the filter-change reload
+        // win over the property: the caller captured the
+        // onChange new value, while a struct captured
+        // before the write still holds the old selection.
+        // Other entries (switch, refresh, load-more) read
+        // the binding, which is always the current value
+        let loadFilters = filters ?? listingFilters
         func isCurrentLoad() -> Bool {
             // name too: a source can reuse one id across
             // subcategories, and those are different listings
@@ -3276,6 +3343,10 @@ final class BrowseRequestQueue: @unchecked Sendable {
     // but enqueued after it) is dropped on arrival instead
     // of being granted behind the incoming page
     private var minimumGeneration = 0
+    // requests already granted and running inside the
+    // source, by id: a switch cancels these directly
+    // instead of waiting them out
+    private var inFlight: [UUID: (generation: Int, cancel: () -> Void)] = [:]
 
     func acquire(
         priority: Int,
@@ -3344,20 +3415,62 @@ final class BrowseRequestQueue: @unchecked Sendable {
         waiter.continuation.resume(returning: .granted)
     }
 
+    /// Register a granted request before it is submitted
+    /// so a switch can cancel it directly. Returns false
+    /// when its generation was already superseded: the
+    /// caller must not submit it at all
+    func registerInFlight(
+        id: UUID,
+        generation: Int,
+        cancel: @escaping () -> Void
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation >= minimumGeneration else { return false }
+        inFlight[id] = (generation, cancel)
+        return true
+    }
+
+    func unregisterInFlight(id: UUID) {
+        lock.lock()
+        inFlight.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Cancel one running request (its caller's task was
+    /// cancelled): same direct cancellation a switch
+    /// applies, for this request only
+    func cancelInFlight(id: UUID) {
+        lock.lock()
+        let entry = inFlight.removeValue(forKey: id)
+        lock.unlock()
+        entry?.cancel()
+    }
+
     /// Drop every queued request from an older generation
-    /// (a switch happened) and raise the generation floor
-    /// so older requests arriving later drop on arrival;
-    /// returns how many queued requests were dropped
-    func clearQueued(keepingGeneration generation: Int) -> Int {
+    /// (a switch happened), cancel the older generation's
+    /// request already running inside the source, and
+    /// raise the generation floor so older requests
+    /// arriving later drop on arrival
+    func clearQueued(
+        keepingGeneration generation: Int
+    ) -> (dropped: Int, cancelledInFlight: Int) {
         lock.lock()
         minimumGeneration = max(minimumGeneration, generation)
         let dropped = waiters.filter { $0.generation < minimumGeneration }
         waiters.removeAll { $0.generation < minimumGeneration }
+        let stale = inFlight.filter { $0.value.generation < minimumGeneration }
+        for id in stale.keys {
+            inFlight.removeValue(forKey: id)
+        }
         lock.unlock()
         for waiter in dropped {
             waiter.continuation.resume(returning: .dropped)
         }
-        return dropped.count
+        for entry in stale.values {
+            entry.cancel()
+        }
+        return (dropped.count, stale.count)
     }
 
     private func expireWaiter(id: UUID) {
@@ -3374,6 +3487,35 @@ final class BrowseRequestQueue: @unchecked Sendable {
         let waiter = waiters.remove(at: index)
         lock.unlock()
         waiter.continuation.resume(returning: result)
+    }
+}
+
+/// Holds a running request's task so it can be cancelled
+/// directly, including a cancellation that lands before
+/// the task is stored (the task is then cancelled the
+/// moment it is set, never left running unowned)
+private final class OperationCancelHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<(), Never>?
+    private var cancelled = false
+
+    func set(_ task: Task<(), Never>) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        self.task = task
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
     }
 }
 

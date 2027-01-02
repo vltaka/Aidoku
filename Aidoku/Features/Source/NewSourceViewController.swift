@@ -185,6 +185,27 @@ class NewSourceViewController: UIViewController {
             set: { [weak self] in self?.headerListingSelection = $0 }
         )
     }
+    // bindings, not plain values, so the content view's
+    // onChange/Task closures (which capture the view struct
+    // by value) read the current selection instead of the
+    // previous render's — the filter-lags-one-change bug.
+    // The content view never writes either; the setters
+    // exist only to satisfy Binding
+    private var listingFiltersBinding: Binding<[FilterValue]> {
+        .init(
+            get: { [weak self] in
+                guard let self, browseHome else { return [] }
+                return listingFilters
+            },
+            set: { [weak self] in self?.listingFilters = $0 }
+        )
+    }
+    private var listingReloadTokenBinding: Binding<Int> {
+        .init(
+            get: { [weak self] in self?.listingReloadToken ?? 0 },
+            set: { [weak self] in self?.listingReloadToken = $0 }
+        )
+    }
     private var importingBinding: Binding<Bool> {
         .init(
             get: { [weak self] in self?.importing ?? false },
@@ -247,8 +268,8 @@ class NewSourceViewController: UIViewController {
             listings: listingsBinding,
             headerListingSelection: headerListingSelectionBinding,
             showsCarousel: browseHome,
-            listingFilters: browseHome ? listingFilters : [],
-            listingReloadToken: listingReloadToken,
+            listingFilters: listingFiltersBinding,
+            listingReloadToken: listingReloadTokenBinding,
             topContentInset: browseHome ? topContentInset : 0,
             onTintChange: onTintChange
         )
