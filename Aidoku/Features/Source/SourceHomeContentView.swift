@@ -125,6 +125,17 @@ struct SourceHomeContentView: View {
     // source answers that one request with an empty page
     @State private var listingEntriesCache: [String: [AidokuRunner.Manga]] = [:]
     @State private var listingEntriesHasMoreCache: [String: Bool] = [:]
+    // entries on screen before a filter reload cleared
+    // them: if the reload's fetch (and its retries) all
+    // come back empty — the source answering empty right
+    // after the previous filter's pool/detail flood, the
+    // 韩漫 本月 -> 最新 case — these land again instead
+    // of 无结果 over a listing that plainly has content.
+    // Keyed by listing id+name so a switch never restores
+    // another listing's entries
+    @State private var fallbackEntries: [AidokuRunner.Manga] = []
+    @State private var fallbackListingId: String = ""
+    @State private var fallbackListingName: String = ""
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -692,6 +703,24 @@ extension SourceHomeContentView {
         listingSwitchInFlight = true
         listingSwitchGeneration += 1
         let switchGeneration = listingSwitchGeneration
+        // remember what is on screen before clearing: an
+        // all-empty reload restores it (see fallbackEntries)
+        if !entries.isEmpty, let listing = currentListing {
+            fallbackEntries = entries
+            fallbackListingId = listing.id
+            fallbackListingName = listing.name
+        }
+        // capture the outgoing work before cancelling: the
+        // reload below waits for it to drain out of the
+        // source's serial queue before fetching, instead
+        // of queueing its first page behind the previous
+        // filter's pool pages and detail backfill — that
+        // flood is what the source answered with an empty
+        // page (韩漫 本月 -> 最新/重置必现无结果)
+        let outgoingTasks = [
+            loadListingTask, listingCarouselTask,
+            listingCarouselDetailTask, carouselDetailTask
+        ].compactMap { $0 }
         loadListingTask?.cancel()
         // same as a listing switch: the unfiltered
         // pool/backfill must not land under the
@@ -711,6 +740,16 @@ extension SourceHomeContentView {
             loading = true
             listingContentHeldForCarousel = showsCarousel
             clearTintIfNoCarousel()
+            // drain the cancelled outgoing work first (see
+            // outgoingTasks above); a newer reload cancels
+            // this task, and the generation check after the
+            // drain keeps a superseded reload from fetching
+            for task in outgoingTasks {
+                await task.value
+            }
+            guard listingSwitchGeneration == switchGeneration,
+                  !Task.isCancelled
+            else { return }
             await loadListing()
         }
     }
@@ -912,6 +951,12 @@ extension SourceHomeContentView {
                 && currentListing?.name == listing.name
                 && listingFilters == loadFilters
         }
+        LogManager.logger.info(
+            "[Listing] load start initial=\(initial) source=\(source.key)"
+                + " listing=\(listing.id)/\(listing.name) page=\(page)"
+                + " filters=\(Self.describeFilters(loadFilters))"
+                + " entriesOnScreen=\(entries.count)"
+        )
         do {
             listingLoadState = .loading
 
@@ -991,6 +1036,9 @@ extension SourceHomeContentView {
                !normalizedListingFilters(for: listing, selection: loadFilters).isEmpty,
                let cached = listingEntriesCache[loadCacheKey],
                !cached.isEmpty {
+                LogManager.logger.info(
+                    "[Listing] cache restore entries=\(cached.count) key=\(loadCacheKey)"
+                )
                 hasMore = listingEntriesHasMoreCache[loadCacheKey] ?? false
                 listingLoadState = hasMore ? .notLoading : .allLoaded
                 page = 2
@@ -1024,6 +1072,11 @@ extension SourceHomeContentView {
             // an empty page claiming a next page is the
             // same transient answer, not a real first page
             if result.entries.isEmpty, initial || result.hasNextPage {
+                LogManager.logger.info(
+                    "[Listing] empty page, retrying listing=\(listing.id)/\(listing.name)"
+                        + " page=\(page) hasNext=\(result.hasNextPage)"
+                        + " filters=\(Self.describeFilters(loadFilters))"
+                )
                 // short backoff: the empty answer can follow
                 // the pool/detail flood, but a genuinely empty
                 // listing must not sit through 7s of sleeps
@@ -1052,9 +1105,47 @@ extension SourceHomeContentView {
                         hasNextPage: listingEntriesHasMoreCache[loadCacheKey] ?? false
                     )
                 }
+                // still empty and no cache for this exact
+                // combination (e.g. the source was just
+                // updated in place, preserving 本月, so the
+                // default was never fetched this session):
+                // restore what this same listing showed
+                // before the reload cleared it, rather than
+                // landing 无结果 over a listing with content
+                if initial, result.entries.isEmpty {
+                    LogManager.logger.info(
+                        "[Listing] still empty after retries"
+                            + " listing=\(listing.id)/\(listing.name)"
+                            + " cache=\(listingEntriesCache[loadCacheKey]?.count ?? 0)"
+                            + " fallback=\(fallbackEntries.count)"
+                            + " fallbackListing=\(fallbackListingId)/\(fallbackListingName)"
+                    )
+                }
+                if initial, result.entries.isEmpty,
+                   fallbackListingId == listing.id,
+                   fallbackListingName == listing.name,
+                   !fallbackEntries.isEmpty {
+                    result = AidokuRunner.MangaPageResult(
+                        entries: fallbackEntries,
+                        hasNextPage: false
+                    )
+                }
             }
 
-            guard !Task.isCancelled, isCurrentLoad() else { return }
+            guard !Task.isCancelled, isCurrentLoad() else {
+                LogManager.logger.info(
+                    "[Listing] stale load discarded listing=\(listing.id)/\(listing.name)"
+                        + " cancelled=\(Task.isCancelled)"
+                        + " current=\(currentListing?.id ?? "none")/\(currentListing?.name ?? "none")"
+                        + " currentFilters=\(Self.describeFilters(listingFilters))"
+                )
+                return
+            }
+            LogManager.logger.info(
+                "[Listing] landing entries=\(result.entries.count)"
+                    + " hasNext=\(result.hasNextPage) initial=\(initial)"
+                    + " listing=\(listing.id)/\(listing.name)"
+            )
 
             // a load-more that started before a listing switch must not
             // land: its page bump would skip a page of the new listing
@@ -1586,6 +1677,24 @@ extension SourceHomeContentView {
     /// its lockedFilterValue, so that filter's menu shows
     /// the locked value checked and disabled instead of a
     /// selection this request would override.
+    /// Filter values as one loggable string (id=value pairs)
+    private static func describeFilters(_ filters: [FilterValue]) -> String {
+        if filters.isEmpty { return "[]" }
+        return "[" + filters.map { filter in
+            switch filter {
+                case let .sort(value): return "sort=\(value)"
+                case let .select(id, value): return "\(id)=\(value)"
+                case let .multiselect(id, included, excluded):
+                    return "\(id)=+\(included)/-\(excluded)"
+                case let .check(id, value): return "\(id)=\(value)"
+                case let .text(id, value): return "\(id)=\(value)"
+                case let .range(id, fromValue, toValue):
+                    return "\(id)=\(fromValue ?? 0)..\(toValue ?? 0)"
+                default: return "\(filter.id)=?"
+            }
+        }.joined(separator: ", ") + "]"
+    }
+
     private func fetchListingPage(
         listing: AidokuRunner.Listing,
         page: Int,
@@ -1598,9 +1707,30 @@ extension SourceHomeContentView {
         // the live property here sent the newest pick with
         // the outgoing listing when a load outlived a switch
         let activeFilters = normalizedListingFilters(for: listing, selection: selection)
+        // diagnostic log (glak): every listing request with
+        // its exact parameters and the source's answer, so
+        // an empty page can be told apart from a wrong
+        // request in the exported log file
+        let requestDescription = "source=\(source.key) v\(source.version)"
+            + " listing=\(listing.id)/\(listing.name) page=\(page)"
+            + " selection=\(Self.describeFilters(selection))"
+            + " active=\(Self.describeFilters(activeFilters))"
         guard !activeFilters.isEmpty
         else {
-            return try await source.getMangaList(listing: listing, page: page)
+            LogManager.logger.info("[Listing] request plain \(requestDescription)")
+            do {
+                let result = try await source.getMangaList(listing: listing, page: page)
+                LogManager.logger.info(
+                    "[Listing] result plain entries=\(result.entries.count)"
+                        + " hasNext=\(result.hasNextPage) \(requestDescription)"
+                )
+                return result
+            } catch {
+                LogManager.logger.error(
+                    "[Listing] error plain \(error) \(requestDescription)"
+                )
+                throw error
+            }
         }
         // the marker is the authoritative scope (source
         // authoring rule: a source must recognize it and lock
@@ -1618,11 +1748,28 @@ extension SourceHomeContentView {
                 $0.id != constraint?.id && $0.id != marker.id
             }
             + [marker]
-        return try await source.getSearchMangaList(
-            query: nil,
-            page: page,
-            filters: filters
+        LogManager.logger.info(
+            "[Listing] request search filters=\(Self.describeFilters(filters))"
+                + " constraint=\(constraint.map { Self.describeFilters([$0]) } ?? "none")"
+                + " \(requestDescription)"
         )
+        do {
+            let result = try await source.getSearchMangaList(
+                query: nil,
+                page: page,
+                filters: filters
+            )
+            LogManager.logger.info(
+                "[Listing] result search entries=\(result.entries.count)"
+                    + " hasNext=\(result.hasNextPage) \(requestDescription)"
+            )
+            return result
+        } catch {
+            LogManager.logger.error(
+                "[Listing] error search \(error) \(requestDescription)"
+            )
+            throw error
+        }
     }
 
     /// The filter value that pins search results to exactly

@@ -289,6 +289,10 @@
 "LOGS" = "日誌";
 "EXPORT_LOGS" = "輸出日誌";
 "DISPLAY_LOGS" = "顯示日誌";
+"RECORD_DIAGNOSTIC_INFO" = "記錄診斷資訊";
+"LOGS_SIZE_USED" = "已佔用";
+"DELETE_LOGS" = "刪除日誌";
+"DELETE_LOGS_TEXT" = "刪除全部已記錄和已匯出的日誌？";
 "RESET_SETTINGS_TEXT" = "不可逆的操作，所有應用程式和來源設定將被重置。";
 "PAGE_X_OF_X" = "第%i頁，共%i頁";
 "CATEGORY_EMPTY" = "類別為空";

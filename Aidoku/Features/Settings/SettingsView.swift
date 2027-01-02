@@ -183,6 +183,15 @@ extension SettingsView {
                 }
             case "Logs.display":
                 path.push(LogViewController())
+            case "Logs.delete":
+                confirmAction(
+                    title: NSLocalizedString("DELETE_LOGS"),
+                    message: NSLocalizedString("DELETE_LOGS_TEXT")
+                ) {
+                    Task {
+                        await LogManager.deleteAll()
+                    }
+                }
 
             case "Advanced.clearTrackedManga":
                 confirmAction(
@@ -345,6 +354,8 @@ extension SettingsView {
             CategoryMultiSelectSettingView(setting: setting, categories: $categoriesAndGroups, authToOpen: true)
         } else if setting.key == AppSettings.library.excludedUpdateCategories.key {
             CategoryMultiSelectSettingView(setting: setting, categories: $categoriesOnly, authToOpen: false)
+        } else if setting.key == "Logs.size" {
+            LogSizeSettingView()
         }
     }
 }
@@ -745,5 +756,29 @@ private struct CategoryMultiSelectSettingView: View {
 
         SettingView(setting: newSetting)
             .id(categories)
+    }
+}
+
+private struct LogSizeSettingView: View {
+    @State private var sizeText = "—"
+
+    var body: some View {
+        HStack {
+            Text(NSLocalizedString("LOGS_SIZE_USED"))
+            Spacer()
+            Text(sizeText)
+                .foregroundColor(.secondary)
+        }
+        .task {
+            await refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("Logs.deleted"))) { _ in
+            Task { await refresh() }
+        }
+    }
+
+    private func refresh() async {
+        let size = await LogManager.totalSize()
+        sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 }

@@ -32,6 +32,10 @@ actor LogStore {
         entries = []
     }
 
+    func sizeBytes() -> Int64 {
+        entries.reduce(Int64(0)) { $0 + Int64($1.formatted().utf8.count + 1) }
+    }
+
     func export(to fileUrl: URL) {
         let string = entries
             .map { $0.formatted() }

@@ -20,6 +20,7 @@ final class Logger: Sendable {
     }
 
     func log(level: LogType = .default, _ message: String) {
+        guard LogManager.isDiagnosticEnabled else { return }
         if printLogs {
             let prefix = level != .default ? "[\(level.toString())] " : ""
             print("\(prefix)\(message)")

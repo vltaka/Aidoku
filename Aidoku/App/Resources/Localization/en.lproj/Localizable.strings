@@ -711,6 +711,10 @@
 "LOG_SERVER" = "Log Server";
 "EXPORT_LOGS" = "Export Logs";
 "DISPLAY_LOGS" = "Display Logs";
+"RECORD_DIAGNOSTIC_INFO" = "Record Diagnostic Info";
+"LOGS_SIZE_USED" = "Used";
+"DELETE_LOGS" = "Delete Logs";
+"DELETE_LOGS_TEXT" = "Delete all recorded and exported logs?";
 "ADVANCED" = "Advanced";
 "RESET_TEXT" = "This action is irreversible. All data, settings, and caches will be cleared and reset.";
 "CLEAR_NETWORK_CACHE" = "Clear Network Cache";

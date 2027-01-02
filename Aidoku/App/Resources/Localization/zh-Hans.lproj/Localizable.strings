@@ -213,6 +213,10 @@
 "LOG_SERVER" = "日志服务器";
 "EXPORT_LOGS" = "导出日志";
 "DISPLAY_LOGS" = "显示日志";
+"RECORD_DIAGNOSTIC_INFO" = "记录诊断信息";
+"LOGS_SIZE_USED" = "已占用";
+"DELETE_LOGS" = "删除日志";
+"DELETE_LOGS_TEXT" = "删除全部已记录和已导出的日志？";
 "ADVANCED" = "高级";
 "RESET_TEXT" = "此操作无法撤销。所有数据，设置和缓存将被清除和重置。";
 "CLEAR_NETWORK_CACHE" = "清除网络缓存";

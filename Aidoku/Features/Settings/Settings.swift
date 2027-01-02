@@ -877,6 +877,21 @@ extension Settings {
             title: NSLocalizedString("LOGGING"),
             value: .group(.init(items: [
                 .init(
+                    key: "Logs.diagnosticEnabled",
+                    title: NSLocalizedString("RECORD_DIAGNOSTIC_INFO"),
+                    value: .toggle(.init())
+                ),
+                .init(
+                    key: "Logs.size",
+                    title: NSLocalizedString("LOGS_SIZE_USED"),
+                    value: .custom
+                ),
+                .init(
+                    key: "Logs.delete",
+                    title: NSLocalizedString("DELETE_LOGS"),
+                    value: .button(.init(destructive: true))
+                ),
+                .init(
                     key: "Logs.logServer",
                     title: NSLocalizedString("LOG_SERVER"),
                     value: .text(.init(
