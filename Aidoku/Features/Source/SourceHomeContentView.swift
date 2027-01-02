@@ -107,6 +107,17 @@ struct SourceHomeContentView: View {
     // Pull-to-refresh does not set it: the old carousel and
     // grid stay up until the new pair is ready
     @State private var listingContentHeldForCarousel = false
+    // first pages already fetched this session, keyed like
+    // the carousel pool: returning to a listing/filter set
+    // already seen (e.g. clearing a sort back to the
+    // default) restores its entries instead of refetching.
+    // The refetch is what blanked the page (glak: 韩漫
+    // 本月 -> 最新/重置必现空白, switching category away
+    // and back worked): it lands right after the pool walk
+    // and detail backfill flooded the source, and the
+    // source answers that one request with an empty page
+    @State private var listingEntriesCache: [String: [AidokuRunner.Manga]] = [:]
+    @State private var listingEntriesHasMoreCache: [String: Bool] = [:]
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -450,6 +461,22 @@ struct SourceHomeContentView: View {
             if let listingHome {
                 homeView(for: listingHome, partial: false, containerSize: containerSize)
                     .transition(.opacity)
+            } else if entries.isEmpty, !loading {
+                // a genuinely empty result must say so and
+                // offer a retry, not sit as a blank page
+                VStack(spacing: 12) {
+                    Image(systemName: "tray")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text(NSLocalizedString("NO_RESULTS"))
+                        .foregroundStyle(.secondary)
+                    Button(NSLocalizedString("RETRY")) {
+                        Task { await reload() }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 120)
+                .transition(.opacity)
             } else {
                 // Display listing with listing.kind
                 VStack(spacing: 24) {
@@ -659,6 +686,8 @@ extension SourceHomeContentView {
                 // pull-to-refresh: the listing's first 100 may
                 // have changed; drop its cached carousel pool
                 listingCarouselPools.removeValue(forKey: listingCarouselPoolKey())
+                listingEntriesCache.removeValue(forKey: listingCarouselPoolKey())
+                listingEntriesHasMoreCache.removeValue(forKey: listingCarouselPoolKey())
             }
             await loadListing()
         }
@@ -841,6 +870,25 @@ extension SourceHomeContentView {
                 return
             }
 
+            // a listing/filter set already fetched this
+            // session restores from cache with no source
+            // request at all (see listingEntriesCache);
+            // pull-to-refresh drops the cache entry first,
+            // so it still refetches
+            if initial, let cached = listingEntriesCache[listingCarouselPoolKey()],
+               !cached.isEmpty {
+                hasMore = listingEntriesHasMoreCache[listingCarouselPoolKey()] ?? false
+                listingLoadState = hasMore ? .notLoading : .allLoaded
+                page = 2
+                loading = false
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    listingHome = nil
+                    entries = cached
+                }
+                startListingCarouselPool(listing: listing)
+                return
+            }
+
             // start loading listing items. While this is in flight the
             // screen holds either the incoming listing's skeleton (on
             // a switch) or the current content (on a reload); the
@@ -852,7 +900,29 @@ extension SourceHomeContentView {
             hasMore = false
 
             // load new results
-            let result = try await resultTask.value
+            var result = try await resultTask.value
+            // an empty first page right after a filter change
+            // is usually transient (the source queue was still
+            // draining the previous filter's pool pages and
+            // answered with an empty page): retry once before
+            // landing an empty grid, which reads as a blank
+            // page with no loading and no explanation (glak)
+            if initial, result.entries.isEmpty, !result.hasNextPage {
+                // backoff, not one quick retry: the empty
+                // answer follows the pool/detail flood, and
+                // the source needs seconds, not 500ms, to
+                // answer normally again (glak必现)
+                for delay in [1, 2, 4] as [UInt64] {
+                    if Task.isCancelled || !isCurrentLoad() { break }
+                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                    if Task.isCancelled || !isCurrentLoad() { break }
+                    if let retry = try? await fetchListingPage(listing: listing, page: page),
+                       !retry.entries.isEmpty {
+                        result = retry
+                        break
+                    }
+                }
+            }
 
             guard !Task.isCancelled, isCurrentLoad() else { return }
 
@@ -897,6 +967,10 @@ extension SourceHomeContentView {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     listingHome = nil
                     entries = deduped
+                }
+                if !deduped.isEmpty {
+                    listingEntriesCache[listingCarouselPoolKey()] = deduped
+                    listingEntriesHasMoreCache[listingCarouselPoolKey()] = hasMore
                 }
                 startListingCarouselPool(listing: listing)
             } else {
