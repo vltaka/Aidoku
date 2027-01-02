@@ -77,9 +77,9 @@ actor DownloadManager {
                     guard !url.lastPathComponent.hasPrefix(".") else {
                         return nil
                     }
-                    if LocalFileManager.allowedTextExtensions.contains(url.pathExtension) {
+                    if LocalFileManager.allowedTextExtensions.contains(url.pathExtension.lowercased()) {
                         // add description file to list
-                        if url.lastPathComponent.hasSuffix("desc.txt") {
+                        if url.lastPathComponent.lowercased().hasSuffix("desc.txt") {
                             descriptionFiles.append(url)
                             return nil
                         }
@@ -87,7 +87,7 @@ actor DownloadManager {
                         let text: String? = try? String(contentsOf: url)
                         guard let text else { return nil }
                         return AidokuRunner.Page(content: .text(text))
-                    } else if LocalFileManager.allowedImageExtensions.contains(url.pathExtension) {
+                    } else if LocalFileManager.allowedImageExtensions.contains(url.pathExtension.lowercased()) {
                         // load file as image
                         return AidokuRunner.Page(content: .url(url: url, context: nil))
                     } else {
@@ -106,7 +106,7 @@ actor DownloadManager {
                         .flatMap({ Int($0) }),
                     index > 0,
                     index <= pages.count
-                else { break }
+                else { continue }
                 pages[index - 1].hasDescription = true
                 pages[index - 1].description = try? String(contentsOf: descriptionFile)
             }
@@ -161,12 +161,18 @@ actor DownloadManager {
         if chapterFile.exists {
             return chapterFile
         }
-        // otherwise we can compress it ourselves
-        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent(chapterFile.lastPathComponent)
+        // otherwise we can compress it ourselves, into a unique
+        // folder so exports of same-named chapters (or a repeat
+        // export) don't collide on the destination path
+        let tmpDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        tmpDirectory.createDirectory()
+        let tmpFile = tmpDirectory.appendingPathComponent(chapterFile.lastPathComponent)
         do {
             try FileManager.default.zipItem(at: chapterDirectory, to: tmpFile, shouldKeepParent: false)
             return tmpFile
         } catch {
+            tmpDirectory.removeItem()
             return nil
         }
     }
@@ -385,7 +391,17 @@ extension DownloadManager {
                 guard !chapterDirectories.isEmpty else { continue }
 
                 let totalSize = await calculateDirectorySize(mangaDirectory, includingHidden: true)
-                let chapterCount = chapterDirectories.count
+                // a failed re-download next to the finished chapter
+                // counts once, matching getDownloadedChapters
+                let chapterCount = Set(chapterDirectories.map { directory -> String in
+                    return if directory.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix) {
+                        String(directory.lastPathComponent.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
+                    } else if directory.pathExtension == "cbz" {
+                        directory.deletingPathExtension().lastPathComponent
+                    } else {
+                        directory.lastPathComponent
+                    }
+                }).count
 
                 // Try to load metadata from the manga directory first
                 let firstComicInfo = findComicInfo(in: mangaDirectory)
@@ -488,18 +504,26 @@ extension DownloadManager {
             ($0.isDirectory || $0.pathExtension == "cbz") && !$0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
         }
         let failedDirectories = mangaDirectory.contentsIncludingHidden.filter {
-            $0.isDirectory && cache.hasFailureMarker(inTmpDirectory: $0)
+            $0.isDirectory
+                && $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+                && cache.hasFailureMarker(inTmpDirectory: $0)
         }
 
         var chapters: [DownloadedChapterInfo] = []
+        var seenChapterIds = Set<String>()
         let entries = chapterDirectories.map { ($0, false) } + failedDirectories.map { ($0, true) }
 
         for (chapterDirectory, failed) in entries {
             let chapterId = if failed {
                 String(chapterDirectory.lastPathComponent.dropFirst(DownloadCache.tmpDirectoryPrefix.count))
-            } else {
+            } else if chapterDirectory.pathExtension == "cbz" {
                 chapterDirectory.deletingPathExtension().lastPathComponent
+            } else {
+                chapterDirectory.lastPathComponent
             }
+            // a failed re-download next to the finished chapter is
+            // the same chapter, not a second listing
+            guard seenChapterIds.insert(chapterId).inserted else { continue }
             let size = await calculateDirectorySize(chapterDirectory)
 
             // Get directory creation date as download date
@@ -577,8 +601,8 @@ extension DownloadManager {
         // check for ComicInfo.xml in any subdirectory
         for subdirectory in directory.contents where subdirectory.isDirectory || subdirectory.pathExtension == "cbz" {
             do {
-                if directory.pathExtension == "cbz" {
-                    if let comicInfo = ComicInfo.load(from: directory) {
+                if subdirectory.pathExtension == "cbz" {
+                    if let comicInfo = ComicInfo.load(from: subdirectory) {
                         return comicInfo
                     }
                 } else {

@@ -394,8 +394,11 @@ extension ReaderWebtoonPageNode {
             URLRequest(url: url)
         }
 
-        let width = pageWidth
-        let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages") && width > 0
+        // an unmeasured node has no width yet; downsampling to the
+        // screen width still bounds the decode, where skipping the
+        // processor kept the full-size image in memory
+        let width = pageWidth > 0 ? pageWidth : UIScreen.main.bounds.width
+        let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages")
         let shouldUpscale = UserDefaults.standard.bool(forKey: "Reader.upscaleImages")
         let shouldCropBorders = UserDefaults.standard.bool(forKey: "Reader.cropBorders")
         var processors: [ImageProcessing] = []
@@ -430,7 +433,7 @@ extension ReaderWebtoonPageNode {
         let imageTask = ImagePipeline.shared.loadImage(
             with: request,
             progress: { [weak progressView] _, completed, total in
-                guard let progressView else { return }
+                guard let progressView, total > 0 else { return }
                 Task { @MainActor in
                     progressView.setProgress(value: Float(completed) / Float(total), withAnimation: false)
                 }
@@ -486,7 +489,7 @@ extension ReaderWebtoonPageNode {
     }
 
     private func loadImage(base64: String) async {
-        let fullKey = "\(page.key)-\(ImageProcessingSettingsKey.getProcessorSettingsKey())"
+        let fullKey = "\(page.sourceId)|\(page.chapterId)|\(page.index)-\(ImageProcessingSettingsKey.getProcessorSettingsKey())"
         let request = ImageRequest(
             id: fullKey,
             data: { Data() },
@@ -508,8 +511,8 @@ extension ReaderWebtoonPageNode {
             return
         }
 
-        let downsampleWidth = pageWidth
-        let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages") && downsampleWidth > 0
+        let downsampleWidth = pageWidth > 0 ? pageWidth : UIScreen.main.bounds.width
+        let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages")
 
         let processingTask = Task.detached { () -> UIImage? in
             guard
@@ -810,8 +813,8 @@ extension ReaderWebtoonPageNode {
             ImagePipeline.shared.cache.removeCachedImage(for: basicRequest)
 
         } else if page.base64 != nil {
-            // For base64 images, remove using the page key
-            let fullKey = "\(page.key)-\(settingsKey)"
+            // For base64 images, remove using the page identity key
+            let fullKey = "\(page.sourceId)|\(page.chapterId)|\(page.index)-\(settingsKey)"
             let request = ImageRequest(id: fullKey, data: { Data() })
             ImagePipeline.shared.cache.removeCachedImage(for: request)
 

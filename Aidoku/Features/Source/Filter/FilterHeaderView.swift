@@ -348,7 +348,11 @@ struct FilterHeaderView: View {
     private func iconLabel(for filter: AidokuRunner.Filter) -> some View {
         let active = isActive(filter)
         let badgeCount = badgeCount(for: filter)
-        let showsExcludedBadge = checkState(for: filter) == 2
+        // only a user-set exclusion badges: a check whose
+        // default is excluded (or a locked one) showed the
+        // red x with no entry in effect, unlike the
+        // multiselect badge which already requires active
+        let showsExcludedBadge = active && checkState(for: filter) == 2
         // same size, colour and glass disc as the buttons beside
         // it (browse top bar: 40pt glass circle, 16pt medium
         // label-coloured symbol) — not a bare accent icon (glak)

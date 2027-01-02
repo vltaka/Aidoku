@@ -55,7 +55,7 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
         )
         collectionView.carouselDataSource = context.coordinator
         collectionView.isScrollEnabled = data.count > 1
-        if let autoScrollInterval, data.count > 1 {
+        if let autoScrollInterval, autoScrollInterval > 0, data.count > 1 {
             collectionView.isAutoScrollEnabled = true
             collectionView.autoScrollInterval = autoScrollInterval
         }
@@ -64,8 +64,16 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
 
     func updateUIView(_ uiView: CarouselCollectionView, context: Context) {
         context.coordinator.parent = self
-        if autoScrollInterval != nil {
-            uiView.isAutoScrollEnabled = !autoScrollPaused
+        // count/interval can change under the same view
+        // identity (a section that first lands with one
+        // entry, then many): scrollability and auto-scroll
+        // must follow the current data, not the data the
+        // view was created with. A non-positive interval
+        // from a source would fire the timer constantly
+        uiView.isScrollEnabled = data.count > 1
+        if let autoScrollInterval {
+            uiView.isAutoScrollEnabled = autoScrollInterval > 0
+                && data.count > 1 && !autoScrollPaused
         }
         // skip the reload when nothing the cells display changed:
         // reconfiguring every cell anyway makes the big cells flash
@@ -104,6 +112,11 @@ struct Carousel<Data: RandomAccessCollection, Content: View>: UIViewRepresentabl
                 withReuseIdentifier: "UIHostingCollectionViewCell",
                 for: fakeIndexPath
             ) as! UIHostingCollectionViewCell<Content>
+            // the data can shrink under a reload that was
+            // skipped/deferred: never index past its end
+            guard index >= 0, index < parent.data.count else {
+                return cell
+            }
             cell.configure(with: parent.content(index, parent.data[index as! Data.Index]))
             return cell
             // swiftlint:enable force_cast
@@ -312,10 +325,19 @@ class CarouselCollectionView: UICollectionView {
 //    }
 
     private func loopItems() {
-        let page = fakeCurrentPage
-        if page == 0 {
+        // exact-end only: the duplicate pages at both ends
+        // are identical to the real page jumped to, so the
+        // jump is invisible. The old check compared the
+        // ceil'd page against fakeNumberOfItems, which the
+        // resting offset on the trailing duplicate
+        // (fakeNumberOfItems - 1) never reaches — swiping
+        // right past the last item stuck on the duplicate
+        // with nowhere further to go, unlike the left end
+        guard fakeNumberOfItems > 2, flowLayout.itemSize.width > 0 else { return }
+        if contentOffset.x <= 0 {
             setFakePage(fakeNumberOfItems - 2)
-        } else if page == fakeNumberOfItems {
+        } else if contentOffset.x
+            >= CGFloat(fakeNumberOfItems - 1) * flowLayout.itemSize.width {
             setFakePage(1)
         }
     }
@@ -366,7 +388,15 @@ extension CarouselCollectionView: UIScrollViewDelegate, UICollectionViewDelegate
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         loopItems()
         scheduleTimer()
-        carouselDataSource?.pageDidChange(fakeCurrentPage % numberOfItems)
+        // numberOfItems can be 0 (empty section): the modulo
+        // below divided by it. The reported page is the
+        // nearest real index — fake page 1 is real item 0,
+        // which the old fakeCurrentPage % count got wrong
+        // by one (and ceil reported the next page early)
+        guard numberOfItems > 0, flowLayout.itemSize.width > 0 else { return }
+        let fakePage = Int((contentOffset.x / flowLayout.itemSize.width).rounded())
+        let realPage = ((fakePage - 1) % numberOfItems + numberOfItems) % numberOfItems
+        carouselDataSource?.pageDidChange(realPage)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

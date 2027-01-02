@@ -21,11 +21,15 @@ final class ReaderPagePrefetcher {
 
     /// Fetch the first `count` pages of a chapter, skipping any that were already requested.
     func prefetch(pages: [Page], count: Int, chapterKey: String, sourceKey: String) async {
+        // keyed by the chapter's first page url as well as its key:
+        // coming back to a chapter whose page urls were re-signed
+        // must prefetch the new urls, not count the old ones as done
+        let cacheKey = "\(sourceKey)|\(chapterKey)|\(pages.first?.imageURL ?? "")"
         let target = min(count, pages.count)
-        let start = prefetchedCounts[chapterKey] ?? 0
+        let start = prefetchedCounts[cacheKey] ?? 0
         guard target > start else { return }
         // mark these as requested up front, since building the requests suspends
-        prefetchedCounts[chapterKey] = target
+        prefetchedCounts[cacheKey] = target
 
         let generation = generation
         let source = await SourceManager.shared.source(for: sourceKey)

@@ -16,7 +16,19 @@ enum SearchHistoryStore {
     private static let key = "Search.history"
 
     static func load() -> [String] {
-        UserDefaults.standard.stringArray(forKey: key) ?? []
+        // normalise on the way out: entries recorded before
+        // trimming/deduping existed (or by another writer)
+        // must not show as blank/spaced rows, duplicate
+        // ForEach identities, or an over-cap list
+        let raw = UserDefaults.standard.stringArray(forKey: key) ?? []
+        var seen = Set<String>()
+        var entries: [String] = []
+        for item in raw.reversed() {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            entries.append(trimmed)
+        }
+        return Array(entries.reversed().suffix(maxEntries))
     }
 
     /// Move/insert the query to the newest end; returns the updated
@@ -24,13 +36,18 @@ enum SearchHistoryStore {
     @discardableResult
     static func record(_ query: String) -> [String] {
         var history = load()
-        guard !query.isEmpty else { return history }
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // incognito pauses history recording, search included;
+        // existing entries are left alone, just not added to
+        guard !query.isEmpty, !AppSettings.general.incognitoMode.get() else {
+            return history
+        }
         if let index = history.firstIndex(of: query) {
             history.remove(at: index)
         }
         history.append(query)
         if history.count > maxEntries {
-            history.remove(at: 0)
+            history.removeFirst(history.count - maxEntries)
         }
         UserDefaults.standard.set(history, forKey: key)
         return history
@@ -39,6 +56,7 @@ enum SearchHistoryStore {
     @discardableResult
     static func remove(_ item: String) -> [String] {
         var history = load()
+        let item = item.trimmingCharacters(in: .whitespacesAndNewlines)
         if let index = history.firstIndex(of: item) {
             history.remove(at: index)
             UserDefaults.standard.set(history, forKey: key)
@@ -137,6 +155,12 @@ extension SearchContentView {
 
 extension SearchContentView.ViewModel {
     func search(query: String, delay: Bool) {
+        // trim the query actually searched/recorded, never
+        // the search box text itself (that would eat the
+        // space while typing the next word); a
+        // whitespace-only box is the empty query, which
+        // sends no request
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let previousRequestedQuery = requestedQuery
         requestedQuery = query
 
@@ -254,7 +278,8 @@ extension SearchContentView.ViewModel {
     /// would search the old word — or nothing at all when the
     /// word was first typed in single-source scope.
     func forceResearch(query overrideQuery: String? = nil) {
-        let query = overrideQuery ?? requestedQuery
+        let query = (overrideQuery ?? requestedQuery)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         requestedQuery = query
         guard !query.isEmpty else {
             generation += 1
@@ -313,6 +338,17 @@ extension SearchContentView.ViewModel {
     /// list the history rows render from).
     func recordHistory(_ query: String) {
         updateHistory(query: query)
+    }
+
+    /// Re-read the shared history: another page (the browse
+    /// search overlay) records into the same store through
+    /// its own instance, so this one's list goes stale
+    /// while it sits in the stack/tab
+    func refreshHistory() {
+        let loaded = SearchHistoryStore.load()
+        if loaded != history {
+            history = loaded
+        }
     }
 
     func updateFilters(_ filters: [FilterValue]) {

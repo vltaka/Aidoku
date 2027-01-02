@@ -26,10 +26,18 @@ class DownloadCache {
             for mangaDirectory in sourceDirectory.contents where mangaDirectory.isDirectory {
                 var chapterDirectories: [String: Directory] = [:]
                 for chapterFileOrDirectory in mangaDirectory.contents {
-                    let key = if chapterFileOrDirectory.pathExtension.isEmpty {
-                        chapterFileOrDirectory.lastPathComponent
-                    } else {
+                    // only chapter directories and .cbz archives are
+                    // chapters; other files (cover.png) must not be
+                    // cached as a chapter named after the file
+                    let isArchive = chapterFileOrDirectory.pathExtension == "cbz"
+                    guard chapterFileOrDirectory.isDirectory || isArchive else { continue }
+                    // a chapter directory's name is the id as-is
+                    // ("1.5" is not "1" with extension "5"); only an
+                    // archive has an extension to strip
+                    let key = if isArchive {
                         chapterFileOrDirectory.deletingPathExtension().lastPathComponent
+                    } else {
+                        chapterFileOrDirectory.lastPathComponent
                     }
                     chapterDirectories[key] = Directory(url: chapterFileOrDirectory)
                 }

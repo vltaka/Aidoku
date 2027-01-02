@@ -839,7 +839,7 @@ extension LibraryViewController {
             dataSource.itemIdentifier(for: $0)
         }
         present(
-            UINavigationController(rootViewController: AddToCategoryViewController(
+            NavigationController(rootViewController: AddToCategoryViewController(
                 manga: manga,
                 disabledCategories: viewModel.isInRealCategory ? [viewModel.currentCategory!] : []
             )),
@@ -1603,7 +1603,7 @@ extension LibraryViewController {
                 ) { _ in
                     let manga = manga.toManga()
                     self.present(
-                        UINavigationController(
+                        NavigationController(
                             rootViewController: CategorySelectViewController(
                                 manga: manga.toNew()
                             )

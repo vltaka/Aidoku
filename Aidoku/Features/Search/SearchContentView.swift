@@ -22,6 +22,13 @@ struct SearchContentView: View {
     let path: NavigationCoordinator
 
     @State private var keyboardOffset: CGFloat = 0
+
+    /// A whitespace-only box is the empty query: show
+    /// history, not a spinner/"no results" for a search
+    /// that (correctly) never runs
+    private var isSearchTextEmpty: Bool {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @Namespace private var animation
 
     init(
@@ -46,7 +53,7 @@ struct SearchContentView: View {
 
     var body: some View {
         Group {
-            if searchText.isEmpty && viewModel.history.isEmpty {
+            if isSearchTextEmpty && viewModel.history.isEmpty {
                 UnavailableView(
                     NSLocalizedString("NO_RECENT_SEARCHES"),
                     systemImage: "magnifyingglass",
@@ -54,7 +61,7 @@ struct SearchContentView: View {
                 )
                 .offset(y: -keyboardOffset / 2)
                 .ignoresSafeArea(.all)
-            } else if !searchText.isEmpty && viewModel.resultsIsEmpty {
+            } else if !isSearchTextEmpty && viewModel.resultsIsEmpty {
                 if viewModel.isLoading {
                     ProgressView()
                         .progressViewStyle(.circular)
@@ -71,7 +78,7 @@ struct SearchContentView: View {
                 }
             } else {
                 List {
-                    if searchText.isEmpty {
+                    if isSearchTextEmpty {
                         if !viewModel.history.isEmpty {
                             historyItems
                         }
@@ -92,6 +99,11 @@ struct SearchContentView: View {
         .animation(.default, value: viewModel.results)
         .navigationTitle(NSLocalizedString("SEARCH"))
         .onChange(of: searchText) { newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // history may have been recorded elsewhere
+                // since this page last showed it
+                viewModel.refreshHistory()
+            }
             guard searchEnabled else { return }
             if newValue.isEmpty {
                 viewModel.results = []

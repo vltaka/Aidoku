@@ -81,6 +81,20 @@ class SourceSearchViewModel: ObservableObject {
         loadManga(searchText: searchText, filters: filters)
     }
 
+    /// Stop the current search because its page is gone:
+    /// bumping the generation keeps a queued source call
+    /// from applying (or walking further empty pages) after
+    /// the page was popped; the task itself retains this
+    /// view model, so without this it ran to completion
+    /// behind whatever page came next
+    func cancelSearch() {
+        generation += 1
+        searchTask?.cancel()
+        loadMoreTask?.cancel()
+        loadMoreToken = nil
+        loadingInitial = false
+    }
+
     func waitForSearch() async {
         await searchTask?.value
     }
@@ -91,6 +105,10 @@ class SourceSearchViewModel: ObservableObject {
         delay: Bool = false,
         force: Bool = false
     ) {
+        // search the trimmed query; loadMore trims the same
+        // way so its stale-caller check still matches, and
+        // a whitespace-only box is the empty query
+        let searchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if requiresQuery && searchText.isEmpty {
             generation += 1
             searchTask?.cancel()
@@ -227,7 +245,10 @@ class SourceSearchViewModel: ObservableObject {
     ) async {
         let bookmarks = await bookmarkKeys(entries: newEntries)
         guard gen == generation else { return }
-        bookmarkedItems.formUnion(bookmarks)
+        // replace, not union: entries was just replaced, and
+        // unioning kept bookmarks from the previous search
+        // (including ones removed in the library since)
+        bookmarkedItems = bookmarks
         hasMore = newHasMore
         entries = newEntries
         nextPage = newNextPage
@@ -247,6 +268,7 @@ class SourceSearchViewModel: ObservableObject {
     }
 
     func loadMore(searchText: String, filters: [FilterValue]) async {
+        let searchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         // stale caller (previous query/filters) or a page fetch
         // already in flight: never fetch the same page twice
         guard searchText == currentSearch, filters == currentFilters else { return }

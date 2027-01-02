@@ -183,7 +183,6 @@ class ReaderDoublePageViewController: BaseObservingViewController {
         }
     }
 
-    // TODO: fix `SWIFT TASK CONTINUATION MISUSE: setPageImage(url:sourceId:) leaked its continuation!`
     func setPage(_ page: Page, sourceId: String? = nil, for pos: ReaderPagedViewController.PagePosition) {
         let pageView: ReaderPageView?
         let reloadButton: UIButton
@@ -205,6 +204,9 @@ class ReaderDoublePageViewController: BaseObservingViewController {
         updateDoubleTapZoomSetting()
         Task {
             let result = await pageView.setPage(page, sourceId: sourceId)
+            // a newer page may have replaced this one while loading;
+            // its load owns the reload button now
+            guard (pos == .first ? firstPage : secondPage) == page else { return }
             if !result {
                 if pos == .first {
                     firstPageSet = false

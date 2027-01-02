@@ -38,7 +38,7 @@ class AggregateSearchViewController: UIViewController {
     private var searchCommitToggle: Bool = false {
         didSet {
             updateHostingControllers()
-            if scopeSource != nil, !searchText.isEmpty {
+            if scopeSource != nil, hasSearchQuery {
                 // through the view model so its published
                 // history (what the empty-text rows render)
                 // picks the commit up too
@@ -60,6 +60,12 @@ class AggregateSearchViewController: UIViewController {
     // the navigation bar (see updateFilterBarWidth)
     private var sourceFiltersFailed = false
     private var enabledSourceFilters: [FilterValue] = []
+
+    /// Whitespace-only is the empty query (no request,
+    /// history shows), same as the view models treat it
+    private var hasSearchQuery: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var scopeSource: AidokuRunner.Source? {
         allSources.first { $0.key == scopeSourceKey }
@@ -180,6 +186,7 @@ class AggregateSearchViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(false, animated: animated)
+        viewModel.refreshHistory()
         // keep the last result row clear of the floating tab capsule
         additionalSafeAreaInsets.bottom = 96
         if searchInterruptedOnLeave {
@@ -187,7 +194,7 @@ class AggregateSearchViewController: UIViewController {
             // only the grouped search was cancelled; in
             // single-source scope the grid owns its search and
             // switching back to aggregate re-runs via setScope
-            if scopeSource == nil, !searchText.isEmpty {
+            if scopeSource == nil, hasSearchQuery {
                 viewModel.forceResearch(query: searchText)
             }
         }
@@ -214,6 +221,8 @@ class AggregateSearchViewController: UIViewController {
         // leaving it
         let isPresentingModal = presentedViewController != nil
             || children.contains { $0.presentedViewController != nil }
+            || navigationController?.presentedViewController != nil
+            || tabBarController?.presentedViewController != nil
         guard !isPushingOnTop, !isPresentingModal else { return }
         if viewModel.cancelSearch() {
             searchInterruptedOnLeave = true
@@ -271,7 +280,7 @@ class AggregateSearchViewController: UIViewController {
         // model now considers that query already-searched — the
         // same word would never search again. Re-run it now that
         // the sources are actually in
-        if !searchText.isEmpty {
+        if hasSearchQuery {
             if scopeSource == nil {
                 viewModel.forceResearch(query: searchText)
             } else {
@@ -299,6 +308,11 @@ class AggregateSearchViewController: UIViewController {
     }
 
     private func setScope(key: String) {
+        // re-tapping the current scope in the menu must not
+        // reset its filter selection to the saved one (in
+        // incognito the current selection was never saved)
+        // or re-run the search
+        guard key != scopeSourceKey else { return }
         scopeSourceKey = key
         AppSettings.browse.aggregateSearchScopeKey.set(key)
         applyScope()
@@ -391,7 +405,7 @@ class AggregateSearchViewController: UIViewController {
     }
 
     private func updateSingleSourceVisibility() {
-        let showsGrid = scopeSource != nil && !searchText.isEmpty
+        let showsGrid = scopeSource != nil && hasSearchQuery
         singleSourceController?.view.isHidden = !showsGrid
         mainHostingController.view.isHidden = showsGrid
     }
@@ -520,8 +534,10 @@ class AggregateSearchViewController: UIViewController {
             // definition would otherwise size the bar to
             filterBarWidthConstraint?.constant = 180
         } else {
+            // barWidth(filters:) excludes notes, which render
+            // no button and must not claim bar width
             filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
-                filterCount: sourceFilters?.count ?? 0
+                filters: sourceFilters
             )
         }
         filterHostingController?.view.invalidateIntrinsicContentSize()

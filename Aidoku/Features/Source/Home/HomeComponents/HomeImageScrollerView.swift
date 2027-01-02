@@ -42,7 +42,9 @@ struct HomeImageScrollerView: View {
         self.autoScrollInterval = autoScrollInterval
         self.width = width.flatMap(CGFloat.init)
         self.height = height.flatMap(CGFloat.init)
-        if let autoScrollInterval {
+        // a non-positive interval from a source would fire
+        // the timer constantly and spin the scroller
+        if let autoScrollInterval, autoScrollInterval > 0 {
             self._timer = State(initialValue: Timer.publish(every: autoScrollInterval, on: .main, in: .common).autoconnect().eraseToAnyPublisher())
         } else {
             self.timer = nil

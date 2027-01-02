@@ -15,6 +15,11 @@ final class CoverAspectCache {
 
     private static let defaultsKey = "CoverAspectCache.ratios.v1"
 
+    // record() is called from wherever a cover finished loading,
+    // which includes background task groups prefetching carousel
+    // covers, while aspectRatio(for:) is read on the main thread by
+    // layouts; the dictionary and the pending save both need the lock
+    private let lock = NSLock()
     private var ratios: [String: CGFloat]
     private var saveWorkItem: DispatchWorkItem?
 
@@ -25,30 +30,46 @@ final class CoverAspectCache {
 
     func aspectRatio(for url: String?) -> CGFloat? {
         guard let url else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         return ratios[url]
     }
 
     func record(url: String, size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         let ratio = min(max(size.width / size.height, 0.2), 5)
-        if let existing = ratios[url], abs(existing - ratio) < 0.01 { return }
+
+        lock.lock()
+        if let existing = ratios[url], abs(existing - ratio) < 0.01 {
+            lock.unlock()
+            return
+        }
         if ratios.count > 10000 {
             ratios.removeAll()
         }
         ratios[url] = ratio
-
+        let snapshot = ratios
         saveWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        let item = DispatchWorkItem {
             UserDefaults.standard.set(
-                self.ratios.mapValues { Double($0) },
+                snapshot.mapValues { Double($0) },
                 forKey: Self.defaultsKey
             )
         }
         saveWorkItem = item
+        lock.unlock()
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
 
-        NotificationCenter.default.post(name: Self.didUpdateNotification, object: url)
+        // observers invalidate layouts, so this must land on main
+        // even when the cover finished loading in the background
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: Self.didUpdateNotification, object: url)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didUpdateNotification, object: url)
+            }
+        }
     }
 }
 

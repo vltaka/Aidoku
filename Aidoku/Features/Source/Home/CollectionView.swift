@@ -141,12 +141,20 @@ struct CollectionView: UIViewControllerRepresentable {
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "Cell", for: indexPath)
                     as? UIHostingCollectionViewCell<AnyView>
             else { return UICollectionViewCell() }
+            // sections can shrink while a reload is deferred
+            // (navigation transition / inactive app): the
+            // collection view may still ask for a cell at an
+            // index the new data no longer has
+            guard parent.sections.indices.contains(indexPath.section),
+                  parent.sections[indexPath.section].items.indices.contains(indexPath.item)
+            else { return cell }
             cell.configure(with: parent.sections[indexPath.section].items[indexPath.item])
             return cell
         }
 
         func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-            parent.sections[section].items.count
+            guard parent.sections.indices.contains(section) else { return 0 }
+            return parent.sections[section].items.count
         }
     }
 }
@@ -170,7 +178,14 @@ extension CollectionView {
         ))
 
         let itemsPerPage = min(itemsPerPage, totalItems)
-        let viewHeight = CGFloat(itemsPerPage) * itemHeight + CGFloat(itemsPerPage - 1) * spacing
+        // an empty section made this negative
+        // (0 * height - spacing), which then went into a
+        // frame height and a compositional group height
+        let viewHeight = max(
+            0,
+            CGFloat(itemsPerPage) * itemHeight
+                + CGFloat(itemsPerPage - 1) * spacing
+        )
 
         let getSection: (NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection = { environment in
             // with a fixed item width the groups pack at that width,
@@ -192,7 +207,9 @@ extension CollectionView {
                     heightDimension: .absolute(viewHeight)
                 ),
                 subitem: item,
-                count: itemsPerPage
+                // a group count of 0 is invalid even when
+                // the section has no items to show
+                count: max(1, itemsPerPage)
             )
             regularGroup.interItemSpacing = .fixed(spacing)
             regularGroup.edgeSpacing = .init(leading: .none, top: .none, trailing: .none, bottom: .none)

@@ -35,7 +35,12 @@ extension MangaView {
             didSet { refilterChapters() }
         }
         @Published var chapterSortAscending = false {
-            didSet { refilterChapters() }
+            didSet {
+                if chapterSortAscending != oldValue {
+                    otherDownloadedChapters.reverse()
+                }
+                refilterChapters()
+            }
         }
 
         @Published var chapterFilters: [ChapterFilterOption] = [] {
@@ -290,7 +295,7 @@ extension MangaView.ViewModel {
                         return
                     }
                     self.downloadStatus[download.chapterIdentifier.chapterKey] = .downloading
-                    self.downloadProgress[download.chapterIdentifier.chapterKey] = Float(download.progress) / Float(download.total)
+                    self.downloadProgress[download.chapterIdentifier.chapterKey] = download.total > 0 ? Float(download.progress) / Float(download.total) : 0
                 }
             }
             .store(in: &cancellables)
@@ -406,16 +411,21 @@ extension MangaView.ViewModel {
                 }
             }
 
+            // the view may have been migrated to another manga
+            // while this was loading; don't overwrite it with the old one
+            guard self.manga.identifier == mangaId else { return }
             var newManga = self.manga
             newManga.chapters = chapters
             withAnimation {
                 self.manga = newManga
                 self.chapters = filteredChapters()
+                self.error = nil
             }
         } else if let source {
             // load new data from source
             await source.partialMangaPublisher?.sink { @Sendable newManga in
                 Task { @MainActor in
+                    guard self.manga.identifier == mangaId else { return }
                     withAnimation {
                         self.manga = self.manga.copy(from: newManga)
                         self.chapters = self.filteredChapters()
@@ -428,18 +438,28 @@ extension MangaView.ViewModel {
                     needsDetails: true,
                     needsChapters: true
                 )
+                guard self.manga.identifier == mangaId else {
+                    await source.partialMangaPublisher?.removeSink()
+                    return
+                }
                 withAnimation {
                     manga = newManga
                     chapters = filteredChapters()
+                    error = nil
                 }
                 // write the fresh details back to the stored manga, as
                 // refresh() does; no-op when nothing is stored
                 await CoreDataManager.shared.updateMangaDetails(newManga: newManga)
             } catch {
-                withAnimation {
-                    self.manga.chapters = []
-                    self.chapters = []
-                    self.error = error
+                // keep whatever chapters already arrived (partial
+                // results, or the list the reader came from): a
+                // transient failure must not blank a chapter list
+                // that was on screen. The error view replaces the
+                // list, so only surface it when there is no list.
+                if self.chapters.isEmpty {
+                    withAnimation {
+                        self.error = error
+                    }
                 }
             }
             await source.partialMangaPublisher?.removeSink()
@@ -451,9 +471,10 @@ extension MangaView.ViewModel {
     }
 
     func fetchDownloadedChapters() async {
+        let listedChapterIds = Set((manga.chapters ?? chapters).map { $0.key.directoryName })
         let downloadedChapters = await DownloadManager.shared.getDownloadedChapters(for: manga.identifier)
             .filter { chapter in
-                !(manga.chapters ?? chapters).contains(where: { $0.key.directoryName == chapter.chapterId.directoryName })
+                !listedChapterIds.contains(chapter.chapterId.directoryName)
             }
             .map { $0.toChapter() }
             .sorted { (lhs: AidokuRunner.Chapter, rhs: AidokuRunner.Chapter) in
@@ -479,7 +500,7 @@ extension MangaView.ViewModel {
                 return lhsTitle.localizedStandardCompare(rhsTitle) == .orderedDescending
             }
         withAnimation {
-            otherDownloadedChapters = downloadedChapters
+            otherDownloadedChapters = chapterSortAscending ? downloadedChapters.reversed() : downloadedChapters
         }
     }
 
@@ -610,9 +631,13 @@ extension MangaView.ViewModel {
 
             await loadHistory()
 
+            // migrated to another manga while refreshing: the new
+            // manga's own fetch owns the screen now
+            guard self.manga.identifier == mangaId else { return }
             withAnimation {
                 manga = newManga
                 chapters = filteredChapters()
+                error = nil
             }
 
             // ensure downloaded chapters are in the correct section if they were added/removed from the main list
@@ -621,10 +646,13 @@ extension MangaView.ViewModel {
             // sync history with tracker
             await syncTrackerProgress()
         } catch {
-            withAnimation {
-                self.manga.chapters = []
-                self.chapters = []
-                self.error = error
+            // a failed pull-to-refresh keeps the chapters already
+            // on screen instead of wiping the list; the error view
+            // replaces the list, so only surface it with no list
+            if self.chapters.isEmpty {
+                withAnimation {
+                    self.error = error
+                }
             }
         }
 
@@ -764,7 +792,7 @@ extension MangaView.ViewModel {
         } else if let download = notification.object as? Download {
             chapter = download.chapterIdentifier
         }
-        if let chapter {
+        if let chapter, chapter.mangaIdentifier == manga.identifier {
             downloadProgress.removeValue(forKey: chapter.chapterKey)
             downloadStatus[chapter.chapterKey] = DownloadManager.shared.getDownloadStatus(for: chapter)
             if let chapterIndex = otherDownloadedChapters.firstIndex(where: { $0.key == chapter.chapterKey }) {
@@ -777,7 +805,7 @@ extension MangaView.ViewModel {
 
     private func removeDownloads(_ notification: Notification) {
         if let chapters = notification.object as? [ChapterIdentifier] {
-            for chapter in chapters {
+            for chapter in chapters where chapter.mangaIdentifier == manga.identifier {
                 downloadProgress.removeValue(forKey: chapter.chapterKey)
                 downloadStatus[chapter.chapterKey] = DownloadStatus.none
             }

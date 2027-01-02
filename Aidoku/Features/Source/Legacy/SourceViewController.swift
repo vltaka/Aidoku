@@ -263,7 +263,7 @@ class SourceViewController: OldMangaCollectionViewController {
     }
 
     @objc func openInfoPage() {
-        let infoController = UINavigationController(rootViewController: SourceInfoViewController(source: source))
+        let infoController = NavigationController(rootViewController: SourceInfoViewController(source: source))
         present(infoController, animated: true)
     }
 
@@ -359,7 +359,7 @@ extension SourceViewController {
                             let entry = mangaInfo.toManga().toNew()
                             Task {
                                 if await MangaManager.shouldAskForCategories() { // open category select view
-                                    let viewController = UINavigationController(rootViewController: CategorySelectViewController(manga: entry))
+                                    let viewController = NavigationController(rootViewController: CategorySelectViewController(manga: entry))
                                     self.present(viewController, animated: true)
                                 } else {
                                     await MangaManager.shared.addToLibrary(

@@ -480,6 +480,8 @@ extension ReaderTextViewController {
         self.chapter = chapter
 
         await viewModel.loadPages(chapter: chapter)
+        // a newer chapter switch happened while loading
+        guard self.chapter == chapter else { return }
         delegate?.setPages(viewModel.pages)
 
         await MainActor.run {
@@ -565,8 +567,7 @@ extension ReaderTextViewController {
 
         Task {
             // Preload the next chapter's pages
-            await viewModel.preload(chapter: nextCh)
-            let newPages = viewModel.preloadedPages
+            let newPages = await viewModel.preload(chapter: nextCh)
             guard !newPages.isEmpty else {
                 loadingNext = false
                 return
@@ -641,8 +642,7 @@ extension ReaderTextViewController {
         loadingPrevious = true
 
         Task {
-            await viewModel.preload(chapter: prevCh)
-            let newPages = viewModel.preloadedPages
+            let newPages = await viewModel.preload(chapter: prevCh)
             guard !newPages.isEmpty else {
                 loadingPrevious = false
                 return

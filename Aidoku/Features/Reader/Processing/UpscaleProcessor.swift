@@ -11,7 +11,12 @@ import Vision
 
 struct UpscaleProcessor: ImageProcessing {
     var identifier: String {
-        "com.github.Aidoku/Aidoku/upscale"
+        // the model and height cap are part of the output, so they
+        // belong in the cache key: switching models used to keep
+        // serving the previous model's cached pages
+        let model = ModelManager.shared.getEnabledModelFileName() ?? "none"
+        let maxHeight = UserDefaults.standard.integer(forKey: "Reader.upscaleMaxHeight")
+        return "com.github.Aidoku/Aidoku/upscale?model=\(model)&maxHeight=\(maxHeight)"
     }
 
     func process(_ image: PlatformImage) -> PlatformImage? {

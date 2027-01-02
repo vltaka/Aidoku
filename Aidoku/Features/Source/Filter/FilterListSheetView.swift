@@ -429,30 +429,40 @@ private struct FilterListView: View {
 
                 VStack(spacing: 0) {
                     ForEach(savedSearches, id: \.name) { savedSearch in
-                        Button {
-                            newSearch = savedSearch.search
-                            enabledFilters = savedSearch.filters
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Text(savedSearch.name)
-                                    .lineLimit(1)
-                                Spacer()
-                                Button {
-                                    if let index = savedSearches.firstIndex(where: { $0.name == savedSearch.name }) {
-                                        withAnimation {
-                                            _ = savedSearches.remove(at: index)
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
+                        // sibling buttons, not nested: a button
+                        // inside a button's label can fire the
+                        // outer action too, so deleting a saved
+                        // search could also apply and dismiss
+                        HStack(spacing: 0) {
+                            Button {
+                                newSearch = savedSearch.search
+                                enabledFilters = savedSearch.filters
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(savedSearch.name)
+                                        .lineLimit(1)
+                                    Spacer()
                                 }
+                                .contentShape(Rectangle())
+                                .padding(.vertical, 8)
                             }
-                            .contentShape(Rectangle())
-                            .padding(.vertical, 8)
-                            .padding(.horizontal)
+                            .buttonStyle(SelectHighlightButtonStyle())
+
+                            Button {
+                                if let index = savedSearches.firstIndex(where: { $0.name == savedSearch.name }) {
+                                    withAnimation {
+                                        _ = savedSearches.remove(at: index)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .padding(.vertical, 8)
+                                    .padding(.leading, 12)
+                                    .contentShape(Rectangle())
+                            }
                         }
-                        .buttonStyle(SelectHighlightButtonStyle())
+                        .padding(.horizontal)
                     }
                 }
             }
@@ -609,17 +619,26 @@ extension FilterListView {
             else { continue }
             let index = selectedIndexes[id] ?? defaultValue?.index
             let ascending = ascending[id]
-            let isDefault = index == defaultValue?.index && ascending == defaultValue?.ascending
+            // a missing default means index 0 / descending,
+            // matching FilterHeaderView; comparing against
+            // nil made that selection a permanent "active"
+            // entry there
+            let isDefault = (index ?? 0) == (defaultValue?.index ?? 0)
+                && (ascending ?? defaultValue?.ascending ?? false)
+                    == (defaultValue?.ascending ?? false)
             if let filterIndex = enabledFilters.firstIndex(where: { $0.id == id }) {
                 if isDefault {
                     enabledFilters.remove(at: filterIndex)
-                } else if case .sort(let value) = enabledFilters[filterIndex] {
-                    let newValue = SortFilterValue(
-                        id: value.id,
-                        index: index ?? Int(value.index),
-                        ascending: ascending ?? value.ascending
-                    )
-                    enabledFilters[filterIndex] = .sort(newValue)
+                } else {
+                    // replace whatever entry is there, even a
+                    // type-mismatched ghost from an older
+                    // source version (the other updaters do);
+                    // keeping it silently dropped the choice
+                    enabledFilters[filterIndex] = .sort(.init(
+                        id: id,
+                        index: index ?? defaultValue?.index ?? 0,
+                        ascending: ascending ?? defaultValue?.ascending ?? false
+                    ))
                 }
             } else if !isDefault {
                 enabledFilters.append(.sort(.init(id: id, index: index ?? 0, ascending: ascending ?? false)))
@@ -635,7 +654,11 @@ extension FilterListView {
                 case .text = filter.value
             else { continue }
 
-            let value = text[id] ?? ""
+            // whitespace-only is no filter, and the applied
+            // value is trimmed (the field's own text is not,
+            // so typing a space between words still works)
+            let value = (text[id] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
 
             if let filterIndex = enabledFilters.firstIndex(where: { $0.id == id }) {
                 if value.isEmpty {

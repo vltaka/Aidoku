@@ -40,6 +40,22 @@ struct SourceImageView: View {
     // it — the cover stayed wrong until the view was thrown away.
     @State private var pinnedImage: UIImage?
     @State private var pinnedImageUrl: String?
+    // the downsample width the pin was decoded for; a pin decoded
+    // for a smaller slot must not satisfy a larger one, or growing
+    // the grid keeps showing the small decode stretched
+    @State private var pinnedImageWidth: CGFloat?
+    // bumped whenever the url changes, so a completion belonging to
+    // the previous cover can tell it is stale. The closures below
+    // capture the view value from their render pass, whose imageUrl
+    // is the old one, while @State storage is shared with the
+    // current cover — without this, a late failure for the old
+    // cover evicted the new cover's shared request, burned its one
+    // retry, and could wipe its request out of state
+    @State private var loadGeneration = 0
+    // the url a request build is already in flight for, so the
+    // onAppear and onChange hops don't both queue a build behind
+    // the source's serial work for the same cover
+    @State private var buildingRequestUrl: String?
     // a failed load gets exactly one retry with a freshly built
     // request (see the failure branch in the lazy image below);
     // reset whenever the url changes
@@ -69,10 +85,12 @@ struct SourceImageView: View {
                 // which is exactly how covers ended up wrong in the
                 // paged home lists, whose hosting cells reuse views
                 // while they sit on the pinned branch.
+                loadGeneration += 1
                 imageRequest = nil
                 imageRequestUrl = nil
                 pinnedImage = nil
                 pinnedImageUrl = nil
+                pinnedImageWidth = nil
                 retriedAfterFailure = false
                 Task {
                     await loadImageRequest(url: newValue)
@@ -88,7 +106,9 @@ struct SourceImageView: View {
         // only counts while it still belongs to the current url — a pin
         // from a previous manga falls through to the lazy image, which
         // then loads the cover this view is actually for.
-        if let pinnedImage, pinnedImageUrl == imageUrl {
+        if let pinnedImage, pinnedImageUrl == imageUrl,
+           pinnedImageWidth == nil || downsampleWidth == nil
+               || (pinnedImageWidth ?? 0) >= (downsampleWidth ?? 0) {
             Image(uiImage: pinnedImage)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
@@ -121,7 +141,8 @@ struct SourceImageView: View {
     }
 
     private var lazyImage: some View {
-        LazyImage(
+        let generation = loadGeneration
+        return LazyImage(
             request: effectiveRequest,
             transaction: .init(animation: .default)
         ) { state in
@@ -148,6 +169,7 @@ struct SourceImageView: View {
         }
         .processors(processors)
         .onCompletion { result in
+            guard generation == loadGeneration else { return }
             if case let .failure(error) = result {
                 // a cancelled load (this view was reused for another
                 // cover mid-flight) is not a failure of the cover it
@@ -184,13 +206,20 @@ struct SourceImageView: View {
                 let currentRequestUrl = effectiveRequest?.urlRequest?.url,
                 response.request.urlRequest?.url == currentRequestUrl
             else { return }
-            pinnedImage = response.image
-            pinnedImageUrl = imageUrl
-            CoverImageMemoryCache.shared.store(
-                response.image,
-                for: imageUrl,
-                downsampleWidth: downsampleWidth
-            )
+            // a gif cover must not be pinned or memory-cached as a
+            // still: the pinned/cached branch replaces the lazy
+            // image entirely, so the animation would never play
+            // again in this view (or any view hitting the cache)
+            if response.container.type != .gif {
+                pinnedImage = response.image
+                pinnedImageUrl = imageUrl
+                pinnedImageWidth = downsampleWidth
+                CoverImageMemoryCache.shared.store(
+                    response.image,
+                    for: imageUrl,
+                    downsampleWidth: downsampleWidth
+                )
+            }
             CoverAspectCache.shared.record(url: imageUrl, size: response.image.size)
         }
         .onAppear {
@@ -225,21 +254,43 @@ struct SourceImageView: View {
         imageRequest = nil
         imageRequestUrl = nil
         Task {
-            await loadImageRequest(url: imageUrl)
+            await loadImageRequest(url: imageUrl, forceRebuild: true)
         }
     }
 
-    func loadImageRequest(url: String) async {
+    func loadImageRequest(url: String, forceRebuild: Bool = false) async {
+        guard !url.isEmpty else { return }
+        guard buildingRequestUrl != url else { return }
+        // a request another view already built for this cover is
+        // just as good; rebuilding queues behind the source's
+        // serial work and delays every other cover behind it
+        if !forceRebuild,
+           let shared = CoverRequestCache.shared.request(sourceKey: source?.key, url: url) {
+            guard imageUrl == url else { return }
+            imageRequest = shared
+            imageRequestUrl = url
+            return
+        }
+        buildingRequestUrl = url
+        defer {
+            if buildingRequestUrl == url {
+                buildingRequestUrl = nil
+            }
+        }
         let urlObject = URL(string: url)
         if let fileUrl = urlObject?.toAidokuFileUrl() {
             let request = ImageRequest(url: fileUrl)
+            CoverRequestCache.shared.store(request, sourceKey: source?.key, url: url)
+            guard imageUrl == url else { return }
             imageRequest = request
             imageRequestUrl = url
-            CoverRequestCache.shared.store(request, sourceKey: source?.key, url: url)
             return
         }
         guard let source, let urlObject, !urlObject.isFileURL else {
-            imageRequest = ImageRequest(url: urlObject)
+            let request = ImageRequest(url: urlObject)
+            CoverRequestCache.shared.store(request, sourceKey: source?.key, url: url)
+            guard imageUrl == url else { return }
+            imageRequest = request
             imageRequestUrl = url
             return
         }

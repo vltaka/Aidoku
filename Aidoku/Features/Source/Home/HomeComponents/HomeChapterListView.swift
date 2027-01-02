@@ -132,10 +132,18 @@ struct HomeChapterListView: View {
                 }
                 .onChange(of: entries) { _ in
                     Task {
-                        if !loadedBookmarks {
-                            await loadBookmarked()
-                        }
+                        await loadBookmarked()
                     }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier,
+                          id.sourceKey == source.key else { return }
+                    bookmarkedItems.insert(id.mangaKey)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+                    guard let id = notification.object as? MangaIdentifier,
+                          id.sourceKey == source.key else { return }
+                    bookmarkedItems.remove(id.mangaKey)
                 }
             }
         }
@@ -209,7 +217,8 @@ struct HomeChapterListView: View {
 
     func loadBookmarked() async {
         guard !entries.isEmpty else { return }
-        bookmarkedItems = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let snapshot = entries
+        let loaded = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries where CoreDataManager.shared.hasLibraryManga(
                 mangaId: entry.manga.identifier,
@@ -219,6 +228,8 @@ struct HomeChapterListView: View {
             }
             return keys
         }
+        guard entries == snapshot else { return }
+        bookmarkedItems = loaded
         loadedBookmarks = true
     }
 

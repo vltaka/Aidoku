@@ -125,6 +125,18 @@ struct SourceHomeContentView: View {
 
     @State private var loadTask: Task<(), Never>?
     @State private var loadListingTask: Task<(), Never>?
+    // bumped by every initial listing load: a load-more that
+    // started before a reload/refresh of the same listing
+    // (same listing, same filters, so the identity checks
+    // below cannot tell it apart) must not append its old
+    // page onto the refreshed entries or advance the new
+    // load's page counter past a page never fetched
+    @State private var listingLoadGeneration = 0
+    // same idea for home loads racing each other (pull-to-
+    // refresh vs a refresh-content reload vs a switch back
+    // home): only the newest load may land its home, its
+    // partials, or its error
+    @State private var homeLoadGeneration = 0
 
     enum ListingLoadState {
         case loading
@@ -291,6 +303,13 @@ struct SourceHomeContentView: View {
                                 )
                             } else {
                                 loading = false
+                                // the home may have been refreshed
+                                // in the background while a listing
+                                // was showing (its carousel redraw
+                                // is deferred to here, so it never
+                                // competes with the listing's pool
+                                // walk for the source queue)
+                                updateCarousel()
                                 // resume the detail backfill
                                 // cancelled when leaving home;
                                 // already-detailed items are
@@ -304,6 +323,10 @@ struct SourceHomeContentView: View {
                 }
             }
             .onChange(of: listings) { value in
+                // listings landing before the initial load runs
+                // are picked up by that load; reloading here too
+                // would race two loads of the same page
+                guard hasLoaded else { return }
                 // reset listing selection to the first if the selected one disappears
                 let maxListings = value.count - (source.features.providesHome ? 0 : 1)
                 if listingSelection > maxListings {
@@ -314,6 +337,20 @@ struct SourceHomeContentView: View {
                         await reload()
                     }
                 }
+            }
+            // bookmark ribbons follow library changes made
+            // elsewhere (detail page, library tab): the grid's
+            // set was only ever unioned into on page loads, so
+            // a removal elsewhere left the ribbon up here
+            .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+                guard let id = notification.object as? MangaIdentifier,
+                      id.sourceKey == source.key else { return }
+                bookmarkedItems.insert(id.mangaKey)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+                guard let id = notification.object as? MangaIdentifier,
+                      id.sourceKey == source.key else { return }
+                bookmarkedItems.remove(id.mangaKey)
             }
             .onReceive(NotificationCenter.default.publisher(for: .init("refresh-content"))) { _ in
                 loadTask?.cancel()
@@ -445,22 +482,30 @@ struct SourceHomeContentView: View {
                                 entries: entries,
                                 containerWidth: containerWidth,
                                 bookmarkedItems: $bookmarkedItems,
-                                loadMore: {
-                                    if hasMore && listingLoadState != .loading {
+                                // nil at the end of the listing:
+                                // a closure that just returns
+                                // would leave the grid's bottom
+                                // spacer re-triggering it every
+                                // 1.5s for as long as it is on
+                                // screen
+                                loadMore: hasMore ? {
+                                    if listingLoadState != .loading {
                                         await loadEntries()
                                     }
-                                }
+                                } : nil
                             )
                             .id(listingSelection) // Force recreation on listing change
                         case .list:
                             HomeListView(
                                 source: source,
-                                component: .init(title: nil, value: .mangaList(entries: entries.map { $0.intoLink() }))
-                            ) {
-                                if hasMore && listingLoadState != .loading {
-                                    await loadEntries()
-                                }
-                            }
+                                component: .init(title: nil, value: .mangaList(entries: entries.map { $0.intoLink() })),
+                                // nil at the end, like the grid
+                                loadMore: hasMore ? {
+                                    if listingLoadState != .loading {
+                                        await loadEntries()
+                                    }
+                                } : nil
+                            )
                             .id(listingSelection) // Force recreation on listing change
                             .padding(.bottom)
                     }
@@ -600,7 +645,10 @@ extension SourceHomeContentView {
             }
             guard !Task.isCancelled else { return }
         }
-        homeFullyLoaded = false
+        // homeFullyLoaded is reset by loadHome itself: a
+        // listing reload must not mark the cached home
+        // partial, or returning home shows placeholder
+        // shimmer for its empty sections indefinitely
         if source.features.providesHome && listingSelection == 0 {
             await loadHome()
             // if the pool didn't change, updateCarousel didn't
@@ -617,8 +665,14 @@ extension SourceHomeContentView {
     }
 
     func loadHome() async {
+        homeLoadGeneration += 1
+        let generation = homeLoadGeneration
+        homeFullyLoaded = false
         await source.partialHomePublisher?.sink { @Sendable partialHome in
             Task { @MainActor in
+                // a superseded load's partial must not land
+                // over the newer load's home
+                guard generation == self.homeLoadGeneration else { return }
                 withAnimation {
                     self.home = partialHome
                     if headerListingSelection == 0 {
@@ -628,41 +682,68 @@ extension SourceHomeContentView {
                 // feed the carousel from the partial home too; it
                 // shouldn't sit empty until the full home lands
                 // (the fingerprint keeps it stable if the pool
-                // doesn't change when the full home arrives)
+                // doesn't change when the full home arrives).
+                // updateCarousel itself defers while a listing
+                // is showing, so this never competes with the
+                // listing's pool walk for the source queue
                 self.updateCarousel()
             }
         }
         do {
             let home = try await source.getHome()
-            withAnimation {
-                self.home = home
-            }
-            updateCarousel()
-
-            // update stored component types for skeleton loading
-            let storedComponentsKey = "\(source.key).homeComponents"
-            let storedComponents = UserDefaults.standard.array(forKey: storedComponentsKey)
-            let componentCount = storedComponents.flatMap { $0.count / 2 } ?? 0
-            if componentCount != home.components.count {
-                let result = home.components.flatMap {
-                    switch $0.value {
-                        case let .mangaList(_, pageSize, entries, _):
-                            return [3, min(pageSize ?? .max, entries.count)]
-                        case let .mangaChapterList(pageSize, entries, _):
-                            return [4, min(pageSize ?? .max, entries.count)]
-                        default:
-                            return [$0.value.intValue, 0]
-                    }
+            // a cancelled or superseded load landing late
+            // (the source queue does not always honour
+            // cancellation) must not overwrite the current
+            // page's home or restart its carousel work
+            if !Task.isCancelled, generation == homeLoadGeneration {
+                withAnimation {
+                    self.home = home
                 }
-                UserDefaults.standard.set(result, forKey: storedComponentsKey)
+                updateCarousel()
+
+                // update stored component types for skeleton loading
+                let storedComponentsKey = "\(source.key).homeComponents"
+                let storedComponents = UserDefaults.standard.array(forKey: storedComponentsKey)
+                let componentCount = storedComponents.flatMap { $0.count / 2 } ?? 0
+                if componentCount != home.components.count {
+                    let result = home.components.flatMap {
+                        switch $0.value {
+                            case let .mangaList(_, pageSize, entries, _):
+                                return [3, min(pageSize ?? .max, entries.count)]
+                            case let .mangaChapterList(pageSize, entries, _):
+                                return [4, min(pageSize ?? .max, entries.count)]
+                            default:
+                                return [$0.value.intValue, 0]
+                        }
+                    }
+                    UserDefaults.standard.set(result, forKey: storedComponentsKey)
+                }
             }
         } catch {
-            self.home = nil
-            withAnimation {
-                self.error = error
+            // cancellation is not an error page: switching to
+            // a listing mid-home-load used to land a
+            // CancellationError over the listing (and wipe
+            // the cached home) when the fetch honoured it
+            if !Task.isCancelled, generation == homeLoadGeneration {
+                self.home = nil
+                withAnimation {
+                    self.error = error
+                }
             }
         }
-        await source.partialHomePublisher?.removeSink()
+        // only the current load removes the sink: a stale
+        // load finishing must not detach the newer load's
+        if generation == homeLoadGeneration {
+            await source.partialHomePublisher?.removeSink()
+        }
+        guard generation == homeLoadGeneration else { return }
+        if Task.isCancelled {
+            // whatever partial home is cached is what
+            // returning home will show; don't leave it
+            // marked partial (placeholder shimmer) forever
+            homeFullyLoaded = home != nil
+            return
+        }
 
         withAnimation {
             if headerListingSelection == 0 {
@@ -686,6 +767,12 @@ extension SourceHomeContentView {
     }
 
     func loadEntries(initial: Bool = false) async {
+        if initial {
+            // invalidate any load-more still in flight from
+            // before this (re)load, even of the same listing
+            listingLoadGeneration += 1
+        }
+        let generation = listingLoadGeneration
         // restored if a load-more fails, so it stays retryable
         let previousHasMore = hasMore
         guard let listing = currentListing
@@ -708,7 +795,8 @@ extension SourceHomeContentView {
         // its pool walk from the old listing's pages
         let loadFilters = listingFilters
         func isCurrentLoad() -> Bool {
-            currentListing?.id == listing.id
+            generation == listingLoadGeneration
+                && currentListing?.id == listing.id
                 && listingFilters == loadFilters
         }
         do {
@@ -717,7 +805,7 @@ extension SourceHomeContentView {
             // Try to get Home-like layout first. With listing
             // filters applied there is no Home-like layout to
             // filter, so go straight to the filtered grid
-            if initial && listingFilters.isEmpty {
+            if initial && effectiveListingFilters.isEmpty {
                 if let home = try await source.getListingHome(listing: listing) {
                     guard !Task.isCancelled, isCurrentLoad() else { return }
                     // Source provides custom Home-like layout for this
@@ -787,11 +875,10 @@ extension SourceHomeContentView {
                 }
                 return keys
             }
-            bookmarkedItems.formUnion(bookmarkedKeys)
-
             // hide loading view (only ever shown when there was no
             // previous content to keep on screen)
             guard !Task.isCancelled, isCurrentLoad() else { return }
+            bookmarkedItems.formUnion(bookmarkedKeys)
 
             loading = false
 
@@ -800,15 +887,30 @@ extension SourceHomeContentView {
                 // short fade. The selection already flipped when the
                 // switch started, so what appears is only ever the new
                 // listing's own content.
+                // de-duplicated by key: a source page that
+                // repeats a manga would otherwise give the
+                // grid two rows with one identity
+                var seen: Set<String> = []
+                let deduped = result.entries.filter {
+                    seen.insert($0.key).inserted
+                }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     listingHome = nil
-                    entries = result.entries
+                    entries = deduped
                 }
                 startListingCarouselPool(listing: listing)
             } else {
-                // append to existing entries
+                // append only what is not already on screen:
+                // pages overlap when new entries push the
+                // listing down between fetches, and the
+                // repeated tail used to show twice (with a
+                // duplicate grid identity)
+                var seen = Set(entries.map { $0.key })
+                let appended = result.entries.filter {
+                    seen.insert($0.key).inserted
+                }
                 withAnimation(.easeIn(duration: 0.2)) {
-                    entries += result.entries
+                    entries += appended
                 }
             }
         } catch {
@@ -945,8 +1047,13 @@ extension SourceHomeContentView {
     /// (pull-to-refresh).
     func updateCarousel(force: Bool = false) {
         // the home carousel only; listings have their own
-        // (startListingCarouselPool) and must not redraw this
-        guard showsCarousel, source.features.providesHome else { return }
+        // (startListingCarouselPool) and must not redraw this.
+        // While a listing is showing the redraw (and its
+        // detail backfill) is deferred to the switch back
+        // home, so it never occupies the source queue ahead
+        // of the listing's own pool walk / grid pages
+        guard showsCarousel, source.features.providesHome,
+              listingSelection == 0 else { return }
         // only manga with a loadable cover enter the pool, on
         // every path (home sections and listing entries alike),
         // de-duplicated by key
@@ -1001,6 +1108,9 @@ extension SourceHomeContentView {
     /// (source switch, pull-to-refresh) cancels the old fetch,
     /// and results only land if the pool is still current.
     private func backfillCarouselDetails(fingerprint: Int) {
+        // home carousel only, and only while home is showing
+        // (see updateCarousel); returning home resumes it
+        guard listingSelection == 0 else { return }
         // only what's still missing: resuming after a cancel
         // (switch away and back, disappear and return) must
         // not refetch details that already landed, and a
@@ -1009,8 +1119,13 @@ extension SourceHomeContentView {
             !carouselDetailedKeys.contains($0.key)
         }
         guard !items.isEmpty else { return }
-        if carouselDetailInFlightFingerprint == fingerprint,
-           Set(items.map { $0.key }).isSubset(of: carouselDetailInFlightKeys) {
+        if carouselDetailInFlightFingerprint == fingerprint {
+            // a fetch for this draw is already running: a
+            // cover-failure swap landing meanwhile must not
+            // cancel it and refetch every undetailed item
+            // (duplicate calls on the source queue). The
+            // running fetch chains into a follow-up for
+            // whatever is still missing when it finishes
             return
         }
         carouselDetailTask?.cancel()
@@ -1068,6 +1183,16 @@ extension SourceHomeContentView {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     carouselItems[index] = merged
                 }
+            }
+            // pick up anything swapped in while this fetch
+            // ran (see the in-flight guard above)
+            if carouselDetailGeneration == generation,
+               carouselItems.contains(where: {
+                   !carouselDetailedKeys.contains($0.key)
+               }) {
+                carouselDetailInFlightKeys = []
+                carouselDetailInFlightFingerprint = nil
+                backfillCarouselDetails(fingerprint: fingerprint)
             }
         }
     }
@@ -1147,6 +1272,38 @@ extension SourceHomeContentView {
 
     // MARK: Listing filters + listing carousel (glak)
 
+    /// Ranking listings （日排行/周排行/月排行/排行榜…) are
+    /// already ordered by the source; the search filters
+    /// (sort above all) do not take effect on them — wnacg
+    /// keeps its ranking interface and ignores the sort.
+    /// Showing buttons that change nothing is worse than
+    /// showing none (glak), so the browse top bar hides the
+    /// filter buttons on these listings and the request
+    /// below never carries a selection made elsewhere into
+    /// them. The selection itself is kept, so returning to
+    /// a category restores it. Name/id based: the protocol
+    /// has no "filters don't apply here" flag to read
+    static func isRankingListing(_ listing: AidokuRunner.Listing) -> Bool {
+        let name = listing.name
+        if name.contains("排行") || name.contains("榜单")
+            || name.contains("ランキング") {
+            return true
+        }
+        let loweredName = name.lowercased()
+        let loweredId = listing.id.lowercased()
+        return loweredName.contains("ranking")
+            || loweredId.contains("ranking")
+    }
+
+    /// Filters as they apply to the current listing: none
+    /// on a ranking listing (see isRankingListing)
+    private var effectiveListingFilters: [FilterValue] {
+        if let listing = currentListing, Self.isRankingListing(listing) {
+            return []
+        }
+        return listingFilters
+    }
+
     /// One page of the current listing, filters applied.
     ///
     /// The source protocol has no listing+filters call:
@@ -1178,7 +1335,11 @@ extension SourceHomeContentView {
         listing: AidokuRunner.Listing,
         page: Int
     ) async throws -> AidokuRunner.MangaPageResult {
-        guard !listingFilters.isEmpty else {
+        // ranking listings never carry filters, even a
+        // selection kept from another listing
+        guard !listingFilters.isEmpty,
+              !Self.isRankingListing(listing)
+        else {
             return try await source.getMangaList(listing: listing, page: page)
         }
         // the marker is the authoritative scope (source
@@ -1309,7 +1470,7 @@ extension SourceHomeContentView {
 
     private func listingCarouselPoolKey() -> String {
         let listingId = currentListing?.id ?? ""
-        let filters = listingFilters
+        let filters = effectiveListingFilters
             .map { "\($0.id)=\($0)" }
             .joined(separator: "&")
         return "\(source.key)|\(listingId)|\(filters)"
@@ -1623,7 +1784,14 @@ extension SourceHomeContentView {
         // failed short of 100) must not flash a provisional
         // carousel before the refetch replaces it
         guard listingCarouselPoolComplete,
-              !listingCarouselPool.isEmpty else { return }
+              !listingCarouselPool.isEmpty,
+              // a pull-to-refresh on the home page bumps the
+              // seed that reaches here: redrawing the listing
+              // carousel (and restarting its detail backfill)
+              // behind the home page only competes with the
+              // home load for the source queue
+              !source.features.providesHome || listingSelection != 0
+        else { return }
         listingCarouselFailedCoverKeys = []
         listingCarouselDetailedKeys = []
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1663,9 +1831,10 @@ extension SourceHomeContentView {
             !listingCarouselDetailedKeys.contains($0.key)
         }
         guard !items.isEmpty else { return }
-        if listingCarouselDetailInFlightKey == key,
-           Set(items.map { $0.key })
-            .isSubset(of: listingCarouselDetailInFlightKeys) {
+        if listingCarouselDetailInFlightKey == key {
+            // same as the home backfill: never cancel and
+            // refetch for a swap-in; the running fetch
+            // chains into a follow-up when it finishes
             return
         }
         listingCarouselDetailTask?.cancel()
@@ -1705,6 +1874,14 @@ extension SourceHomeContentView {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     listingCarouselItems[index] = merged
                 }
+            }
+            if listingCarouselDetailGeneration == generation,
+               listingCarouselItems.contains(where: {
+                   !listingCarouselDetailedKeys.contains($0.key)
+               }) {
+                listingCarouselDetailInFlightKeys = []
+                listingCarouselDetailInFlightKey = nil
+                backfillListingCarouselDetails(key: key)
             }
         }
     }

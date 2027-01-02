@@ -148,6 +148,7 @@ struct MangaDetailsHeaderView: View {
                             coverImage: displayedCover,
                             width: coverWidth,
                             height: coverWidth * 3/2,
+                            downsampleWidth: coverWidth,
                             onLoadFailure: { failedUrl in
                                 if failedUrl == displayedCover,
                                    let fallbackCover,

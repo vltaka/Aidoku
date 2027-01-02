@@ -119,6 +119,11 @@ class NewSourceViewController: UIViewController {
             saveEnabledFilters()
         }
     }
+    // filter definition failed to load with nothing cached:
+    // the header's error label needs its reserved width in
+    // the navigation bar instead of the 0 a nil definition
+    // would size it to
+    private var filterLoadFailed = false
     private var filtersEmpty: Bool = false {
         didSet {
             updateFilterBarVisibility()
@@ -187,7 +192,12 @@ class NewSourceViewController: UIViewController {
             filters: filtersBinding,
             search: searchBinding,
             enabledFilters: enabledFiltersBinding,
-            filtersEmpty: filtersEmptyBinding
+            filtersEmpty: filtersEmptyBinding,
+            onLoadError: { [weak self] failed in
+                guard let self, filterLoadFailed != failed else { return }
+                filterLoadFailed = failed
+                updateHostingControllers()
+            }
         ) { [weak self] in
             guard let self else { return }
             self.present(
@@ -722,9 +732,9 @@ extension NewSourceViewController {
         searchFilterController.rootView = searchFilterHeaderView
         listingHeaderController.rootView = listingsHeaderView
         mainHostingController.rootView = mainView
-        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
-            filterCount: filters?.count ?? 0
-        )
+        filterBarWidthConstraint?.constant = filterLoadFailed && filters == nil
+            ? SearchFilterHeaderView.errorWidth
+            : FilterHeaderView.barWidth(filters: filters)
         searchFilterController.view.invalidateIntrinsicContentSize()
         updateFilterBarVisibility()
     }
@@ -890,6 +900,31 @@ extension NewSourceViewController {
         baseRightBarButtonItems = rightBarButtonItems
         navigationItem.rightBarButtonItems = rightBarButtonItems
         updateFilterBarVisibility()
+    }
+
+    // browse-home in-place source update: the container
+    // captures the page's scroll offset before rebuilding
+    // it from the new source version and hands it back
+    var browseScrollOffset: CGPoint? {
+        guard isViewLoaded else { return nil }
+        return findScrollView(in: view)?.contentOffset
+    }
+
+    func restoreBrowseScrollOffset(_ offset: CGPoint) {
+        guard offset.y > 0 else { return }
+        // content loads asynchronously and grows in steps;
+        // reapply until the scroll view is tall enough to
+        // hold the offset, then stop
+        for delay in [0.3, 0.8, 1.5, 2.5, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, isViewLoaded,
+                      let scrollView = findScrollView(in: view),
+                      scrollView.contentSize.height
+                        >= offset.y + scrollView.bounds.height
+                else { return }
+                scrollView.setContentOffset(offset, animated: false)
+            }
+        }
     }
 
     // find a uiscrollview in a view hierarchy

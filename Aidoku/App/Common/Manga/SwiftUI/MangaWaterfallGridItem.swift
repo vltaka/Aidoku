@@ -10,6 +10,7 @@
 //
 
 import AidokuRunner
+import Foundation
 import SwiftUI
 
 /// Shared metrics for waterfall items with text below the cover. Every
@@ -34,6 +35,7 @@ enum WaterfallItemMetrics {
     // does the same); bounded so a long session can't grow these forever
     private static var titleLineCache: [String: Int] = [:]
     private static var tagRowsCache: [String: [[String]]] = [:]
+    private static let cacheLock = NSLock()
 
     // the source listing grid can scale its text with a user setting;
     // every other surface calls with the default scale of 1 and gets
@@ -50,7 +52,10 @@ enum WaterfallItemMetrics {
         guard width > 0 else { return 1 }
         guard !title.isEmpty else { return 0 }
         let cacheKey = "\(width)|\(scale)|\(title)"
-        if let cached = titleLineCache[cacheKey] { return cached }
+        cacheLock.lock()
+        let cached = titleLineCache[cacheKey]
+        cacheLock.unlock()
+        if let cached { return cached }
         let font = scaledTitleFont(scale: scale)
         let rect = (title as NSString).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
@@ -60,8 +65,10 @@ enum WaterfallItemMetrics {
         )
         let lines = Int(ceil(rect.height / font.lineHeight))
         let result = min(max(lines, 1), titleMaxLines)
+        cacheLock.lock()
         if titleLineCache.count > 4096 { titleLineCache.removeAll() }
         titleLineCache[cacheKey] = result
+        cacheLock.unlock()
         return result
     }
 
@@ -69,10 +76,15 @@ enum WaterfallItemMetrics {
     static func tagRows(tags: [String], width: CGFloat, scale: CGFloat = 1) -> [[String]] {
         guard !tags.isEmpty, width > 0 else { return [] }
         let cacheKey = "\(width)|\(scale)|\(tags.joined(separator: "\u{1}"))"
-        if let cached = tagRowsCache[cacheKey] { return cached }
+        cacheLock.lock()
+        let cached = tagRowsCache[cacheKey]
+        cacheLock.unlock()
+        if let cached { return cached }
         let result = packTagRows(tags: tags, width: width, scale: scale)
+        cacheLock.lock()
         if tagRowsCache.count > 4096 { tagRowsCache.removeAll() }
         tagRowsCache[cacheKey] = result
+        cacheLock.unlock()
         return result
     }
 

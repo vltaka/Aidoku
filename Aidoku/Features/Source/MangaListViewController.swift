@@ -35,6 +35,9 @@ class MangaListViewController: MangaCollectionViewController {
         }
     }
     private var filtersEmpty = false
+    // definition load failed with nothing cached: reserve
+    // the error label's width (see refreshFilterHeader)
+    private var filterLoadFailed = false
     private var filterHeaderController: UIHostingController<AnyView>?
     private var filterBarItem: UIBarButtonItem?
     private var filterBarWidthConstraint: NSLayoutConstraint?
@@ -350,7 +353,12 @@ class MangaListViewController: MangaCollectionViewController {
                 filters: filtersBinding,
                 search: .constant(""),
                 enabledFilters: enabledFiltersBinding,
-                filtersEmpty: filtersEmptyBinding
+                filtersEmpty: filtersEmptyBinding,
+                onLoadError: { [weak self] failed in
+                    guard let self, filterLoadFailed != failed else { return }
+                    filterLoadFailed = failed
+                    refreshFilterHeader()
+                }
             )
         )
     }
@@ -369,9 +377,9 @@ class MangaListViewController: MangaCollectionViewController {
         // zero while the filters are still loading (or failed,
         // or the source simply has none), so no empty gap sits
         // in the navigation bar then
-        filterBarWidthConstraint?.constant = FilterHeaderView.barWidth(
-            filterCount: filterDefinitions?.count ?? 0
-        )
+        filterBarWidthConstraint?.constant = filterLoadFailed && filterDefinitions == nil
+            ? SearchFilterHeaderView.errorWidth
+            : FilterHeaderView.barWidth(filters: filterDefinitions)
         filterHeaderController.view.invalidateIntrinsicContentSize()
     }
 
@@ -387,6 +395,9 @@ class MangaListViewController: MangaCollectionViewController {
         errorView.hide()
         setLoadMoreBarVisible(false)
         entries = []
+        // bookmarks belong to the cleared entries; keeping
+        // them resurrects ones removed from the library
+        bookmarkedItems = []
         hashValues = []
         nextPage = 1
         hasMore = true

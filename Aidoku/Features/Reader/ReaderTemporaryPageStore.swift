@@ -6,6 +6,7 @@
 //
 
 import AidokuRunner
+import CryptoKit
 import Foundation
 import ZIPFoundation
 
@@ -37,7 +38,14 @@ actor ReaderTemporaryPageStore {
         }
 
         let fileExtension = "png"
-        let filename = "\(chapterKey.hashValue)-\(pageIndex).\(fileExtension)"
+        // a stable digest of the chapter key, not hashValue: that
+        // is reseeded per launch and two chapter keys can collide,
+        // overwriting one chapter's stored page with another's
+        let digest = SHA256.hash(data: Data(chapterKey.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let filename = "\(digest)-\(pageIndex).\(fileExtension)"
+        directory.createDirectory()
         let url = directory.appendingPathComponent(filename)
 
         do {
@@ -59,6 +67,7 @@ actor ReaderTemporaryPageStore {
         }
 
         let fileExtension = URL(fileURLWithPath: path).pathExtension
+        directory.createDirectory()
         let fileURL = directory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension(fileExtension)
@@ -89,6 +98,10 @@ actor ReaderTemporaryPageStore {
     }
 
     func removeAll() {
+        // forget extracted entries too: after removal their urls
+        // point into a deleted directory, and the exists check
+        // above would keep re-extracting into it and failing
+        extractedArchiveEntries.removeAll()
         directory.removeItem()
     }
 

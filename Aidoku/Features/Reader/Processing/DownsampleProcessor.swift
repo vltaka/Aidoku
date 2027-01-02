@@ -28,6 +28,11 @@ struct DownsampleProcessor: ImageProcessing {
     }
 
     func process(_ image: PlatformImage) -> PlatformImage? {
+        // a zero/negative target (unmeasured cell) used to produce
+        // a zero-size thumbnail request and fail the whole load
+        guard size.width > 0, image.size.width > 0, image.size.height > 0 else {
+            return image
+        }
         let scaleHor = size.width / image.size.width
         let scaleVert = size.height / image.size.height
         let scale = min(scaleHor, scaleVert)

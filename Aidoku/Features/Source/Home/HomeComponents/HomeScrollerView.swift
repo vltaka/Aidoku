@@ -263,7 +263,8 @@ struct HomeScrollerView: View {
 
     func loadBookmarked() async {
         guard !entries.isEmpty else { return }
-        bookmarkedItems = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let snapshot = entries
+        let loaded = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries {
                 let mangaId: MangaIdentifier? = switch entry.value {
@@ -281,6 +282,10 @@ struct HomeScrollerView: View {
             }
             return keys
         }
+        // a slower load for older entries must not overwrite
+        // the ribbons of the entries now on screen
+        guard entries == snapshot else { return }
+        bookmarkedItems = loaded
         loadedBookmarks = true
     }
 

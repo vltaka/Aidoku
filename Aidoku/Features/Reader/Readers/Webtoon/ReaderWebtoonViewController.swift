@@ -33,6 +33,14 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
     private let maxRetainedChapters = 3
     private var loadingPrevious = false
     private var loadingNext = false
+    // bumped when setChapter resets the section list, so an
+    // append/prepend still fetching the old list's neighbour
+    // doesn't insert it into the new list
+    private var sectionGeneration = 0
+    // serializes the section insert/delete batches themselves;
+    // a prepend and an append running their batches at the same
+    // time can validate against each other's section counts
+    private var sectionMutationInProgress = false
 
     // The chapters currently shown in the reader view
     private var chapters: [AidokuRunner.Chapter] = []
@@ -210,7 +218,13 @@ class ReaderWebtoonViewController: ZoomableCollectionViewController {
             case .bottom: additional = collectionNode.bounds.height
         }
         let currentPoint = CGPoint(x: collectionNode.contentOffset.x, y: collectionNode.contentOffset.y + additional)
-        return collectionNode.indexPathForItem(at: currentPoint)
+        if let indexPath = collectionNode.indexPathForItem(at: currentPoint) {
+            return indexPath
+        }
+        // the point is in the gap between two pages, so use the page above it
+        guard let layout = collectionNode.collectionViewLayout as? VerticalContentOffsetPreservingLayout else { return nil }
+        let gap = layout.spacing * layout.getScale()
+        return collectionNode.indexPathForItem(at: CGPoint(x: currentPoint.x, y: currentPoint.y - gap))
     }
 
     func getCurrentPage() -> Int {
@@ -777,6 +791,7 @@ extension ReaderWebtoonViewController {
     func prependPreviousChapter() async {
         guard let prevChapter = delegate?.getPreviousChapter() else { return }
         guard !chapters.contains(prevChapter) else { return }
+        let generation = sectionGeneration
         // hold our own reference
         let preloadedPages = await viewModel.preload(chapter: prevChapter)
 
@@ -785,10 +800,16 @@ extension ReaderWebtoonViewController {
             return
         }
 
-        // wait until zooming and scrolling stops
-        while isZooming || isScrolling {
+        // wait until zooming and scrolling stops, and no other
+        // section batch is running
+        while isZooming || isScrolling || sectionMutationInProgress {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
+        // the section list was reset (or this chapter arrived by
+        // another path) while fetching
+        guard generation == sectionGeneration, !chapters.contains(prevChapter) else { return }
+        sectionMutationInProgress = true
+        defer { sectionMutationInProgress = false }
 
         var chapterPages = [Page(
             type: .prevInfoPage,
@@ -841,6 +862,7 @@ extension ReaderWebtoonViewController {
     func appendNextChapter() async {
         guard let nextChapter = delegate?.getNextChapter() else { return }
         guard !chapters.contains(nextChapter) else { return }
+        let generation = sectionGeneration
         let preloadedPages = await viewModel.preload(chapter: nextChapter)
 
         // check if pages failed to load
@@ -848,10 +870,16 @@ extension ReaderWebtoonViewController {
             return
         }
 
-        // wait until zooming and scrolling stops
-        while isZooming || isScrolling {
+        // wait until zooming and scrolling stops, and no other
+        // section batch is running
+        while isZooming || isScrolling || sectionMutationInProgress {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
+        // the section list was reset (or this chapter arrived by
+        // another path) while fetching
+        guard generation == sectionGeneration, !chapters.contains(nextChapter) else { return }
+        sectionMutationInProgress = true
+        defer { sectionMutationInProgress = false }
 
         var chapterPages = preloadedPages + [Page(
             type: .nextInfoPage,
@@ -1035,12 +1063,16 @@ extension ReaderWebtoonViewController: ReaderReaderDelegate {
 
     func setChapter(_ chapter: AidokuRunner.Chapter, startPage: Int) {
         self.chapter = chapter
+        sectionGeneration += 1
         pillarboxLayoutState.setCurrentChapter(key: chapterKey(for: chapter))
         updateDoubleTapZoomSetting()
         chapters = [chapter]
 
         Task {
             await viewModel.loadPages(chapter: chapter)
+            // a newer chapter switch happened while loading; its
+            // load owns the section list now
+            guard self.chapter == chapter else { return }
             delegate?.setPages(viewModel.pages)
             if viewModel.pages.isEmpty {
                 pages = []

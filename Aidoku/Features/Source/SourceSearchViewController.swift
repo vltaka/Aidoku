@@ -39,6 +39,10 @@ class SourceSearchViewController: MangaCollectionViewController {
         super.init()
     }
 
+    isolated deinit {
+        viewModel.cancelSearch()
+    }
+
     /// Floating footer shown when a later page fails
     /// (`loadMoreError`): the loaded entries stay on screen and
     /// this bar is the retry entry point, since the last cell's

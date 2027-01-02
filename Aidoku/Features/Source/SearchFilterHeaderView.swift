@@ -224,6 +224,7 @@ enum SearchFilterCache {
         if let existing = inFlight[source.key] {
             task = existing
         } else {
+            let startedAt = Date()
             task = Task {
                 let result = try await source.getSearchFilters()
                 let entry = Entry(
@@ -233,9 +234,18 @@ enum SearchFilterCache {
                     filters: result
                 )
                 lock.lock()
-                store[source.key] = entry
+                // an abandoned fetch (a prefetch that timed
+                // out and was retried) landing after the
+                // retry must not overwrite the retry's newer
+                // definition and mark the old one fresh
+                let superseded = store[source.key].map { $0.updatedAt > startedAt } ?? false
+                if !superseded {
+                    store[source.key] = entry
+                }
                 lock.unlock()
-                persist(entry)
+                if !superseded {
+                    persist(entry)
+                }
                 return result
             }
             inFlight[source.key] = task
@@ -302,6 +312,16 @@ enum SearchFilterCache {
 
     private static func persist(_ entry: Entry) {
         DispatchQueue.global(qos: .utility).async {
+            // writes are async and can land out of order;
+            // only the entry still current in memory may
+            // reach disk, or an older definition resurrects
+            // on the next launch
+            lock.lock()
+            let current = store[entry.sourceKey]
+            lock.unlock()
+            guard current?.updatedAt == entry.updatedAt,
+                  current?.sourceVersion == entry.sourceVersion
+            else { return }
             guard let data = try? JSONEncoder().encode(entry) else { return }
             try? FileManager.default.createDirectory(
                 at: directory,

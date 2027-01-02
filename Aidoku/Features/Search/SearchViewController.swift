@@ -16,6 +16,11 @@ class SearchViewController: UIViewController {
     private var isSearchBarActive = false
     private var waitingForSearchPresentation = false
     private var hasLoadedSources = false
+    private var loadSourcesGeneration = 0
+    // a grouped search interrupted by leaving this page
+    // (tab switch), re-run on return like the aggregate
+    // page does instead of leaving partial results
+    private var searchInterruptedOnLeave = false
     private var cancellables = Set<AnyCancellable>()
 
     private var sources: [AidokuRunner.Source] = [] {
@@ -75,9 +80,15 @@ class SearchViewController: UIViewController {
             searchText: searchTextBinding,
             searchCommitToggle: searchCommitToggleBinding,
             filters: filtersBinding,
-            openResult: open(result:),
-            dismissKeyboard: {
-                self.searchController.searchBar.resignFirstResponder()
+            // weak captures: the hosting controller retains
+            // this root view, so strong captures of self in
+            // its closures leaked the whole page (the
+            // aggregate page already fixed the same cycle)
+            openResult: { [weak self] result in
+                self?.open(result: result)
+            },
+            dismissKeyboard: { [weak self] in
+                self?.searchController.searchBar.resignFirstResponder()
             },
             path: NavigationCoordinator(rootViewController: self)
         )
@@ -128,12 +139,11 @@ class SearchViewController: UIViewController {
         return FilterHeaderView(
             filters: filters,
             enabledFilters: filtersBinding,
-            onFilterSheetDismiss: {
+            onFilterSheetDismiss: { [weak self] in
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 100_000_000)
-                    if self.isSearchBarActive {
-                        self.searchController.searchBar.becomeFirstResponder()
-                    }
+                    guard let self, self.isSearchBarActive else { return }
+                    self.searchController.searchBar.becomeFirstResponder()
                 }
             }
         )
@@ -244,6 +254,15 @@ class SearchViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // history is shared with the browse/aggregate
+        // search, which record through their own instances
+        viewModel.refreshHistory()
+        if searchInterruptedOnLeave {
+            searchInterruptedOnLeave = false
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                viewModel.forceResearch(query: searchText)
+            }
+        }
         // the history list lays out against a zero top inset until the
         // search bar finishes activating; keep it hidden until the transition
         // is over, then fade it in at its settled position. Note: tab
@@ -271,6 +290,26 @@ class SearchViewController: UIViewController {
             // page); the list never mislays out, fade it straight in
             restoreSearchBarText()
             fadeInSearchContent()
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // leaving (tab switch, pop) must not let the grouped
+        // search keep launching sources into their serial
+        // queues; pushing a result page or presenting a
+        // sheet is not leaving and keeps the search intact
+        let isPushingOnTop = !isMovingFromParent
+            && !isBeingDismissed
+            && navigationController?.topViewController !== self
+            && navigationController?.viewControllers.contains(self) == true
+        let isPresentingModal = presentedViewController != nil
+            || children.contains { $0.presentedViewController != nil }
+            || navigationController?.presentedViewController != nil
+            || tabBarController?.presentedViewController != nil
+        guard !isPushingOnTop, !isPresentingModal else { return }
+        if viewModel.cancelSearch() {
+            searchInterruptedOnLeave = true
         }
     }
 
@@ -332,11 +371,19 @@ class SearchViewController: UIViewController {
     }
 
     private func loadSources() async {
-        sources = await SourceManager.shared.getLoadedSources(sorted: true)
+        // initial load, source-list updates and search(for:)
+        // can overlap; an older load finishing last must not
+        // overwrite the newer source list (or re-prune
+        // filters against it)
+        loadSourcesGeneration += 1
+        let generation = loadSourcesGeneration
+        let loadedSources = await SourceManager.shared.getLoadedSources(sorted: true)
+        guard generation == loadSourcesGeneration else { return }
+        sources = loadedSources
         hasLoadedSources = true
 
         // ensure filters don't reference removed sources
-        filters = filters.compactMap {
+        let prunedFilters = filters.compactMap {
             switch $0 {
                 case let .multiselect(id, included, excluded):
                     if id == "sources" {
@@ -356,6 +403,11 @@ class SearchViewController: UIViewController {
                     break
             }
             return $0
+        }
+        // assigning unconditionally re-saves and rebuilds
+        // the hosting controllers on every source load
+        if prunedFilters != filters {
+            filters = prunedFilters
         }
     }
 
@@ -377,7 +429,7 @@ class SearchViewController: UIViewController {
         }
 
         // ensure filters don't reference removed languages
-        filters = filters.compactMap {
+        let prunedFilters = filters.compactMap {
             switch $0 {
                 case let .multiselect(id, included, excluded):
                     if id == "languages" {
@@ -398,9 +450,15 @@ class SearchViewController: UIViewController {
             }
             return $0
         }
+        if prunedFilters != filters {
+            filters = prunedFilters
+        }
     }
 
     private func saveFilters() {
+        // modified filters do not persist in incognito,
+        // same as the per-source filter selections
+        guard !AppSettings.general.incognitoMode.get() else { return }
         let filtersData = try? JSONEncoder().encode(filters)
         if let filtersData {
             UserDefaults.standard.setValue(filtersData, forKey: "Search.filters")

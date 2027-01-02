@@ -33,6 +33,16 @@ class BrowseHomeViewController: UIViewController {
     private var loadSourcesGeneration = 0
     private var listings: [AidokuRunner.Listing] = []
     private var listingSelection: Int = 0
+    // set when the current source is (re)installed while its
+    // page is showing: the following source-list reload
+    // rebuilds the page in place instead of leaving the old
+    // version running until the user switches away and back
+    private var currentSourceReloadPending = false
+    // listing to reselect after such a rebuild, matched by
+    // id/name once the new version's listings land (its
+    // index may have moved in the new version)
+    private var preferredListingId: String?
+    private var preferredListingName: String?
 
     // MARK: Views
     private let tintView = UIView()
@@ -76,20 +86,18 @@ class BrowseHomeViewController: UIViewController {
     // menu source icons, loaded once and reused
     private var menuIconCache: [String: UIImage] = [:]
     private var menuIconRequested: Set<String> = []
-    // transparent SwiftUI Menu pinned over the source capsule
-    // (see sourceMenuView): the capsule keeps its exact look,
-    // the menu itself is system-rendered. The snapshot guards
-    // rootView rebuilds so a refresh landing while the menu is
-    // open cannot churn (or dismiss) it
-    private var sourceMenuHostingController: UIHostingController<AnyView>?
+    // snapshot of what the source UIMenu shows; the menu is
+    // only rebuilt when it changes, so a refresh landing
+    // while the menu is open cannot churn it
     private var sourceMenuSnapshot: String?
-    // sources with a delete already in flight: the row stays
-    // in the list until the reload lands, and confirming the
-    // same delete twice must not run two removals at once
-    private var deletingSourceIds: Set<String> = []
 
     // search overlay (current source, in-page)
     private var searchOverlay: UIView?
+    // a second close while the fade-out is running (double
+    // tap, or the source being deleted under an open overlay)
+    // must not schedule a second completion: it would run
+    // after a newly opened overlay and tear that one down
+    private var isClosingSearchOverlay = false
     private var searchResultsController: SourceSearchViewController?
     private var searchField: UITextField?
     private var searchFilters: [AidokuRunner.Filter]?
@@ -145,7 +153,12 @@ class BrowseHomeViewController: UIViewController {
         // old name-match gate hid the buttons on every listing
         let listingIndex = listingSelection
             - (currentSource.features.providesHome ? 1 : 0)
-        guard listings[safe: listingIndex] != nil else { return false }
+        guard let listing = listings[safe: listingIndex] else { return false }
+        // ranking listings （日/周/月排行…) are ordered by the
+        // source and the filters don't take effect there, so
+        // no buttons (glak); other listings keep theirs
+        guard !SourceHomeContentView.isRankingListing(listing)
+        else { return false }
         if listingFilterLoadFailed, listingFilterDefinitions == nil {
             return true
         }
@@ -178,7 +191,6 @@ class BrowseHomeViewController: UIViewController {
         navigationController?.setNavigationBarHidden(true, animated: animated)
         // chrome belongs to this page only (see viewWillDisappear)
         topBar.isHidden = false
-        sourceMenuHostingController?.view.isHidden = false
         aggregateButton.isHidden = false
         // the in-page search overlay keeps the capsule hidden
         (tabBarController as? TabBarController)?.setTabCapsuleSuppressed(searchOverlay != nil)
@@ -193,7 +205,6 @@ class BrowseHomeViewController: UIViewController {
         // glass views otherwise linger semi-transparent over the
         // incoming tab (settings/history showed the browse top bar)
         topBar.isHidden = true
-        sourceMenuHostingController?.view.isHidden = true
         aggregateButton.isHidden = true
         // other tabs get their capsule back even if the search
         // overlay is still open here
@@ -278,13 +289,11 @@ class BrowseHomeViewController: UIViewController {
         styleCapsule(sourceButton)
         sourceButton.setTitle(NSLocalizedString("BROWSE"), for: .normal)
         sourceButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        // the capsule is display-only: a transparent SwiftUI
-        // Menu pinned over it (below, once the top bar exists)
-        // owns the tap, so the list is the real system menu
-        // again instead of a hand-styled popover (glak:
-        // 这是原来的样子？). VoiceOver reads the menu overlay,
-        // not this button, or the capsule would be read twice
-        sourceButton.isAccessibilityElement = false
+        // the capsule itself carries the source list as a
+        // plain system UIMenu (glak: restore the original
+        // menu; deleting a source lives in source settings,
+        // since UIMenu has no per-item long-press)
+        sourceButton.showsMenuAsPrimaryAction = true
         sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
 
         styleCircle(migrateButton, systemName: "arrow.left.arrow.right")
@@ -386,25 +395,6 @@ class BrowseHomeViewController: UIViewController {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
 
-        // source menu overlay: exactly the capsule's frame, so
-        // the system menu anchors where the old UIMenu did.
-        // Added after the top bar (above it); the search
-        // overlay is added later still and covers it, and
-        // setCurrentSource re-raises it with the top bar
-        let sourceMenu = UIHostingController(rootView: AnyView(sourceMenuView()))
-        sourceMenu.view.backgroundColor = .clear
-        sourceMenu.view.translatesAutoresizingMaskIntoConstraints = false
-        addChild(sourceMenu)
-        view.addSubview(sourceMenu.view)
-        NSLayoutConstraint.activate([
-            sourceMenu.view.topAnchor.constraint(equalTo: sourceButton.topAnchor),
-            sourceMenu.view.bottomAnchor.constraint(equalTo: sourceButton.bottomAnchor),
-            sourceMenu.view.leadingAnchor.constraint(equalTo: sourceButton.leadingAnchor),
-            sourceMenu.view.trailingAnchor.constraint(equalTo: sourceButton.trailingAnchor)
-        ])
-        sourceMenu.didMove(toParent: self)
-        sourceMenuHostingController = sourceMenu
-
         // diameter matches the tab capsule's height (58) so the
         // two share a row at the same visual size (reference)
         styleCircle(aggregateButton, systemName: "magnifyingglass", diameter: 56, symbolSize: 20)
@@ -456,6 +446,12 @@ class BrowseHomeViewController: UIViewController {
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(sourceReloaded(_:)),
+            name: .sourceLoaded,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(keyboardWillChangeFrame(_:)),
             name: UIResponder.keyboardWillChangeFrameNotification,
             object: nil
@@ -475,6 +471,16 @@ class BrowseHomeViewController: UIViewController {
         UIView.animate(withDuration: duration) {
             self.view.layoutIfNeeded()
         }
+    }
+
+    @objc private func sourceReloaded(_ notification: Notification) {
+        // same-version reinstalls don't change the version
+        // number, so this notification is the only signal
+        // the code under the showing page was replaced
+        guard let key = notification.object as? String,
+              key == currentSource?.key
+        else { return }
+        currentSourceReloadPending = true
     }
 
     @objc private func sourceListChanged() {
@@ -582,6 +588,10 @@ class BrowseHomeViewController: UIViewController {
         })
         emptyLabel.isHidden = !usable.isEmpty
         guard !usable.isEmpty else {
+            // deleted in source settings while its search
+            // overlay was open: the overlay belongs to the
+            // gone source and must not linger
+            closeCurrentSourceSearch()
             setCurrentSource(nil)
             updateTopBar()
             return
@@ -594,6 +604,27 @@ class BrowseHomeViewController: UIViewController {
         // this load) was in flight, that choice stands
         if let currentSource,
            usable.contains(where: { $0.sourceId == currentSource.key }) {
+            // the showing source was updated/reinstalled:
+            // rebuild its page from the fresh source object
+            // right away, keeping the selected listing,
+            // listing filters and scroll position as far as
+            // the new version still has them
+            if let fresh = SourceManager.shared.store.source(for: currentSource.key),
+               fresh.legacySource == nil,
+               currentSourceReloadPending || fresh.version != currentSource.version {
+                currentSourceReloadPending = false
+                let listingIndex = listingSelection
+                    - (currentSource.features.providesHome ? 1 : 0)
+                let listing = listings[safe: listingIndex]
+                preferredListingId = listing?.id
+                preferredListingName = listing?.name
+                setCurrentSource(
+                    fresh,
+                    preservingSelection: listingSelection,
+                    preservingFilters: enabledListingFilters,
+                    preservingScrollOffset: sourceController?.browseScrollOffset
+                )
+            }
             updateTopBar()
             await viewModel.loadExternalSources()
             guard generation == loadSourcesGeneration else { return }
@@ -602,6 +633,19 @@ class BrowseHomeViewController: UIViewController {
             checkUpdateCount()
             updateTopBar()
             return
+        }
+
+        // the current source is gone (deleted in source
+        // settings) or disabled: drop its page and search
+        // overlay before picking the replacement below, or
+        // a stale page stays under the empty label when
+        // only legacy sources remain
+        if let currentSource {
+            closeCurrentSourceSearch()
+            if AppSettings.browse.lastSourceKey.get() == currentSource.key {
+                AppSettings.browse.lastSourceKey.set("")
+            }
+            setCurrentSource(nil)
         }
 
         let lastKey = AppSettings.browse.lastSourceKey.get()
@@ -644,7 +688,12 @@ class BrowseHomeViewController: UIViewController {
         updateTopBar()
     }
 
-    private func setCurrentSource(_ source: AidokuRunner.Source?) {
+    private func setCurrentSource(
+        _ source: AidokuRunner.Source?,
+        preservingSelection: Int? = nil,
+        preservingFilters: [FilterValue]? = nil,
+        preservingScrollOffset: CGPoint? = nil
+    ) {
         sourceGeneration += 1
         let generation = sourceGeneration
         if let sourceController {
@@ -656,18 +705,26 @@ class BrowseHomeViewController: UIViewController {
         currentSource = source
         importButton.isHidden = source?.id != LocalSourceRunner.sourceKey
         listings = []
-        listingSelection = 0
-        enabledListingFilters = []
+        listingSelection = preservingSelection ?? 0
+        enabledListingFilters = preservingFilters ?? []
+        if preservingSelection == nil {
+            preferredListingId = nil
+            preferredListingName = nil
+            currentSourceReloadPending = false
+        }
         listingFilterLoadFailed = false
         listingFilterDefinitions = source.flatMap { SearchFilterCache.cached(for: $0) }
         refreshListingFilterBar()
         // don't keep the previous source's tint/icon while the new
-        // source loads
-        setTintGradientColor(nil)
-        lastTintColor = nil
-        requestedIconSourceKey = nil
-        requestedIconUrl = nil
-        sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
+        // source loads (an in-place update of the same source
+        // keeps both, so the page doesn't flash grey)
+        if preservingSelection == nil {
+            setTintGradientColor(nil)
+            lastTintColor = nil
+            requestedIconSourceKey = nil
+            requestedIconUrl = nil
+            sourceButton.setImage(Self.placeholderSourceIcon(), for: .normal)
+        }
         guard let source else { return }
 
         // warm the search filter cache so opening search does
@@ -704,6 +761,28 @@ class BrowseHomeViewController: UIViewController {
             else { return }
             self.listings = listings
             self.listingSelection = selection
+            // after an in-place source update, reselect the
+            // listing the user was on if the new version
+            // moved it; matched by id, then name
+            if self.preferredListingId != nil || self.preferredListingName != nil {
+                let homeOffset = source.features.providesHome ? 1 : 0
+                if let index = listings.firstIndex(where: {
+                    $0.id == self.preferredListingId
+                        || $0.name == self.preferredListingName
+                }), index + homeOffset != selection {
+                    self.preferredListingId = nil
+                    self.preferredListingName = nil
+                    self.sourceController?.selectListing(index + homeOffset)
+                    return
+                }
+                if listings.contains(where: {
+                    $0.id == self.preferredListingId
+                        || $0.name == self.preferredListingName
+                }) {
+                    self.preferredListingId = nil
+                    self.preferredListingName = nil
+                }
+            }
             self.updateListingMenu()
             // the locked filter follows the listing: rebuild
             // the bar when the scope constraint changed, so
@@ -723,6 +802,12 @@ class BrowseHomeViewController: UIViewController {
             self.applyTint(color, animated: animated)
         }
         controller.topContentInset = topContentInset
+        if let preservingFilters {
+            controller.listingFilters = preservingFilters
+        }
+        if let preservingSelection, preservingSelection != 0 {
+            controller.selectListing(preservingSelection)
+        }
         sourceController = controller
         addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = false
@@ -743,26 +828,19 @@ class BrowseHomeViewController: UIViewController {
             controller.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         controller.didMove(toParent: self)
-        // keep chrome above the content; the menu overlay
-        // must stay above the top bar or the capsule (which
-        // has no action of its own) would swallow its taps
+        // keep chrome above the content, but never above
+        // the search overlay
         view.bringSubviewToFront(topBar)
-        if let sourceMenuHostingController {
-            view.bringSubviewToFront(sourceMenuHostingController.view)
-        }
         view.bringSubviewToFront(aggregateButton)
-        // but never above the search overlay: a source switch
-        // landing while it is open (the current source deleted
-        // elsewhere, its replacement picked here) would leave
-        // the invisible menu overlay covering the overlay's
-        // cancel button, and tapping cancel would open the
-        // source list instead
         if let searchOverlay {
             view.bringSubviewToFront(searchOverlay)
         }
         settingsButton.menu = controller.makeSourceMenu()
         updateListingMenu()
         updateListingFilterBar()
+        if let preservingScrollOffset {
+            controller.restoreBrowseScrollOffset(preservingScrollOffset)
+        }
     }
 
     // MARK: Listing filters
@@ -1044,6 +1122,12 @@ class BrowseHomeViewController: UIViewController {
             animation.toValue = colors
             animation.duration = 0.45
             tintGradient.add(animation, forKey: "colors")
+        } else {
+            // an unanimated update (tint tracking a swipe
+            // frame by frame) must also drop a fade still in
+            // flight, or the presentation keeps following the
+            // old animation and then snaps to the model color
+            tintGradient.removeAnimation(forKey: "colors")
         }
         tintGradient.colors = colors
     }
@@ -1082,6 +1166,14 @@ class BrowseHomeViewController: UIViewController {
                             image.sourceIcon(size: 22),
                             for: .normal
                         )
+                    } else if self.currentSource?.key == sourceKey,
+                              self.requestedIconUrl == iconUrl {
+                        // a failed load stays retryable on the
+                        // next top-bar refresh instead of leaving
+                        // the placeholder up for the whole session
+                        // on this source
+                        self.requestedIconSourceKey = nil
+                        self.requestedIconUrl = nil
                     }
                 }
             }
@@ -1125,8 +1217,8 @@ class BrowseHomeViewController: UIViewController {
 
     /// Rebuild the source menu when anything it shows has
     /// changed (source set, current source, update dots, an
-    /// icon landing late); a no-change refresh must not churn
-    /// the rootView under an open menu
+    /// icon landing late); a no-change refresh must not
+    /// replace the menu under an open one
     private func refreshSourceList() {
         let snapshot = sources.map {
             "\($0.sourceId)|\($0.name)|\($0.version)|\($0.disabled)"
@@ -1139,185 +1231,59 @@ class BrowseHomeViewController: UIViewController {
         }.joined(separator: ";") + "#\(currentSource?.key ?? "")"
         guard snapshot != sourceMenuSnapshot else { return }
         sourceMenuSnapshot = snapshot
-        sourceMenuHostingController?.rootView = AnyView(sourceMenuView())
+        sourceButton.menu = makeSourceMenu()
     }
 
-    /// The source list as a real system menu again (glak
-    /// rejected the hand-styled popover: wider, longer, wrong
-    /// material). UIKit's UIMenu has no per-item long-press,
-    /// but a SwiftUI Menu nested inside another Menu with a
-    /// primaryAction becomes a menu item with both a submenu
-    /// and an action on tap: tapping a source row switches to
-    /// it, long-pressing the row opens that source's own
-    /// submenu, which carries only 删除 — the
-    /// long-press-to-delete glak asked for, in the system's
-    /// own rendering. (Nested primaryAction is documented
-    /// behaviour since iOS 15 / macOS 12: a Menu with a
-    /// primaryAction inside another menu becomes an item
-    /// with both a submenu and an action on tap.) The
-    /// nested menu's indicator is hidden (glak: no › at the
-    /// row end; the delete menu is reached by long-press
-    /// alone, not by tapping an arrow) — menuIndicator is
-    /// documented for menu buttons, so whether the system
-    /// also honours it on a submenu row is a device check,
-    /// not something the API promises.
-    /// Costs vs the original plain UIMenu, forced by the
-    /// submenu row: there is no checkmark gutter / disabled
-    /// grey on the row itself (a submenu element has no
-    /// state, and disabling the row would also disable its
-    /// 删除, which must stay reachable for a disabled
-    /// source) — so the current source is marked with a
-    /// trailing ✓, and tapping a disabled row does nothing
-    /// while its long-press 删除 still works.
-    private func sourceMenuView() -> some View {
+    /// The source list as the original plain system
+    /// UIMenu: tap a row to switch, real source icons,
+    /// checkmark on the current source, disabled sources
+    /// greyed, 资源 in its own group at the bottom.
+    /// Deleting a source is not here — UIMenu has no
+    /// per-item long-press, and the nested-menu attempt
+    /// broke switching and lost the icons (glak's device
+    /// check) — it lives at the bottom of source settings.
+    private func makeSourceMenu() -> UIMenu {
         // one row per source id, first wins: a duplicate entry
         // (pinned + installed overlap slipping through a racing
         // reload) would otherwise mark two rows current
         var seen = Set<String>()
         let uniqueSources = sources.filter { seen.insert($0.sourceId).inserted }
         let currentSourceId = currentSource?.key
-        let menu = Menu {
-            ForEach(uniqueSources, id: \.sourceId) { info in
-                Menu {
-                    Button(role: .destructive) { [weak self] in
-                        // only this source; the confirm (and the
-                        // local-source warning) is unchanged
-                        self?.confirmDeleteSource(info)
-                    } label: {
-                        Label(NSLocalizedString("DELETE"), systemImage: "trash")
-                    }
-                } label: {
-                    Label {
-                        Text(self.sourceMenuTitle(for: info, currentSourceId: currentSourceId))
-                    } icon: {
-                        Image(uiImage: self.menuIcon(for: info))
-                    }
-                } primaryAction: { [weak self] in
-                    // judge by the list as it is NOW, not the
-                    // row as captured when the menu was built:
-                    // a source disabled or deleted elsewhere
-                    // while the menu sat open must not switch
-                    guard let self,
-                          let current = self.sources.first(
-                              where: { $0.sourceId == info.sourceId }
-                          ),
-                          !current.disabled
-                    else { return }
-                    self.selectSource(id: info.sourceId)
-                }
-                // no › at the row end (glak): long-press alone
-                // opens the delete submenu
-                .menuIndicator(.hidden)
+        var children: [UIMenuElement] = uniqueSources.map { info in
+            var title = "\(info.name) v\(info.version)"
+            if updateSourceIds.contains(info.sourceId) {
+                title += " •"
             }
-            // 资源 in its own group at the bottom, as in the
-            // original UIMenu's displayInline section
-            if !uniqueSources.isEmpty {
-                Divider()
+            return UIAction(
+                title: title,
+                image: menuIcon(for: info),
+                attributes: info.disabled ? .disabled : [],
+                state: info.sourceId == currentSourceId ? .on : .off
+            ) { [weak self] _ in
+                // judge by the list as it is NOW, not the
+                // row as captured when the menu was built:
+                // a source disabled or deleted elsewhere
+                // while the menu sat open must not switch
+                guard let self,
+                      let current = self.sources.first(
+                          where: { $0.sourceId == info.sourceId }
+                      ),
+                      !current.disabled
+                else { return }
+                self.selectSource(id: info.sourceId)
             }
-            Button { [weak self] in
+        }
+        // 资源 in its own inline group at the bottom, as in
+        // the original menu
+        children.append(UIMenu(title: "", options: .displayInline, children: [
+            UIAction(
+                title: NSLocalizedString("资源"),
+                image: UIImage(systemName: "plus.square")
+            ) { [weak self] _ in
                 self?.openAddSourcePage()
-            } label: {
-                Label(NSLocalizedString("资源"), systemImage: "plus.square")
             }
-        } label: {
-            // transparent: the capsule underneath is the label
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .menuIndicator(.hidden)
-        .accessibilityLabel(currentSource?.name ?? NSLocalizedString("BROWSE"))
-        // written order is the list order (pinned first, 资源
-        // last at the bottom): the automatic order may flip
-        // items toward the anchor, which must never move 资源
-        // or reshuffle the sources
-        if #available(iOS 16.0, *) {
-            return AnyView(menu.menuOrder(.fixed))
-        }
-        return AnyView(menu)
-    }
-
-    private func sourceMenuTitle(for info: SourceInfo, currentSourceId: String?) -> String {
-        var title = "\(info.name) v\(info.version)"
-        if updateSourceIds.contains(info.sourceId) {
-            title += " •"
-        }
-        if info.sourceId == currentSourceId {
-            title += " ✓"
-        }
-        return title
-    }
-
-    private func confirmDeleteSource(_ captured: SourceInfo) {
-        // the menu can outlive a source set change; never
-        // offer to delete a source that is already gone (or
-        // already being deleted — its row lingers until the
-        // reload lands), and confirm against the entry as it
-        // is now, not as captured when the menu was built
-        guard !deletingSourceIds.contains(captured.sourceId),
-              let info = sources.first(where: { $0.sourceId == captured.sourceId })
-        else { return }
-        if info.sourceId == LocalSourceRunner.sourceKey {
-            // same warning as the old layout: deleting the local
-            // source also deletes every imported local file
-            presentAlert(
-                title: NSLocalizedString("REMOVE_LOCAL_SOURCE"),
-                message: NSLocalizedString("REMOVE_LOCAL_SOURCE_TEXT"),
-                actions: [
-                    UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel),
-                    UIAlertAction(title: NSLocalizedString("OK"), style: .destructive) { [weak self] _ in
-                        self?.deleteSource(info)
-                    }
-                ]
-            )
-        } else {
-            presentAlert(
-                title: "\(NSLocalizedString("DELETE"))「\(info.name)」？",
-                message: "",
-                actions: [
-                    UIAlertAction(title: NSLocalizedString("CANCEL"), style: .cancel),
-                    UIAlertAction(title: NSLocalizedString("DELETE"), style: .destructive) { [weak self] _ in
-                        self?.deleteSource(info)
-                    }
-                ]
-            )
-        }
-    }
-
-    private func deleteSource(_ info: SourceInfo) {
-        guard deletingSourceIds.insert(info.sourceId).inserted else { return }
-        if currentSource?.key == info.sourceId {
-            closeCurrentSourceSearch()
-        }
-        Task { @MainActor in
-            defer { deletingSourceIds.remove(info.sourceId) }
-            if info.sourceId == LocalSourceRunner.sourceKey {
-                await LocalFileManager.shared.removeAllLocalFiles()
-            }
-            // skip the update notification like the old layout's
-            // uninstall did; the reload below is the refresh, and
-            // a notification would race it and rebuild the page twice
-            await SourceManager.shared.remove(sourceKey: info.sourceId, skipUpdateNotification: true)
-            if let iconUrl = info.iconUrl {
-                menuIconCache.removeValue(forKey: iconUrl.absoluteString)
-            }
-            // decide from the source current NOW, not the one
-            // current when the delete started: removal takes a
-            // while, and switching source during it must not
-            // be yanked back to the first remaining source
-            // (nor have its lastSourceKey cleared) when the
-            // delete lands. Conversely, switching TO the
-            // source being deleted still has to drop it
-            let isCurrent = currentSource?.key == info.sourceId
-            if isCurrent {
-                closeCurrentSourceSearch()
-                // drop the deleted source's page first, then let
-                // loadSources pick the first remaining source
-                // (or show the empty state when none are left)
-                setCurrentSource(nil)
-                AppSettings.browse.lastSourceKey.set("")
-            }
-            await loadSources(keepCurrent: !isCurrent)
-        }
+        ]))
+        return UIMenu(children: children)
     }
 
     private static func placeholderSourceIcon(size: CGFloat = 22) -> UIImage {
@@ -1345,6 +1311,7 @@ class BrowseHomeViewController: UIViewController {
     private func updateListingMenu() {
         guard let currentSource else {
             listingButton.menu = nil
+            listingButton.isEnabled = false
             return
         }
         let options: [String] = if currentSource.features.providesHome {
@@ -1663,7 +1630,11 @@ class BrowseHomeViewController: UIViewController {
             search: Binding(
                 get: { [weak self] in self?.searchText ?? "" },
                 set: { [weak self] in
-                    guard let self else { return }
+                    // same stale-source guard as the filters
+                    // binding above: a write landing after the
+                    // source changed must not drive the new
+                    // source's overlay (or save under its key)
+                    guard let self, self.currentSource?.key == source.key else { return }
                     self.searchText = $0
                     self.searchField?.text = $0
                     self.updateSearchHistoryVisibility()
@@ -1678,7 +1649,7 @@ class BrowseHomeViewController: UIViewController {
             enabledFilters: Binding(
                 get: { [weak self] in self?.enabledSearchFilters ?? [] },
                 set: { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.currentSource?.key == source.key else { return }
                     self.enabledSearchFilters = $0
                     self.searchResultsController?.enabledFilters = $0
                     self.saveSearchFilters()
@@ -1692,14 +1663,15 @@ class BrowseHomeViewController: UIViewController {
                 self.updateSearchFilterBarLayout()
             }
         ) { [weak self] in
-            guard let self, let currentSource = self.currentSource else { return }
+            guard let self, let currentSource = self.currentSource,
+                  currentSource.key == source.key else { return }
             let sheet = FilterListSheetView(
                 sourceKey: currentSource.key,
                 filters: self.searchFilters ?? [],
                 search: Binding(
                     get: { [weak self] in self?.searchText ?? "" },
                     set: { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.currentSource?.key == source.key else { return }
                         // applying a saved search writes search first,
                         // then enabledFilters (FilterListSheetView
                         // onDisappear). Sync the field and the results
@@ -1719,7 +1691,7 @@ class BrowseHomeViewController: UIViewController {
                 enabledFilters: Binding(
                     get: { [weak self] in self?.enabledSearchFilters ?? [] },
                     set: { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.currentSource?.key == source.key else { return }
                         // a saved search can carry entries the
                         // current definition no longer offers;
                         // prune before they reach the results
@@ -1839,11 +1811,20 @@ class BrowseHomeViewController: UIViewController {
     }
 
     @objc private func closeCurrentSourceSearch() {
-        guard let overlay = searchOverlay else { return }
+        guard let overlay = searchOverlay, !isClosingSearchOverlay else { return }
+        isClosingSearchOverlay = true
         searchField?.resignFirstResponder()
         UIView.animate(withDuration: 0.2) {
             overlay.alpha = 0
         } completion: { _ in
+            // only clear the shared state if this overlay is
+            // still the current one; a newer overlay opened
+            // meanwhile owns those references now
+            guard self.searchOverlay === overlay else {
+                self.isClosingSearchOverlay = false
+                return
+            }
+            self.isClosingSearchOverlay = false
             self.searchResultsController?.willMove(toParent: nil)
             self.searchResultsController?.view.removeFromSuperview()
             self.searchResultsController?.removeFromParent()

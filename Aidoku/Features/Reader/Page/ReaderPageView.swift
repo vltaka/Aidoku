@@ -55,7 +55,25 @@ class ReaderPageView: UIView {
         set { dictionaryOverlayController.onLookup = newValue }
     }
 
-    private var completion: ((Bool) -> Void)?
+    // waiters that asked for the page already loading; drained
+    // exactly once when that load finishes or is superseded
+    private var pendingCompletions: [(Bool) -> Void] = []
+    // bumped on every setPage, so a load that finishes after this
+    // view was pointed at another page can't paint over it, and a
+    // second setPage for a different page cancels the first load
+    // instead of waiting for it and showing its page
+    private var pageGeneration = 0
+    private var imageTaskGeneration = 0
+    private var buildingImageUrl: URL?
+    private var forceReloadNextSetPage = false
+
+    private func drainCompletions(_ success: Bool) {
+        let completions = pendingCompletions
+        pendingCompletions = []
+        for completion in completions {
+            completion(success)
+        }
+    }
 
     // MARK: - Reload functionality properties
     private var currentPage: Page?
@@ -146,6 +164,33 @@ extension ReaderPageView {
         }
         cancelLiveTextAnalysis()
 
+        pageGeneration += 1
+        let generation = pageGeneration
+        let forceReload = forceReloadNextSetPage
+        forceReloadNextSetPage = false
+
+        // Joining is only for the same page image already loading
+        // (or still building its request). Anything else supersedes
+        // the previous load: cancel it and release its waiters,
+        // rather than returning its result for the new page.
+        let joinUrl: URL? = if page.image == nil, page.zipURL == nil, let imageURL = page.imageURL {
+            URL(string: imageURL)
+        } else {
+            nil
+        }
+        let canJoin = !forceReload && joinUrl != nil && (
+            (imageTask?.state == .running && currentImageRequest?.urlRequest?.url == joinUrl)
+                || buildingImageUrl == joinUrl
+        )
+        if canJoin {
+            imageTaskGeneration = generation
+        } else {
+            imageTask?.cancel()
+            imageTask = nil
+            buildingImageUrl = nil
+            drainCompletions(false)
+        }
+
         if var image = page.image {
             if !skipProcessing {
                 if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
@@ -160,11 +205,16 @@ extension ReaderPageView {
             setPageImage(image)
             return true
         } else if let zipURL = page.zipURL, let url = URL(string: zipURL), let filePath = page.imageURL {
-            return await setPageImage(zipURL: url, filePath: filePath)
+            return await setPageImage(zipURL: url, filePath: filePath, generation: generation)
         } else if let urlString = page.imageURL, let url = URL(string: urlString) {
-            return await setPageImage(url: url, context: page.context, sourceId: self.sourceId)
+            return await setPageImage(url: url, context: page.context, sourceId: self.sourceId, generation: generation)
         } else if let base64 = page.base64 {
-            return await setPageImage(base64: base64, key: page.hashValue)
+            // keyed by the page's identity, not its hashValue: the
+            // hash only covers chapterId+index, so the same chapter
+            // of another manga collided in the image cache, and
+            // hashValue itself is reseeded every launch
+            let key = "\(page.sourceId)|\(page.chapterId)|\(page.index)"
+            return await setPageImage(base64: base64, key: key, generation: generation)
         } else if let text = page.text {
             setPageText(text: text)
             return true
@@ -217,7 +267,7 @@ extension ReaderPageView {
         )
     }
 
-    func setPageImage(url: URL, context: PageContext? = nil, sourceId: String? = nil) async -> Bool {
+    func setPageImage(url: URL, context: PageContext? = nil, sourceId: String? = nil, generation: Int) async -> Bool {
         // remove text view if it exists
         if let textView {
             textView.view.removeFromSuperview()
@@ -225,32 +275,27 @@ extension ReaderPageView {
             self.textView = nil
         }
 
-        let request: ImageRequest
-
-        if let imageTask {
-            switch imageTask.state {
-                case .running:
-                    if completion != nil {
-                        completion!(imageView.image != nil)
-                    }
-                    return await withCheckedContinuation({ continuation in
-                        self.completion = { success in
-                            self.completion = nil
-                            continuation.resume(returning: success)
-                        }
-                    })
-                case .completed:
-                    if imageView.image == nil {
-                        request = imageTask.request
-                    } else {
-                        return true
-                    }
-                case .cancelled:
-                    request = imageTask.request
+        // the same image is already loading (or building its
+        // request): wait for that load instead of starting another
+        if (imageTask?.state == .running && currentImageRequest?.urlRequest?.url == url)
+            || buildingImageUrl == url {
+            return await withCheckedContinuation { continuation in
+                pendingCompletions.append { success in
+                    continuation.resume(returning: success)
+                }
             }
-        } else {
-            request = await Self.imageRequest(url: url, context: context, sourceKey: sourceId)
         }
+
+        buildingImageUrl = url
+        imageTaskGeneration = generation
+        let request = await Self.imageRequest(url: url, context: context, sourceKey: sourceId)
+        if buildingImageUrl == url {
+            buildingImageUrl = nil
+        }
+        // superseded while the request was being built (a same-page
+        // joiner adopts the load by moving imageTaskGeneration to
+        // its own generation, so that pair is the currency check)
+        guard imageTaskGeneration == pageGeneration else { return false }
 
         // Store current image request for reload functionality
         self.currentImageRequest = request
@@ -264,27 +309,38 @@ extension ReaderPageView {
     }
 
     private func startImageTask(_ request: ImageRequest) async -> Bool {
-        imageTask = ImagePipeline.shared.loadImage(
+        let task = ImagePipeline.shared.loadImage(
             with: request,
             progress: { [weak self] _, completed, total in
-                guard let self else { return }
+                // only the load this view is currently serving may
+                // move the progress ring (a same-page joiner keeps
+                // the same request, so it still matches)
+                guard
+                    let self, total > 0,
+                    self.currentImageRequest?.urlRequest?.url == request.urlRequest?.url
+                else { return }
                 self.progressView.setProgress(value: Float(completed) / Float(total), withAnimation: false)
             },
             completion: { _ in }
         )
+        imageTask = task
         // hide progress view when task completes
         defer {
-            progressView.isHidden = true
-            imageTask = nil
+            if imageTask === task {
+                imageTask = nil
+                if imageTaskGeneration == pageGeneration {
+                    progressView.isHidden = true
+                }
+            }
         }
         do {
-            let response = try await imageTask?.response
-            guard let response else {
-                return false
+            let response = try await task.response
+            let isCurrent = imageTask === task && imageTaskGeneration == pageGeneration
+            if isCurrent {
+                setPageImage(response.image, gifData: response.container.type == .gif ? response.container.data : nil)
             }
-            setPageImage(response.image, gifData: response.container.type == .gif ? response.container.data : nil)
-            completion?(true)
-            return true
+            drainCompletions(true)
+            return isCurrent
         } catch {
             // we can still send to image processor even if the request failed
             if request.userInfo[.processesKey] as? Bool == true {
@@ -300,18 +356,21 @@ extension ReaderPageView {
                             result = nil
                     }
                     if let result {
-                        setPageImage(result.image, gifData: result.type == .gif ? result.data : nil)
-                        completion?(true)
-                        return true
+                        let isCurrent = imageTask === task && imageTaskGeneration == pageGeneration
+                        if isCurrent {
+                            setPageImage(result.image, gifData: result.type == .gif ? result.data : nil)
+                        }
+                        drainCompletions(true)
+                        return isCurrent
                     }
                 }
             }
-            completion?(false)
+            drainCompletions(false)
             return false
         }
     }
 
-    func setPageImage(base64: String, key: Int) async -> Bool {
+    func setPageImage(base64: String, key: String, generation: Int) async -> Bool {
         // remove text view if it exists
         if let textView {
             textView.view.removeFromSuperview()
@@ -331,6 +390,7 @@ extension ReaderPageView {
 
         if ImagePipeline.shared.cache.containsCachedImage(for: request) {
             let imageContainer = ImagePipeline.shared.cache.cachedImage(for: request)
+            guard generation == pageGeneration else { return false }
             setPageImage(imageContainer?.image)
             return true
         }
@@ -366,12 +426,13 @@ extension ReaderPageView {
         guard let image else { return false }
 
         ImagePipeline.shared.cache.storeCachedImage(ImageContainer(image: image), for: request)
+        guard generation == pageGeneration else { return false }
         setPageImage(image)
 
         return true
     }
 
-    func setPageImage(zipURL: URL, filePath: String) async -> Bool {
+    func setPageImage(zipURL: URL, filePath: String, generation: Int) async -> Bool {
         guard let extractedURL = await temporaryPageStore.storeArchiveEntry(
             from: zipURL,
             path: filePath
@@ -382,7 +443,8 @@ extension ReaderPageView {
         if filePath.lowercased().hasSuffix(".txt") {
             guard
                 let data = try? Data(contentsOf: extractedURL),
-                let text = String(data: data, encoding: .utf8)
+                let text = String(data: data, encoding: .utf8),
+                generation == pageGeneration
             else {
                 return false
             }
@@ -397,7 +459,7 @@ extension ReaderPageView {
             self.textView = nil
         }
 
-        return await setPageImage(url: extractedURL)
+        return await setPageImage(url: extractedURL, generation: generation)
     }
 
     // match image constraints with image size
@@ -614,7 +676,10 @@ extension ReaderPageView {
         // Clear the current image to show loading state
         imageView.image = nil
 
-        // Reload the image using the original page data
+        // Reload the image using the original page data; force it
+        // past the join-the-in-flight-load path, whose result is
+        // exactly what the reload is trying to replace
+        forceReloadNextSetPage = true
         return await setPage(currentPage, sourceId: sourceId)
     }
 
@@ -631,21 +696,15 @@ extension ReaderPageView {
             }
         }
         if currentPage.base64 != nil {
-            // For base64 images
-            let fullKey = "\(currentPage.hashValue)-\(settingsKey)"
-            let request = ImageRequest(id: fullKey, data: { Data() })
-            ImagePipeline.shared.cache.removeCachedImage(for: request)
-        }
-        if let zipURL = currentPage.zipURL, let url = URL(string: zipURL), let filePath = currentPage.imageURL {
-            // For zip file images
-            var hasher = Hasher()
-            hasher.combine(url)
-            hasher.combine(filePath)
-            let key = String(hasher.finalize())
+            // For base64 images, under the same identity key the
+            // load stored it with
+            let key = "\(currentPage.sourceId)|\(currentPage.chapterId)|\(currentPage.index)"
             let fullKey = "\(key)-\(settingsKey)"
             let request = ImageRequest(id: fullKey, data: { Data() })
             ImagePipeline.shared.cache.removeCachedImage(for: request)
         }
+        // zip pages load through the extracted file's url request,
+        // which the currentImageRequest branch above already clears
     }
 
     /// Splits the current image into left and right halves

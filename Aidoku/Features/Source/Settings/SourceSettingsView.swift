@@ -15,6 +15,8 @@ struct SourceSettingsView: View {
     @State private var settings: [Setting] = []
     @State private var showingClearCacheConfirm = false
     @State private var showingResetAlert = false
+    @State private var showingDeleteConfirm = false
+    @State private var isDeleting = false
     @State private var error: Error?
 
     @EnvironmentObject var path: NavigationCoordinator
@@ -68,6 +70,17 @@ struct SourceSettingsView: View {
                         showingResetAlert = true
                     }
                 }
+
+                // delete this source (glak: the source list
+                // is a plain system menu again, which has no
+                // per-item long-press, so deletion lives here
+                // at the bottom of source settings)
+                Button(role: .destructive) {
+                    showingDeleteConfirm = true
+                } label: {
+                    Text(NSLocalizedString("DELETE"))
+                }
+                .disabled(isDeleting)
             }
         }
         .scrollDismissesKeyboardImmediately()
@@ -103,6 +116,20 @@ struct SourceSettingsView: View {
         } message: {
             Text(String(format: NSLocalizedString("RESET_SETTINGS_CONFIRM_%@"), source.name))
         }
+        .alert(deleteConfirmTitle, isPresented: $showingDeleteConfirm) {
+            Button(NSLocalizedString("CANCEL"), role: .cancel) {}
+            Button(NSLocalizedString("DELETE"), role: .destructive) {
+                Task {
+                    await deleteSource()
+                }
+            }
+        } message: {
+            if isLocalSource {
+                // deleting the local source also deletes
+                // every imported local file
+                Text(NSLocalizedString("REMOVE_LOCAL_SOURCE_TEXT"))
+            }
+        }
         .confirmationDialogOrAlert(NSLocalizedString("CLEAR_SOURCE_CACHE"), isPresented: $showingClearCacheConfirm, titleVisibility: .visible) {
             Button(NSLocalizedString("CLEAR"), role: .destructive) {
                 Task {
@@ -112,6 +139,30 @@ struct SourceSettingsView: View {
         } message: {
             Text(NSLocalizedString("CLEAR_SOURCE_CACHE_TEXT"))
         }
+    }
+
+    private var isLocalSource: Bool {
+        source.id == LocalSourceRunner.sourceKey
+    }
+
+    private var deleteConfirmTitle: String {
+        isLocalSource
+            ? NSLocalizedString("REMOVE_LOCAL_SOURCE")
+            : "\(NSLocalizedString("DELETE"))「\(source.name)」？"
+    }
+
+    func deleteSource() async {
+        guard !isDeleting else { return }
+        isDeleting = true
+        if isLocalSource {
+            await LocalFileManager.shared.removeAllLocalFiles()
+        }
+        // not skipUpdateNotification: the browse page hears
+        // the source-list change and, if this was its
+        // current source, drops it and switches to the
+        // first remaining source (or the empty state)
+        await SourceManager.shared.remove(sourceKey: source.key)
+        path.dismiss()
     }
 
     func loadSettings() async {

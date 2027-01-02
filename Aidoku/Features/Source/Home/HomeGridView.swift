@@ -391,11 +391,13 @@ struct HomeGridView: View {
         let newIsWaterfall = layout == .waterfall
         let landscape = Self.isLandscape
         let effectiveWidth = width ?? layoutWidth
-        let newItemsPerRow = OldMangaCollectionViewController.getGridItemsPerRow(
+        // clamped: a custom-rows setting of 0 would build
+        // an empty column set (and divide by it below)
+        let newItemsPerRow = max(1, OldMangaCollectionViewController.getGridItemsPerRow(
             containerWidth: effectiveWidth,
             isLandscape: landscape,
             layout: layout
-        )
+        ))
         // only touch the state when the result actually changed: assigning
         // the same values still invalidates the view, and a grid rebuilt
         // for no reason makes the scroll view drop its position (the page
@@ -414,11 +416,11 @@ struct HomeGridView: View {
         let availableWidth: CGFloat
 
         private var itemsPerRow: Int {
-            OldMangaCollectionViewController.getGridItemsPerRow(
+            max(1, OldMangaCollectionViewController.getGridItemsPerRow(
                 containerWidth: containerWidth,
                 isLandscape: HomeGridView.isLandscape,
                 layout: AppSettings.appearance.layout.get()
-            )
+            ))
         }
 
         var body: some View {

@@ -209,14 +209,14 @@ class ReaderPagedViewController: BaseObservingViewController {
 
 extension ReaderPagedViewController {
     func loadPageControllers(chapter: AidokuRunner.Chapter) {
-        guard !viewModel.pages.isEmpty else { return } // TODO: handle zero pages
-
         // if transitioning from an adjacent chapter, keep the existing pages
+        // (only if both the old and new chapter have pages, displayPageCount isn't updated yet)
+        let canReusePages = !viewModel.pages.isEmpty && displayPageCount > 0
         var firstPageController: ReaderPageViewController?
         var lastPageController: ReaderPageViewController?
         var nextChapterPreviewController: ReaderPageViewController?
         var previousChapterPreviewController: ReaderPageViewController?
-        if chapter == previousChapter {
+        if canReusePages && chapter == previousChapter {
             lastPageController = pageViewControllers.first
             nextChapterPreviewController = pageViewControllers[2]
 
@@ -224,7 +224,7 @@ extension ReaderPagedViewController {
                 splitPages[viewModel.pages.count] = previousPreviewSplitPages
                 self.previousPreviewSplitPages = nil
             }
-        } else if chapter == nextChapter {
+        } else if canReusePages && chapter == nextChapter {
             firstPageController = pageViewControllers.last
             previousChapterPreviewController = pageViewControllers[pageViewControllers.count - 3]
 
@@ -922,38 +922,39 @@ extension ReaderPagedViewController: ReaderReaderDelegate {
     func loadChapter(startPage: Int, isChapterChange: Bool = true) async {
         guard let chapter else { return }
         await viewModel.loadPages(chapter: chapter)
+        // a newer chapter switch happened while loading; its load
+        // owns the page controllers now
+        guard self.chapter == chapter else { return }
         delegate?.setPages(viewModel.pages)
-        if !viewModel.pages.isEmpty {
-            await MainActor.run {
-                if !isChapterChange, let key = splitPageCacheKey {
-                    Self.splitStore[key] = nil
-                }
-                splitPages = [:]
-
-                updatePageLayout()
-                loadPageControllers(chapter: chapter)
-
-                if isChapterChange {
-                    resetIsolation()
-                }
-
-                let clampedStart = max(startPage, 1)
-                let targetPage: Int
-                if
-                    splitWideImages,
-                    let key = splitPageCacheKey,
-                    let pos = savedSplitPosition(for: key),
-                    pos.page == clampedStart,
-                    splitPages[pos.page] != nil
-                {
-                    let first = firstDisplayPage(forActual: pos.page)
-                    let last = lastDisplayPage(forActual: pos.page)
-                    targetPage = min(first + pos.offset, last)
-                } else {
-                    targetPage = firstDisplayPage(forActual: clampedStart)
-                }
-                move(toPage: max(1, min(targetPage, displayPageCount)), animated: false)
+        await MainActor.run {
+            if !isChapterChange, let key = splitPageCacheKey {
+                Self.splitStore[key] = nil
             }
+            splitPages = [:]
+
+            updatePageLayout()
+            loadPageControllers(chapter: chapter)
+
+            if isChapterChange {
+                resetIsolation()
+            }
+
+            let clampedStart = max(startPage, 1)
+            let targetPage: Int
+            if
+                splitWideImages,
+                let key = splitPageCacheKey,
+                let pos = savedSplitPosition(for: key),
+                pos.page == clampedStart,
+                splitPages[pos.page] != nil
+            {
+                let first = firstDisplayPage(forActual: pos.page)
+                let last = lastDisplayPage(forActual: pos.page)
+                targetPage = min(first + pos.offset, last)
+            } else {
+                targetPage = firstDisplayPage(forActual: clampedStart)
+            }
+            move(toPage: max(1, min(targetPage, displayPageCount)), animated: false)
         }
     }
 

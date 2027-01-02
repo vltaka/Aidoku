@@ -70,6 +70,15 @@ struct HeroCarouselView: View {
     // can never report afterwards and overwrite the tint of
     // whatever replaced this carousel
     @State private var tintRetryGeneration = 0
+    // last position the tint was reported for, to tell a
+    // scroll-driven frame (tint tracks it unanimated) from a
+    // discrete jump (reset / item-count change, tint fades)
+    @State private var lastTintPosition: Double = 0
+    // average cover colors by cover URL: reportTint runs on
+    // every scroll frame, and re-deriving a cover's average
+    // color (a 1x1 draw of the downsampled image) twice per
+    // frame is pure repeat work for the same two covers
+    @State private var tintColorCache: [String: UIColor] = [:]
 
     @ObservedObject private var titleStore = TitleTranslationStore.shared
     // reserved title-block height, scaled with Dynamic Type:
@@ -256,7 +265,12 @@ struct HeroCarouselView: View {
         // fixed 5s auto-advance; a manual swipe/tap bumps
         // timerResetID, restarting this task so the next
         // advance lands a full 5s after release (glak)
-        .task(id: timerResetID) {
+        // the id carries the item count and scene phase too:
+        // a task closure captures the view values from when it
+        // started, so a carousel that grows from one cover to
+        // many (or backgrounds) would otherwise keep judging
+        // auto-advance by the stale count/phase forever
+        .task(id: "\(timerResetID)|\(items.count)|\(scenePhase)") {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { return }
@@ -268,8 +282,19 @@ struct HeroCarouselView: View {
                 scrollCommand = .init(id: scrollCommandID, action: .advance(1))
             }
         }
-        .onChange(of: position) { _ in
-            reportTint(animated: !isDragging)
+        .onChange(of: position) { newPosition in
+            // scroll-driven frames (drag, auto-advance and
+            // side-tap animations alike) move in small steps,
+            // including across the ring wrap: the tint tracks
+            // them unanimated instead of starting a fresh
+            // 0.45s fade on every frame. A discrete jump
+            // (reset, item-count normalization) still fades
+            var delta = abs(newPosition - lastTintPosition)
+            if items.count > 1, delta <= Double(items.count) {
+                delta = min(delta, Double(items.count) - delta)
+            }
+            lastTintPosition = newPosition
+            reportTint(animated: delta > 0.5)
         }
         .onChange(of: resetID) { _ in
             position = 0
@@ -470,7 +495,17 @@ struct HeroCarouselView: View {
         func color(at rawIndex: Int) -> UIColor? {
             let idx = ((rawIndex % items.count) + items.count) % items.count
             let cover = items[idx].cover ?? ""
-            return CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500)?.averageColor
+            if let cached = tintColorCache[cover] {
+                return cached
+            }
+            guard let color = CoverImageMemoryCache.shared
+                .image(for: cover, downsampleWidth: 500)?.averageColor
+            else { return nil }
+            if tintColorCache.count > 32 {
+                tintColorCache.removeAll()
+            }
+            tintColorCache[cover] = color
+            return color
         }
         if fraction < 0.01 || items.count == 1 {
             if let color = color(at: lower) {
@@ -536,7 +571,7 @@ struct HeroCarouselView: View {
             ) != nil {
                 tintRetryKey = nil
                 reportTint(animated: animated)
-            } else if attempt < 24 {
+            } else if attempt < 120 {
                 scheduleTintRetry(
                     key: key,
                     animated: animated,
@@ -632,9 +667,15 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         coordinator.onTap = onTap
         scrollView.hitWidth = hitWidth
         coordinator.configure(scrollView, step: step, itemCount: itemCount)
-        if let command, command.id != coordinator.lastCommandID {
+        if let command, command.id != coordinator.lastCommandID,
+           coordinator.execute(command.action, in: scrollView) {
+            // only consume the command once it actually ran:
+            // one issued before the overlay was configured
+            // (zero step) must still apply on the update that
+            // configures it, or a reset/sync is silently lost
+            // and the overlay sits on a different cover than
+            // the one rendered
             coordinator.lastCommandID = command.id
-            coordinator.execute(command.action, in: scrollView)
         }
     }
 
@@ -684,7 +725,17 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
         }
 
         func configure(_ scrollView: PagingScrollView, step: CGFloat, itemCount: Int) {
-            guard step > 0, itemCount > 0 else { return }
+            guard step > 0 else { return }
+            guard itemCount > 0 else {
+                // no items: stop scrolling the previous ring's
+                // content and forget the configuration, so the
+                // next non-empty draw re-centers from scratch
+                scrollView.isScrollEnabled = false
+                self.itemCount = 0
+                configured = false
+                lastReportedPosition = nil
+                return
+            }
             scrollView.isScrollEnabled = itemCount > 1
             let sizeChanged = step != self.step || itemCount != self.itemCount
             guard !configured || sizeChanged else { return }
@@ -747,13 +798,21 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
             (Self.copies / 2) * count
         }
 
-        func execute(_ action: Command.Action, in scrollView: PagingScrollView) {
+        @discardableResult
+        func execute(_ action: Command.Action, in scrollView: PagingScrollView) -> Bool {
             // reset must also run for a single item, or the
             // overlay keeps the previous source's offset
-            guard configured, step > 0, itemCount > 0 else { return }
-            if itemCount == 1, case .advance(_) = action { return }
+            guard configured, step > 0, itemCount > 0 else { return false }
+            if itemCount == 1, case .advance(_) = action { return true }
             switch action {
             case .advance(let delta):
+                // the ring copies are finite: 5s auto-advance
+                // reaches the last copy in ~35 minutes, after
+                // which the offset clamps and the carousel
+                // sticks on one cover. Re-center on the middle
+                // copy (same ring position, invisible) whenever
+                // the target would leave the safe middle range
+                recenterIfNeeded(in: scrollView, targetDelta: delta)
                 let page = Int((scrollView.contentOffset.x / step).rounded()) + delta
                 scrollView.setContentOffset(
                     CGPoint(x: CGFloat(page) * step, y: 0),
@@ -783,6 +842,38 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
                 scrollView.delegate = delegate
                 lastReportedPosition = normalized
             }
+            return true
+        }
+
+        /// Jump back to the middle copy of the ring when the
+        /// current (or targeted) page drifts toward either
+        /// end of the finite copies. The ring position is
+        /// preserved exactly, so nothing on screen moves.
+        private func recenterIfNeeded(
+            in scrollView: PagingScrollView,
+            targetDelta: Int = 0
+        ) {
+            guard configured, step > 0, itemCount > 1 else { return }
+            let page = scrollView.contentOffset.x / step
+            let margin = CGFloat(itemCount * 10)
+            let maxPage = CGFloat(itemCount * Self.copies - 1)
+            guard page + CGFloat(targetDelta) < margin
+                || page + CGFloat(targetDelta) > maxPage - margin
+            else { return }
+            let count = CGFloat(itemCount)
+            var position = (page - CGFloat(middlePage))
+                .truncatingRemainder(dividingBy: count)
+            if position < 0 {
+                position += count
+            }
+            let delegate = scrollView.delegate
+            scrollView.delegate = nil
+            scrollView.contentOffset = CGPoint(
+                x: (CGFloat(middlePage) + position) * step,
+                y: 0
+            )
+            scrollView.delegate = delegate
+            lastReportedPosition = Double(position)
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -842,10 +933,16 @@ private struct CarouselPagingOverlay: UIViewRepresentable {
 
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             onDragState(false)
+            if let scrollView = scrollView as? PagingScrollView {
+                recenterIfNeeded(in: scrollView)
+            }
         }
 
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
             onDragState(false)
+            if let scrollView = scrollView as? PagingScrollView {
+                recenterIfNeeded(in: scrollView)
+            }
         }
 
         // MARK: UIGestureRecognizerDelegate

@@ -51,6 +51,7 @@ struct HomeListView: View {
     private let usesBookmarksState: Bool
 
     @State private var loadingMore = false
+    @State private var loadMoreGeneration = 0
     @State private var bookmarkedItemsState: Set<String> = .init()
     @State private var loadedBookmarks: Bool
     @State private var coverHeight: CGFloat = 100
@@ -242,9 +243,11 @@ struct HomeListView: View {
                 .onChange(of: entries) { _ in
                     loadingMore = false
                     Task {
-                        if !loadedBookmarks {
-                            await loadBookmarked()
-                        }
+                        // always, not only the first time:
+                        // appended pages' bookmark ribbons
+                        // were never loaded once the first
+                        // page had set loadedBookmarks
+                        await loadBookmarked()
                     }
                 }
             }
@@ -258,6 +261,18 @@ struct HomeListView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .init(AppSettings.appearance.verticalTitleSize.key))) { _ in
             titleCellSize = CGFloat(AppSettings.appearance.verticalTitleSize.get())
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .addToLibrary)) { notification in
+            guard usesBookmarksState,
+                  let id = notification.object as? MangaIdentifier,
+                  id.sourceKey == source.key else { return }
+            bookmarkedItemsState.insert(id.mangaKey)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .removeFromLibrary)) { notification in
+            guard usesBookmarksState,
+                  let id = notification.object as? MangaIdentifier,
+                  id.sourceKey == source.key else { return }
+            bookmarkedItemsState.remove(id.mangaKey)
         }
         .background {
             if #available(iOS 18.0, *) {
@@ -292,16 +307,30 @@ struct HomeListView: View {
 
     @ContentBuilder
     var loadMoreView: some View {
-        if loadingMore {
-            EmptyView()
-        } else {
+        // no spacer at all without a load-more (home
+        // sections, end of listing): it used to sit in the
+        // list triggering a no-op, and a load that added
+        // nothing (failure, end) left loadingMore set
+        // forever, wedging pagination until the view was
+        // rebuilt. Mirrors HomeGridView: entries changing
+        // resets the flag at once, otherwise a paused reset
+        // keeps the page retryable without a tight loop
+        if !loadingMore, !entries.isEmpty, let loadMore {
             Spacer()
                 .onAppear {
                     loadingMore = true
-                    Task {
-                        await loadMore?()
+                    loadMoreGeneration += 1
+                    let generation = loadMoreGeneration
+                    Task { @MainActor in
+                        await loadMore()
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if generation == loadMoreGeneration {
+                            loadingMore = false
+                        }
                     }
                 }
+        } else {
+            EmptyView()
         }
     }
 
@@ -460,7 +489,8 @@ struct HomeListView: View {
 
     func loadBookmarked() async {
         guard !entries.isEmpty, usesBookmarksState else { return }
-        bookmarkedItemsState = await CoreDataManager.shared.container.performBackgroundTask { context in
+        let snapshot = entries
+        let loaded = await CoreDataManager.shared.container.performBackgroundTask { context in
             var keys: Set<String> = .init()
             for entry in entries {
                 let mangaId: MangaIdentifier? = switch entry.value {
@@ -478,6 +508,10 @@ struct HomeListView: View {
             }
             return keys
         }
+        // a slower load for older entries must not overwrite
+        // the ribbons of the entries now on screen
+        guard entries == snapshot else { return }
+        bookmarkedItemsState = loaded
         loadedBookmarks = true
     }
 

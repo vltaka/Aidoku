@@ -132,7 +132,13 @@ class MangaWaterfallCell: UICollectionViewCell {
     private var tags: [String] = []
 
     private var url: String?
+    private var requestedCoverUrl: URL?
+    private var downsampleWidth: CGFloat = 0
     private var imageTask: ImageTask?
+    // bumped on every new load and on reuse, so a load that resumes
+    // after the cell moved on to another cover can tell it is stale
+    // even when the manga identity stayed the same (cover changed)
+    private var loadGeneration = 0
     var isEditing = false
 
     override init(frame: CGRect) {
@@ -245,6 +251,17 @@ class MangaWaterfallCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         let width = contentView.bounds.width
+        // reload the cover if the cell got wider than it was
+        // downsampled for (e.g. fewer columns), like the grid cell
+        if let requestedCoverUrl, width > downsampleWidth, downsampleWidth > 0 {
+            downsampleWidth = width
+            imageTask?.cancel()
+            imageTask = nil
+            Task {
+                guard self.requestedCoverUrl == requestedCoverUrl else { return }
+                await loadImage(url: requestedCoverUrl)
+            }
+        }
         // the cover takes whatever height the layout gave the cell
         // minus the full measured title/tag block, so the title always
         // sits complete inside the cell even when this cell was
@@ -330,10 +347,15 @@ class MangaWaterfallCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        loadGeneration += 1
+        imageView.stopAnimatingGIF()
         imageView.image = UIImage(named: "MangaPlaceholder")
         imageTask?.cancel()
         imageTask = nil
         url = nil
+        requestedCoverUrl = nil
+        downsampleWidth = 0
+        identifier = nil
         highlightView.alpha = 0
         titleLabel.text = nil
         chipsView.tags = []
@@ -398,16 +420,30 @@ extension MangaWaterfallCell {
 
 extension MangaWaterfallCell {
     func loadImage(url: URL?) async {
-        guard let url else { return }
+        guard let url else {
+            loadGeneration += 1
+            imageTask?.cancel()
+            imageTask = nil
+            requestedCoverUrl = nil
+            self.url = nil
+            imageView.stopAnimatingGIF()
+            imageView.image = UIImage(named: "MangaPlaceholder")
+            return
+        }
         let coverUrlString = url.absoluteString
         // the identity this load belongs to. prepareForReuse can't
         // cancel a load that's suspended at one of the awaits below,
         // so when it resumes after the cell was reused for another
         // manga it must stand down instead of overwriting the new
         // cell's url/task — which painted the previous manga's cover
-        // into the reused cell and discarded the new cell's own load
+        // into the reused cell and discarded the new cell's own load.
+        // The generation covers the same-manga case (cover url
+        // changed while a load was in flight), which the identity
+        // alone can't tell apart.
         let expectedIdentifier = identifier
-        let cacheWidth = bounds.width
+        // a cell that hasn't been laid out yet has no width; fall
+        // back to a sane cover width instead of downsampling to ~0
+        let cacheWidth = bounds.width > 0 ? bounds.width : 400
         // Recreated cells can appear during an iPad foreground relayout.
         // Show the last displayed cover before any asynchronous source work.
         let displayedImage = CoverImageMemoryCache.shared.image(for: coverUrlString, downsampleWidth: cacheWidth)
@@ -415,35 +451,59 @@ extension MangaWaterfallCell {
             imageView.image = displayedImage
         }
 
-        if let imageTask, imageTask.state == .running {
+        // the same cover is already loading; a different cover must
+        // not be blocked by the previous cover's task
+        if let imageTask, imageTask.state == .running, requestedCoverUrl == url {
             return
         }
+        loadGeneration += 1
+        let generation = loadGeneration
+        imageTask?.cancel()
+        imageTask = nil
+        requestedCoverUrl = url
+        downsampleWidth = cacheWidth
 
         self.imageView.stopAnimatingGIF()
+        if let displayedImage {
+            imageView.image = displayedImage
+        }
 
         let source: AidokuRunner.Source? = if let sourceKey = identifier?.sourceKey {
             await SourceManager.shared.source(for: sourceKey)
         } else {
             nil
         }
-        guard identifier == expectedIdentifier else { return }
+        guard generation == loadGeneration, identifier == expectedIdentifier else { return }
 
         var urlRequest = URLRequest(url: url)
         var cached = ImagePipeline.shared.cache.containsCachedImage(for: .init(urlRequest: urlRequest))
 
-        if !cached {
+        if let sharedRequest = CoverRequestCache.shared.request(
+            sourceKey: expectedIdentifier?.sourceKey,
+            url: coverUrlString
+        ), let sharedUrlRequest = sharedRequest.urlRequest {
+            // another surface already built this cover's request;
+            // rebuilding it would queue behind the source's serial
+            // work for no benefit
+            urlRequest = sharedUrlRequest
+        } else if !cached {
             if let fileUrl = url.toAidokuFileUrl() {
                 urlRequest = URLRequest(url: fileUrl)
             } else if let source, !url.isFileURL {
                 urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
             }
+            CoverRequestCache.shared.store(
+                ImageRequest(urlRequest: urlRequest),
+                sourceKey: expectedIdentifier?.sourceKey,
+                url: coverUrlString
+            )
         }
 
-        guard identifier == expectedIdentifier else { return }
+        guard generation == loadGeneration, identifier == expectedIdentifier else { return }
 
         self.url = (urlRequest.url ?? url).absoluteString
 
-        var processors: [ImageProcessing] = [DownsampleProcessor(width: bounds.width)]
+        var processors: [ImageProcessing] = [DownsampleProcessor(width: cacheWidth)]
         if let source, source.features.processesCovers {
             processors.append(CoverInterceptorProcessor(source: source))
         }
@@ -457,7 +517,7 @@ extension MangaWaterfallCell {
         cached = cached || ImagePipeline.shared.cache.containsCachedImage(for: request)
 
         imageTask = ImagePipeline.shared.loadImage(with: request) { [weak self] result in
-            guard let self else { return }
+            guard let self, generation == self.loadGeneration else { return }
             switch result {
                 case .success(let response):
                     if response.request.imageID != self.url {
@@ -465,7 +525,7 @@ extension MangaWaterfallCell {
                     }
                     CoverAspectCache.shared.record(url: coverUrlString, size: response.image.size)
                     Task { @MainActor in
-                        guard self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
+                        guard generation == self.loadGeneration, self.identifier == expectedIdentifier, response.request.imageID == self.url else { return }
                         CoverImageMemoryCache.shared.store(response.image, for: coverUrlString, downsampleWidth: cacheWidth)
                         if cached || displayedImage != nil {
                             self.imageView.image = response.image
@@ -479,14 +539,22 @@ extension MangaWaterfallCell {
                         }
                     }
                 case .failure(let error):
-                    imageTask = nil
-                    guard let identifier else { return }
+                    self.imageTask = nil
+                    // the failed cover's shared request must not be
+                    // handed to the next cell (expired signatures)
+                    CoverRequestCache.shared.evict(
+                        sourceKey: expectedIdentifier?.sourceKey,
+                        url: coverUrlString
+                    )
+                    guard let expectedIdentifier else { return }
                     Task { @MainActor [weak self] in
                         guard
-                            let newUrl = await CoverRecovery.recover(from: error, identifier: identifier),
-                            self?.identifier == identifier
+                            let newUrl = await CoverRecovery.recover(from: error, identifier: expectedIdentifier),
+                            let self,
+                            generation == self.loadGeneration,
+                            self.identifier == expectedIdentifier
                         else { return }
-                        await self?.loadImage(url: newUrl)
+                        await self.loadImage(url: newUrl)
                     }
             }
         }
