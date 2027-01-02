@@ -88,8 +88,47 @@ class SourceSearchViewController: MangaCollectionViewController {
         return bar
     }()
 
+    /// Shown when a search lands with no entries: without
+    /// it an empty result was a blank page, indistinguishable
+    /// from a load that never finished. The grouped search
+    /// already shows this same view for its empty state.
+    private lazy var emptyHostingController = UIHostingController(
+        rootView: AnyView(UnavailableView.search(text: ""))
+    )
+
+    private func updateEmptyView() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // only a finished, successful search with nothing
+        // in it is "no results": loading shows the
+        // skeleton, a first-page failure the error view,
+        // and an empty-page streak the load-more retry bar
+        // (more pages may still hold entries). An empty
+        // query in requiresQuery mode shows history in the
+        // parent instead of this grid.
+        let showsEmpty = viewModel.entries.isEmpty
+            && !viewModel.loadingInitial
+            && viewModel.error == nil
+            && viewModel.loadMoreError == nil
+            && (!query.isEmpty || !viewModel.requiresQuery)
+        if showsEmpty {
+            emptyHostingController.rootView = AnyView(
+                UnavailableView.search(text: query)
+            )
+        }
+        emptyHostingController.view.isHidden = !showsEmpty
+    }
+
     override func configure() {
         super.configure()
+
+        emptyHostingController.view.backgroundColor = .clear
+        // display only: pull-to-refresh and scrolling the
+        // (empty) collection must keep working through it
+        emptyHostingController.view.isUserInteractionEnabled = false
+        emptyHostingController.view.isHidden = true
+        addChild(emptyHostingController)
+        view.addSubview(emptyHostingController.view)
+        emptyHostingController.didMove(toParent: self)
 
         errorView.onRetry = { [weak self] in
             guard let self else { return }
@@ -106,6 +145,14 @@ class SourceSearchViewController: MangaCollectionViewController {
 
     override func constrain() {
         super.constrain()
+
+        emptyHostingController.view.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            emptyHostingController.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            emptyHostingController.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            emptyHostingController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            emptyHostingController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
 
         loadMoreErrorBar.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -194,6 +241,12 @@ class SourceSearchViewController: MangaCollectionViewController {
                 } else {
                     self.hideLoadingView()
                 }
+                // @Published sinks run before the new value
+                // lands on the view model, so read it next
+                // runloop turn, once every state is current
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateEmptyView()
+                }
             }
             .store(in: &cancellables)
 
@@ -203,6 +256,9 @@ class SourceSearchViewController: MangaCollectionViewController {
                 // a failed later page keeps the loaded entries;
                 // only the footer bar appears, with the retry
                 self.setLoadMoreErrorBarVisible(error != nil)
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateEmptyView()
+                }
             }
             .store(in: &cancellables)
 
@@ -213,6 +269,7 @@ class SourceSearchViewController: MangaCollectionViewController {
                     if self.viewModel.error == nil {
                         self.updateDataSource()
                     }
+                    self.updateEmptyView()
                 }
             }
             .store(in: &cancellables)
@@ -226,6 +283,9 @@ class SourceSearchViewController: MangaCollectionViewController {
                     self.clearEntries()
                 } else {
                     self.errorView.hide()
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateEmptyView()
                 }
             }
             .store(in: &cancellables)

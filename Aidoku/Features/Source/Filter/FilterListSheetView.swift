@@ -18,6 +18,11 @@ struct FilterListSheetView: View {
     @State private var newSearch: String?
     @State private var newEnabledFilters: [FilterValue]
     @State private var savedSearches: [SavedSearch]
+    /// Names that existed when the sheet opened: in
+    /// incognito only deletions of these may persist,
+    /// never a newly saved search (see saveSavedSearches)
+    private let initialSavedSearchNames: Set<String>
+    @State private var hasRangeError = false
     @State private var showConfirm = false
     @State private var showSaveErrorAlert = false
     @State private var discardChanges = false
@@ -41,8 +46,10 @@ struct FilterListSheetView: View {
             let data = UserDefaults.standard.data(forKey: "\(sourceKey).savedSearches")
             let decodedSearches = data.flatMap { try? JSONDecoder().decode([SavedSearch].self, from: $0) }
             self._savedSearches = State(initialValue: decodedSearches ?? [])
+            self.initialSavedSearchNames = Set((decodedSearches ?? []).map { $0.name })
         } else {
             self._savedSearches = State(initialValue: [])
+            self.initialSavedSearchNames = []
         }
     }
 
@@ -59,7 +66,8 @@ struct FilterListSheetView: View {
                         filters: filters,
                         newSearch: $newSearch,
                         enabledFilters: $newEnabledFilters,
-                        savedSearches: $savedSearches
+                        savedSearches: $savedSearches,
+                        hasRangeError: $hasRangeError
                     )
                 }
             }
@@ -85,11 +93,21 @@ struct FilterListSheetView: View {
             }
             .onDisappear {
                 saveSavedSearches()
-                guard !discardChanges, newEnabledFilters != enabledFilters || newSearch != nil else { return }
+                // a saved search can carry entries the
+                // current definition no longer offers;
+                // prune before they reach the caller (an
+                // empty definition here means "not loaded",
+                // not "no filters", so it prunes nothing —
+                // the header's own load already cleaned a
+                // truly filterless source)
+                let appliedFilters = filters.isEmpty
+                    ? newEnabledFilters
+                    : FilterHeaderView.prunedFilters(newEnabledFilters, against: filters)
+                guard !discardChanges, appliedFilters != enabledFilters || newSearch != nil else { return }
                 if let newSearch {
                     search = newSearch
                 }
-                enabledFilters = newEnabledFilters
+                enabledFilters = appliedFilters
             }
 
             if #available(iOS 26.0, *) {
@@ -133,6 +151,11 @@ struct FilterListSheetView: View {
                 dismiss()
             }
             .font(.body.weight(.medium))
+            // an out-of-range value never reaches
+            // newEnabledFilters, so applying would silently
+            // keep the old range; the field already shows
+            // the error, Apply waits until it is fixed
+            .disabled(hasRangeError)
         }
     }
 
@@ -150,7 +173,7 @@ struct FilterListSheetView: View {
 
         ToolbarSpacer(.flexible, placement: .bottomBar)
 
-        if sourceKey != nil {
+        if sourceKey != nil, !incognitoMode.value {
             ToolbarItem(placement: .bottomBar) {
                 Button(NSLocalizedString("SAVE")) {
                     promptSearchSave()
@@ -170,7 +193,7 @@ struct FilterListSheetView: View {
                     dismiss()
                 }
                 Spacer()
-                if sourceKey != nil {
+                if sourceKey != nil, !incognitoMode.value {
                     Button(NSLocalizedString("SAVE")) {
                         promptSearchSave()
                     }
@@ -180,6 +203,9 @@ struct FilterListSheetView: View {
     }
 
     func promptSearchSave() {
+        // modified filters do not persist in incognito,
+        // and a saved search is exactly that, named
+        guard !incognitoMode.value else { return }
         var alertTextField: UITextField?
         UIApplication.shared.appDelegate?.presentAlert(
             title: NSLocalizedString("NAME_SAVED_SEARCH"),
@@ -195,7 +221,9 @@ struct FilterListSheetView: View {
                     let savedSearch = SavedSearch(
                         name: text,
                         search: newSearch ?? search,
-                        filters: newEnabledFilters
+                        filters: filters.isEmpty
+                            ? newEnabledFilters
+                            : FilterHeaderView.prunedFilters(newEnabledFilters, against: filters)
                     )
                     savedSearches.append(savedSearch)
                 }
@@ -214,11 +242,17 @@ struct FilterListSheetView: View {
 
     func saveSavedSearches() {
         guard let sourceKey else { return }
+        // in incognito a search saved before the mode was
+        // switched on (or any other addition) must not
+        // reach disk; deleting a pre-existing saved search
+        // is cleanup, not recording, and still persists
+        let persisted = incognitoMode.value
+            ? savedSearches.filter { initialSavedSearchNames.contains($0.name) }
+            : savedSearches
         let key = "\(sourceKey).savedSearches"
-        if savedSearches.isEmpty {
+        if persisted.isEmpty {
             UserDefaults.standard.removeObject(forKey: key)
-        } else {
-            let data = try? JSONEncoder().encode(savedSearches)
+        } else if let data = try? JSONEncoder().encode(persisted) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }
@@ -231,6 +265,7 @@ private struct FilterListView: View {
     @Binding var newSearch: String?
     @Binding var enabledFilters: [FilterValue]
     @Binding var savedSearches: [SavedSearch]
+    @Binding var hasRangeError: Bool
 
     @State private var text: [String: String]
     @State private var from: [String: Float]
@@ -253,13 +288,15 @@ private struct FilterListView: View {
         showTitles: Bool = true,
         newSearch: Binding<String?>,
         enabledFilters: Binding<[FilterValue]>,
-        savedSearches: Binding<[SavedSearch]>
+        savedSearches: Binding<[SavedSearch]>,
+        hasRangeError: Binding<Bool>
     ) {
         self.filters = filters
         self.showTitles = showTitles
         self._newSearch = newSearch
         self._enabledFilters = enabledFilters
         self._savedSearches = savedSearches
+        self._hasRangeError = hasRangeError
 
         var text: [String: String] = [:]
         var from: [String: Float] = [:]
@@ -418,6 +455,9 @@ private struct FilterListView: View {
         }
         .onChange(of: text) { _ in
             updateTextFilters()
+        }
+        .onChange(of: hasError) { _ in
+            hasRangeError = hasError.values.contains(true)
         }
     }
 
@@ -595,7 +635,10 @@ extension FilterListView {
 
             let included = includedOptions[id, default: value.defaultIncluded ?? []]
             let excluded = excludedOptions[id, default: value.defaultExcluded ?? []]
-            let isDefault = included == (value.defaultIncluded ?? []) && excluded == (value.defaultExcluded ?? [])
+            // set comparison, like FilterHeaderView: order
+            // alone must not make the default an active entry
+            let isDefault = Set(included) == Set(value.defaultIncluded ?? [])
+                && Set(excluded) == Set(value.defaultExcluded ?? [])
             let filterValue = FilterValue.multiselect(id: id, included: included, excluded: excluded)
 
             if let index = enabledFilters.firstIndex(where: { $0.id == filter.id }) {

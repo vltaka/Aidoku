@@ -65,6 +65,11 @@ struct FavoritesView: View {
     // source had no results, because its group never appears.
     @State private var loadedEligibleKeys: [String]?
     @State private var loadedFilterSignature: String?
+    /// What the in-flight load is fetching, so a filter
+    /// change that does not alter the query (a generic pick
+    /// the picked source still passes) does not queue a
+    /// duplicate load behind it on the source's serial queue
+    @State private var loadingQuery: String?
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
@@ -182,10 +187,18 @@ struct FavoritesView: View {
                 // same id is dropped
                 if case let .multiselect(id, included, excluded) = base,
                    case let .multiselect(_, extraIncluded, extraExcluded) = extra {
+                    // the favorite governs its own value: an
+                    // extra pick contradicting it (excluding
+                    // the tapped tag itself) is dropped, not
+                    // sent as included-and-excluded at once
                     merged[0] = .multiselect(
                         id: id,
-                        included: included + extraIncluded.filter { !included.contains($0) },
-                        excluded: excluded + extraExcluded.filter { !excluded.contains($0) }
+                        included: included + extraIncluded.filter {
+                            !included.contains($0) && !excluded.contains($0)
+                        },
+                        excluded: excluded + extraExcluded.filter {
+                            !excluded.contains($0) && !included.contains($0)
+                        }
                     )
                 }
                 continue
@@ -325,10 +338,8 @@ struct FavoritesView: View {
     /// under manage either, and its extra buttons scroll
     /// inside it (compact width shows two, regular six;
     /// iPhone landscape is compact-width but roomy, so it
-    /// gets the regular cap too). The cap carries 2pt of
-    /// trailing padding inside the clip for the badge's
-    /// spill past the last visible disc, which the clip
-    /// otherwise shaves flat. Its minimum is zero, not one
+    /// gets the regular cap too; the caps include the 2pt
+    /// badge room barWidth carries). Its minimum is zero, not one
     /// button: in a narrow split view the segment gives up
     /// its width entirely before the generic segment or
     /// manage is squeezed. Both segments write only their
@@ -355,15 +366,13 @@ struct FavoritesView: View {
                         filters: sourceFilterDefinitions,
                         enabledFilters: $filters
                     )
-                    // badge spill room, inside the clip below
-                    .padding(.trailing, 2)
                     .frame(
                         minWidth: 0,
                         maxWidth: min(
                             FilterHeaderView.barWidth(filters: sourceFilterDefinitions),
                             horizontalSizeClass == .regular
-                                || verticalSizeClass == .compact ? 290 : 90
-                        ) + 2
+                                || verticalSizeClass == .compact ? 292 : 92
+                        )
                     )
                     .clipped()
                     .layoutPriority(-1)
@@ -639,6 +648,19 @@ struct FavoritesView: View {
                 containerWidth: containerWidth,
                 loadMore: group.hasNextPage ? { await loadMore(groupId: group.id) } : nil
             )
+        } else if selection != nil, !resultLoading,
+                  let loadedEligibleKeys, !loadedEligibleKeys.isEmpty {
+            // searched and came back with nothing: say so,
+            // instead of a blank area indistinguishable from
+            // "not loaded yet" (no picked source stays blank
+            // by design — loadedEligibleKeys is empty then)
+            HStack {
+                Spacer()
+                Text(NSLocalizedString("NO_RESULTS"))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.top, 24)
         }
     }
 
@@ -646,6 +668,11 @@ struct FavoritesView: View {
         resultsGeneration += 1
         loadedEligibleKeys = nil
         loadedFilterSignature = nil
+        loadingQuery = nil
+        // the in-flight load's defer only clears the spinner
+        // for its own generation; bumping the generation
+        // without clearing here left it spinning forever
+        resultLoading = false
         selection = nil
         resultGroups = []
     }
@@ -654,6 +681,8 @@ struct FavoritesView: View {
         resultsGeneration += 1
         loadedEligibleKeys = nil
         loadedFilterSignature = nil
+        loadingQuery = nil
+        resultLoading = false
         selection = item
         resultGroups = []
         guard !eligibleSources(for: item).isEmpty else { return }
@@ -672,11 +701,29 @@ struct FavoritesView: View {
             resultsGeneration += 1
             loadedEligibleKeys = eligibleKeys
             loadedFilterSignature = filterSignature
+            loadingQuery = nil
+            // clearing the source picker (or ruling it out)
+            // mid-load: the discarded load will not clear
+            // the spinner, so clear it here or it spins
+            // over the empty area forever
+            resultLoading = false
             resultGroups = []
+            return
+        }
+        // already fetching exactly this query: a generic
+        // pick that changes nothing must not queue a
+        // duplicate behind it
+        if loadingQuery == queryKey(eligibleKeys: eligibleKeys) {
             return
         }
         if loadedEligibleKeys != eligibleKeys
             || loadedFilterSignature != filterSignature {
+            // bump before loading: without it, two filter
+            // changes in a row shared one generation and the
+            // slower earlier load could land over the newer
+            // results (the generation check in loadResults
+            // only helps if something actually bumps it)
+            resultsGeneration += 1
             Task {
                 await loadResults()
             }
@@ -690,6 +737,10 @@ struct FavoritesView: View {
         String(describing: sourceFilterValues)
     }
 
+    private func queryKey(eligibleKeys: [String]) -> String {
+        eligibleKeys.joined(separator: ",") + "|" + filterSignature
+    }
+
     private func loadResults() async {
         guard let selection else { return }
         let generation = resultsGeneration
@@ -700,10 +751,23 @@ struct FavoritesView: View {
             loadedFilterSignature = filterSignature
             return
         }
+        // two refreshes in a row can both schedule a load
+        // before either runs; the second must not fetch the
+        // same query again behind the first
+        let query = queryKey(eligibleKeys: eligible.map { $0.key })
+        if loadingQuery == query {
+            return
+        }
+        if loadedEligibleKeys == eligible.map({ $0.key }),
+           loadedFilterSignature == filterSignature {
+            return
+        }
         resultLoading = true
+        loadingQuery = query
         defer {
             if generation == resultsGeneration {
                 resultLoading = false
+                loadingQuery = nil
             }
         }
 
@@ -865,6 +929,19 @@ struct FavoritesView: View {
             }
         }
 
+        // generic picks can ghost too when the source list
+        // changes (a language no installed source offers any
+        // more): left in, it rules the picked source out
+        // with no menu item showing it
+        let genericValues = filters.filter { Self.genericFilterIds.contains($0.id) }
+        let prunedGeneric = FilterHeaderView.prunedFilters(
+            genericValues,
+            against: filterDefinitions
+        )
+        if prunedGeneric != genericValues {
+            filters = prunedGeneric + sourceFilterValues
+        }
+
         // sources are known now; a favorite tapped before they loaded
         // may have content to show after all
         refreshResultsForFilters()
@@ -889,9 +966,35 @@ struct FavoritesView: View {
         guard let definitions = try? await SearchFilterCache.load(
             source: source,
             timeoutSeconds: 20
-        ) else { return }
+        ) else {
+            // no buttons and no retry left the picked source
+            // filterless until it was re-picked: forget the
+            // key so the next filter change re-runs the
+            // switch branch and loads again. Only when no
+            // buttons are showing — with buttons up, the
+            // branch would also strip the user's picks
+            if pickedSourceKey == key, sourceFilterDefinitions.isEmpty {
+                sourceFilterSourceKey = nil
+            }
+            return
+        }
         // the user may have switched source while this loaded
-        guard sourceFilterSourceKey == key, pickedSourceKey == key else { return }
+        // (a nil key is the failed-load retry above landing
+        // from loadSources; adopt it)
+        guard pickedSourceKey == key,
+              sourceFilterSourceKey == key || sourceFilterSourceKey == nil
+        else { return }
+        sourceFilterSourceKey = key
         sourceFilterDefinitions = Self.usableSourceFilters(definitions)
+        // a refreshed definition can ghost a pick made
+        // against the old one; drop what it cannot account
+        // for instead of sending it invisibly
+        let pruned = FilterHeaderView.prunedFilters(
+            sourceFilterValues,
+            against: sourceFilterDefinitions
+        )
+        if pruned != sourceFilterValues {
+            filters = filters.filter { Self.genericFilterIds.contains($0.id) } + pruned
+        }
     }
 }

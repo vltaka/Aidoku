@@ -26,6 +26,39 @@ class MangaListViewController: MangaCollectionViewController {
 
     private var filterDefinitions: [AidokuRunner.Filter]? {
         didSet {
+            // an author page's preset is the author: the
+            // source's author text field would only fight it
+            // (a second author value for the same id), so it
+            // gets no button — same rule as the favorites
+            // page. The genre filter on a tag page stays:
+            // extra genre picks merge into the preset
+            if let filterDefinitions,
+               baseFilters.contains(where: {
+                   if case let .text(id, _) = $0 { return id == "author" }
+                   return false
+               }) {
+                let stripped = filterDefinitions.filter { $0.id != "author" }
+                if stripped.count != filterDefinitions.count {
+                    self.filterDefinitions = stripped
+                }
+            }
+            // a definition landing or refreshing under
+            // existing picks can ghost them (id gone, type
+            // changed, option removed): drop what it cannot
+            // account for and reload, instead of filtering
+            // invisibly with no button to clear it
+            if let filterDefinitions {
+                let pruned = FilterHeaderView.prunedFilters(
+                    enabledFilters,
+                    against: filterDefinitions
+                )
+                if pruned != enabledFilters {
+                    enabledFilters = pruned
+                    if loaded {
+                        reloadWithFilters()
+                    }
+                }
+            }
             refreshFilterHeader()
         }
     }
@@ -44,6 +77,23 @@ class MangaListViewController: MangaCollectionViewController {
 
     private var favoriteButtonItem: UIBarButtonItem?
     private var favoriteCancellable: AnyCancellable?
+
+    /// Shown while a filter change reloads into an empty
+    /// page: the skeleton only exists for the first load,
+    /// so clearing a filter otherwise left a blank page
+    /// with no sign anything was loading
+    private let reloadIndicator = UIActivityIndicatorView(style: .medium)
+    /// A search that lands with no entries at all otherwise
+    /// leaves the same blank page as one still loading
+    private let emptyLabel: UILabel = {
+        let label = UILabel()
+        label.text = NSLocalizedString("NO_RESULTS")
+        label.font = .preferredFont(forTextStyle: .body)
+        label.textColor = .secondaryLabel
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
 
     private var hashValues: Set<Int> = []
     private var loaded = false
@@ -162,6 +212,10 @@ class MangaListViewController: MangaCollectionViewController {
         }
 
         view.addSubview(loadMoreBar)
+        reloadIndicator.hidesWhenStopped = true
+        reloadIndicator.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(reloadIndicator)
+        view.addSubview(emptyLabel)
 
         updateFavoriteButton()
     }
@@ -185,7 +239,11 @@ class MangaListViewController: MangaCollectionViewController {
             loadMoreBar.trailingAnchor.constraint(
                 lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
                 constant: -16
-            )
+            ),
+            reloadIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reloadIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         ])
     }
 
@@ -228,9 +286,16 @@ class MangaListViewController: MangaCollectionViewController {
             return nil
         }
         if case let .text(id, value) = baseFilters[0], id == "author" {
-            return (.author, value)
+            return value.isEmpty ? nil : (.author, value)
         }
-        return (.tag, title)
+        // a tag page's preset is the genre multiselect
+        // matching the tag; any other preset shape is not a
+        // tag list and must not grow a heart that favorites
+        // the title as a tag
+        if case .multiselect = baseFilters[0] {
+            return (.tag, title)
+        }
+        return nil
     }
 
     /// Show the heart in the top-right for author/tag lists,
@@ -373,14 +438,39 @@ class MangaListViewController: MangaCollectionViewController {
     private func refreshFilterHeader() {
         guard let filterHeaderController else { return }
         filterHeaderController.rootView = makeFilterHeaderView()
-        // size the bar item to the buttons that actually exist:
-        // zero while the filters are still loading (or failed,
-        // or the source simply has none), so no empty gap sits
-        // in the navigation bar then
-        filterBarWidthConstraint?.constant = filterLoadFailed && filterDefinitions == nil
+        updateFilterBarWidth()
+        filterHeaderController.view.invalidateIntrinsicContentSize()
+    }
+
+    /// Size the bar item to the buttons that actually exist:
+    /// zero while the filters are still loading (or failed,
+    /// or the source simply has none), so no empty gap sits
+    /// in the navigation bar then. Capped to what the bar
+    /// can spare beside the back button, a readable title
+    /// and the heart: the natural width (up to 292) on an
+    /// iPhone crushed the title to nothing and pushed the
+    /// heart off; the buttons scroll inside the cap instead
+    private func updateFilterBarWidth() {
+        let desired = filterLoadFailed && filterDefinitions == nil
             ? SearchFilterHeaderView.errorWidth
             : FilterHeaderView.barWidth(filters: filterDefinitions)
-        filterHeaderController.view.invalidateIntrinsicContentSize()
+        var width = desired
+        if desired > 0, let view = viewIfLoaded, view.bounds.width > 0 {
+            width = min(desired, max(42, view.bounds.width - 170))
+        }
+        if let constraint = filterBarWidthConstraint,
+           abs(constraint.constant - width) > 0.5 {
+            constraint.constant = width
+            filterHeaderController?.view.invalidateIntrinsicContentSize()
+        }
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        // rotation / split-view resize changes what the bar
+        // can spare; the guarded write above keeps this from
+        // scheduling layout passes forever
+        updateFilterBarWidth()
     }
 
     private func reloadWithFilters() {
@@ -402,6 +492,8 @@ class MangaListViewController: MangaCollectionViewController {
         nextPage = 1
         hasMore = true
         updateDataSource()
+        emptyLabel.isHidden = true
+        reloadIndicator.startAnimating()
         Task {
             await loadEntries()
         }
@@ -422,6 +514,37 @@ class MangaListViewController: MangaCollectionViewController {
 }
 
 extension MangaListViewController {
+    /// The preset condition plus the user's picks, merged
+    /// per id: sending both entries for one id (the tag's
+    /// genre preset and a genre pick) left the source to
+    /// take whichever it read first — the preset or the
+    /// pick silently ignored. A genre pick merges into the
+    /// preset, the preset's own value governing (excluding
+    /// the page's tag itself is dropped); any other
+    /// same-id pick is dropped, as on the favorites page.
+    private func mergedFilters() -> [FilterValue] {
+        var merged = baseFilters
+        for extra in enabledFilters {
+            guard let index = merged.firstIndex(where: { $0.id == extra.id }) else {
+                merged.append(extra)
+                continue
+            }
+            if case let .multiselect(id, included, excluded) = merged[index],
+               case let .multiselect(_, extraIncluded, extraExcluded) = extra {
+                merged[index] = .multiselect(
+                    id: id,
+                    included: included + extraIncluded.filter {
+                        !included.contains($0) && !excluded.contains($0)
+                    },
+                    excluded: excluded + extraExcluded.filter {
+                        !excluded.contains($0) && !included.contains($0)
+                    }
+                )
+            }
+        }
+        return merged
+    }
+
     func loadEntries() async {
         // needsRetry: a failed/timed-out page (or an empty-page
         // streak) is waiting on its retry entry point; the
@@ -430,13 +553,18 @@ extension MangaListViewController {
         // behind a request still sitting in the source queue
         guard !isLoading, !needsRetry, hasMore else { return }
         isLoading = true
+        // a retry into an empty page (skeleton long gone)
+        // gets the same sign of life as a filter reload
+        if entries.isEmpty, skeletonViewController.parent == nil {
+            reloadIndicator.startAnimating()
+        }
         loadGeneration += 1
         let generation = loadGeneration
         errorView.hide()
         setLoadMoreBarVisible(false)
 
         let page = nextPage
-        let filters = baseFilters + enabledFilters
+        let filters = mergedFilters()
         let getFilteredEntries = getFilteredEntries
         let getEntries = getEntries
         let task = Task<AidokuRunner.MangaPageResult?, Error> {
@@ -542,6 +670,8 @@ extension MangaListViewController {
     /// First-page failures take the full screen; later pages
     /// keep the loaded entries and get the footer bar.
     private func showLoadError(_ error: Error) {
+        reloadIndicator.stopAnimating()
+        emptyLabel.isHidden = true
         if entries.isEmpty {
             setLoadMoreBarVisible(false)
             errorView.setError(error)
@@ -570,6 +700,9 @@ extension MangaListViewController {
             // no entry provider: nothing more to page through
             hasMore = false
             isLoading = false
+            if generation == loadGeneration {
+                reloadIndicator.stopAnimating()
+            }
             hideLoadingView()
             return
         }
@@ -580,18 +713,22 @@ extension MangaListViewController {
         guard generation == loadGeneration else { return }
         guard let newCount else {
             isLoading = false
+            reloadIndicator.stopAnimating()
             hideLoadingView()
             return
         }
         isLoading = false
         guard newCount == 0, hasMore else {
             emptyPageStreak = 0
+            reloadIndicator.stopAnimating()
+            emptyLabel.isHidden = !entries.isEmpty
             hideLoadingView()
             return
         }
         emptyPageStreak += 1
         if emptyPageStreak >= Self.maxEmptyPages {
             needsRetry = true
+            reloadIndicator.stopAnimating()
             hideLoadingView()
             if entries.isEmpty {
                 setLoadMoreBarVisible(false)

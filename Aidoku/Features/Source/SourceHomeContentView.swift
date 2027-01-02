@@ -21,6 +21,13 @@ struct SourceHomeContentView: View {
     // browse-home listing filters (glak): applied to the
     // current non-home listing in place; empty = plain listing
     var listingFilters: [FilterValue] = []
+    // bumped by the container when the filter definition
+    // lands/changes under an already-showing filtered
+    // listing: the request that produced the current grid
+    // may have gone out marker-only (no definition yet, so
+    // no scope constraint and no default normalization),
+    // and only a reload makes the grid match the menu
+    var listingReloadToken: Int = 0
     // browse-home: scroll-content top inset clearing the
     // container's glass top bar, which the content scrolls
     // under; 0 in the old layout (no-op)
@@ -118,6 +125,16 @@ struct SourceHomeContentView: View {
     // source answers that one request with an empty page
     @State private var listingEntriesCache: [String: [AidokuRunner.Manga]] = [:]
     @State private var listingEntriesHasMoreCache: [String: Bool] = [:]
+    // default-combination prefetches in flight, by cache
+    // key: entering a listing with filters already selected
+    // (carried over from another category) never fetched
+    // its default combination, so clearing the filters
+    // there refetched right after the pool flood and hit
+    // the same empty page as 韩漫 did — in every category,
+    // not just that one. One background page-1 fetch per
+    // such listing caches the default up front, so clearing
+    // restores from cache like a visited combination
+    @State private var listingDefaultPrefetchKeys: Set<String> = []
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -161,6 +178,12 @@ struct SourceHomeContentView: View {
     // started under the old listing cannot land under the new one and
     // a reload cannot cancel the switch half-way through
     @State private var listingSwitchInFlight = false
+    // token of the newest switch/filter load: a superseded
+    // load's defer must not clear the flag while its
+    // replacement is still pending, or a reload in that
+    // window cancels the replacement switch and strands
+    // the page on the old listing under the new menu state
+    @State private var listingSwitchGeneration = 0
 
     @StateObject private var path: NavigationCoordinator
 
@@ -180,6 +203,7 @@ struct SourceHomeContentView: View {
         headerListingSelection: Binding<Int>,
         showsCarousel: Bool = false,
         listingFilters: [FilterValue] = [],
+        listingReloadToken: Int = 0,
         topContentInset: CGFloat = 0,
         onTintChange: ((UIColor?, Bool) -> Void)? = nil
     ) {
@@ -188,6 +212,16 @@ struct SourceHomeContentView: View {
         self._headerListingSelection = headerListingSelection
         self.showsCarousel = showsCarousel
         self.listingFilters = listingFilters
+        self.listingReloadToken = listingReloadToken
+        // start on the listing the container already
+        // selected (an in-place source update preserves it
+        // and selects it before this view exists): starting
+        // at 0 showed home/the first listing while the menu,
+        // filter bar and its lock all pointed at the
+        // preserved listing, and no onChange ever fired to
+        // reconcile them. An out-of-range preserved index
+        // is reset by the listings onChange once they land
+        self._listingSelection = State(initialValue: headerListingSelection.wrappedValue)
         self.topContentInset = topContentInset
         self.onTintChange = onTintChange
         self._path = StateObject(wrappedValue: NavigationCoordinator(rootViewController: holdingViewController))
@@ -249,6 +283,8 @@ struct SourceHomeContentView: View {
                 // immediately rather than having a slight delay
                 .onChange(of: headerListingSelection) { value in
                     listingSwitchInFlight = true
+                    listingSwitchGeneration += 1
+                    let switchGeneration = listingSwitchGeneration
                     loadListingTask?.cancel()
                     // the outgoing page's carousel work dies
                     // with the switch: a pool walk or detail
@@ -262,7 +298,16 @@ struct SourceHomeContentView: View {
                     cancelListingCarouselWork(clearItems: true)
                     cancelHomeCarouselDetail()
                     loadListingTask = Task {
-                        defer { listingSwitchInFlight = false }
+                        defer {
+                            if listingSwitchGeneration == switchGeneration {
+                                listingSwitchInFlight = false
+                            }
+                        }
+                        // superseded before it even ran (rapid
+                        // switching): flipping to its listing
+                        // now would put the old page under the
+                        // newest menu selection
+                        guard listingSwitchGeneration == switchGeneration else { return }
                         error = nil
 
                         if value != 0 || !source.features.providesHome {
@@ -393,28 +438,43 @@ struct SourceHomeContentView: View {
                 // filters apply to the current listing in place;
                 // on home they are hidden and only take effect
                 // when a listing is entered (loadEntries reads
-                // them then), so nothing reloads here
+                // them then), so nothing reloads here. Judged
+                // by the header selection, not the internal
+                // one: a switch home may not have flipped the
+                // internal selection yet, and reloading the
+                // outgoing listing here would cancel that
+                // switch and strand it under the home menu
                 guard showsCarousel,
-                      !source.features.providesHome || listingSelection != 0,
+                      !source.features.providesHome || headerListingSelection != 0,
                       hasLoaded
                 else { return }
-                listingSwitchInFlight = true
-                loadListingTask?.cancel()
-                // same as a listing switch: the unfiltered
-                // pool/backfill must not land under the
-                // filtered listing
-                cancelListingCarouselWork(clearItems: true)
-                cancelHomeCarouselDetail()
-                loadListingTask = Task {
-                    defer { listingSwitchInFlight = false }
-                    error = nil
-                    entries = []
-                    listingHome = nil
-                    loading = true
-                    listingContentHeldForCarousel = showsCarousel
-                    clearTintIfNoCarousel()
-                    await loadListing()
+                // a listing switch is still pending: it reads
+                // the newest filters when it runs, so there
+                // is nothing to reload — and cancelling it
+                // here (a definition landing and pruning
+                // mid-switch does exactly this) would load
+                // the outgoing listing under the incoming
+                // listing's menu and lock
+                guard headerListingSelection == listingSelection else { return }
+                // ranking listings never carry the filters:
+                // a prune landing while one shows must not
+                // reload it (skeleton, pool redraw) for a
+                // selection that only applies elsewhere
+                if let listing = currentListing,
+                   Self.isRankingListing(listing) {
+                    return
                 }
+                reloadCurrentListingForFilters()
+            }
+            .onChange(of: listingReloadToken) { _ in
+                // the filter definition landed/changed under
+                // a filtered listing (see listingReloadToken);
+                // same pending-switch rule as a filter change
+                guard showsCarousel, hasLoaded,
+                      !source.features.providesHome || headerListingSelection != 0,
+                      headerListingSelection == listingSelection
+                else { return }
+                reloadCurrentListingForFilters()
             }
             .environmentObject(path)
             .onAppear {
@@ -634,6 +694,37 @@ struct SourceHomeContentView: View {
 }
 
 extension SourceHomeContentView {
+    /// Reload the showing listing in place after its
+    /// filters (or their definition) changed: skeleton,
+    /// held for the carousel pool, exactly like a switch
+    /// to the same listing
+    func reloadCurrentListingForFilters() {
+        listingSwitchInFlight = true
+        listingSwitchGeneration += 1
+        let switchGeneration = listingSwitchGeneration
+        loadListingTask?.cancel()
+        // same as a listing switch: the unfiltered
+        // pool/backfill must not land under the
+        // filtered listing
+        cancelListingCarouselWork(clearItems: true)
+        cancelHomeCarouselDetail()
+        loadListingTask = Task {
+            defer {
+                if listingSwitchGeneration == switchGeneration {
+                    listingSwitchInFlight = false
+                }
+            }
+            guard listingSwitchGeneration == switchGeneration else { return }
+            error = nil
+            entries = []
+            listingHome = nil
+            loading = true
+            listingContentHeldForCarousel = showsCarousel
+            clearTintIfNoCarousel()
+            await loadListing()
+        }
+    }
+
     func reload(initial: Bool = false) async {
         if listingSwitchInFlight {
             // a listing switch is mid-flight; cancelling it here would
@@ -824,8 +915,11 @@ extension SourceHomeContentView {
         // its pool walk from the old listing's pages
         let loadFilters = listingFilters
         func isCurrentLoad() -> Bool {
+            // name too: a source can reuse one id across
+            // subcategories, and those are different listings
             generation == listingLoadGeneration
                 && currentListing?.id == listing.id
+                && currentListing?.name == listing.name
                 && listingFilters == loadFilters
         }
         do {
@@ -834,8 +928,14 @@ extension SourceHomeContentView {
             // Try to get Home-like layout first. With listing
             // filters applied there is no Home-like layout to
             // filter, so go straight to the filtered grid
-            if initial && effectiveListingFilters.isEmpty {
-                if let home = try await source.getListingHome(listing: listing) {
+            if initial && normalizedListingFilters(for: listing, selection: loadFilters).isEmpty {
+                // an empty Home-like layout is the same
+                // transient empty answer in another shape:
+                // landing it shows a blank page with no
+                // retry, so fall through to the plain
+                // listing (cache, then fetch with retries)
+                if let home = try await source.getListingHome(listing: listing),
+                   !home.components.isEmpty {
                     guard !Task.isCancelled, isCurrentLoad() else { return }
                     // Source provides custom Home-like layout for this
                     // listing. The selection already flipped when the
@@ -849,7 +949,7 @@ extension SourceHomeContentView {
                     // the listing carousel pool comes from the
                     // listing's own first 100, fetched behind
                     // the Home-like layout
-                    startListingCarouselPool(listing: listing)
+                    startListingCarouselPool(listing: listing, selection: loadFilters)
 
                     listingLoadState = .allLoaded
                     return
@@ -857,27 +957,45 @@ extension SourceHomeContentView {
                     // No custom layout, use default pagination; any old
                     // listingHome is cleared when the results land below
                 }
-            } else if listingHome != nil {
+            } else if listingHome != nil,
+                      !initial || normalizedListingFilters(for: listing, selection: loadFilters).isEmpty {
                 // If we have a listing home (Home-like layout), we shouldn't paginate
-                // This prevents loading more when scrolling in Home-like view
+                // This prevents loading more when scrolling in Home-like view.
+                // An initial load WITH filters falls through instead:
+                // the layout on screen is the unfiltered one, and
+                // returning here would leave it up under the
+                // filtered menu with only the pool walk filtered
                 listingLoadState = .allLoaded
                 if initial {
                     // the layout is already up; the pool walk is
                     // what releases a held page, so it must run
                     // even on this path
-                    startListingCarouselPool(listing: listing)
+                    startListingCarouselPool(listing: listing, selection: loadFilters)
                 }
                 return
             }
+
+            // the getListingHome await above can outlive a
+            // switch/filter change (cancellation is not
+            // always honoured): a stale load must not restore
+            // cache, fetch, or start a pool for a combination
+            // that is no longer showing
+            guard !Task.isCancelled, isCurrentLoad() else { return }
+            // cache identity of THIS load's combination,
+            // from its captured listing/selection
+            let loadCacheKey = listingCacheKey(
+                listing: listing,
+                filters: normalizedListingFilters(for: listing, selection: loadFilters)
+            )
 
             // a listing/filter set already fetched this
             // session restores from cache with no source
             // request at all (see listingEntriesCache);
             // pull-to-refresh drops the cache entry first,
             // so it still refetches
-            if initial, let cached = listingEntriesCache[listingCarouselPoolKey()],
+            if initial, let cached = listingEntriesCache[loadCacheKey],
                !cached.isEmpty {
-                hasMore = listingEntriesHasMoreCache[listingCarouselPoolKey()] ?? false
+                hasMore = listingEntriesHasMoreCache[loadCacheKey] ?? false
                 listingLoadState = hasMore ? .notLoading : .allLoaded
                 page = 2
                 loading = false
@@ -885,7 +1003,8 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = cached
                 }
-                startListingCarouselPool(listing: listing)
+                prefetchDefaultListingEntries(listing: listing, selection: loadFilters)
+                startListingCarouselPool(listing: listing, selection: loadFilters)
                 return
             }
 
@@ -894,7 +1013,7 @@ extension SourceHomeContentView {
             // a switch) or the current content (on a reload); the
             // results land in one step below.
             let resultTask = Task {
-                try await fetchListingPage(listing: listing, page: page)
+                try await fetchListingPage(listing: listing, page: page, selection: loadFilters)
             }
 
             hasMore = false
@@ -907,20 +1026,37 @@ extension SourceHomeContentView {
             // answered with an empty page): retry once before
             // landing an empty grid, which reads as a blank
             // page with no loading and no explanation (glak)
-            if initial, result.entries.isEmpty, !result.hasNextPage {
+            // an empty page claiming a next page is the
+            // same transient answer, not a real first page
+            if result.entries.isEmpty, initial || result.hasNextPage {
                 // backoff, not one quick retry: the empty
                 // answer follows the pool/detail flood, and
                 // the source needs seconds, not 500ms, to
-                // answer normally again (glak必现)
+                // answer normally again (glak必现). A load-more
+                // empty page claiming a next page is the same
+                // transient answer; landing it would advance
+                // past a page never shown
                 for delay in [1, 2, 4] as [UInt64] {
                     if Task.isCancelled || !isCurrentLoad() { break }
                     try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                     if Task.isCancelled || !isCurrentLoad() { break }
-                    if let retry = try? await fetchListingPage(listing: listing, page: page),
+                    if let retry = try? await fetchListingPage(listing: listing, page: page, selection: loadFilters),
                        !retry.entries.isEmpty {
                         result = retry
                         break
                     }
+                }
+                // the default-combination prefetch may have
+                // landed while this load was retrying (clearing
+                // filters moments after entering filtered):
+                // restore it instead of landing the empty page
+                if initial, result.entries.isEmpty,
+                   let cached = listingEntriesCache[loadCacheKey],
+                   !cached.isEmpty {
+                    result = AidokuRunner.MangaPageResult(
+                        entries: cached,
+                        hasNextPage: listingEntriesHasMoreCache[loadCacheKey] ?? false
+                    )
                 }
             }
 
@@ -930,9 +1066,15 @@ extension SourceHomeContentView {
             // land: its page bump would skip a page of the new listing
             guard initial || !listingSwitchInFlight else { return }
 
-            hasMore = result.hasNextPage
-            listingLoadState = hasMore ? .notLoading : .allLoaded
-            page += 1
+            if !initial, result.entries.isEmpty, result.hasNextPage {
+                // still empty after the retries: keep the
+                // page unadvanced and paging retryable (the
+                // grid's bottom spacer re-triggers, as on a
+                // load-more error) instead of skipping it
+                hasMore = previousHasMore
+                listingLoadState = hasMore ? .notLoading : .allLoaded
+                return
+            }
 
             // load bookmark icons for stuff that's in our library
             let bookmarkedKeys: [String] = await CoreDataManager.shared.container.performBackgroundTask { context in
@@ -950,6 +1092,13 @@ extension SourceHomeContentView {
             guard !Task.isCancelled, isCurrentLoad() else { return }
             bookmarkedItems.formUnion(bookmarkedKeys)
 
+            // paging state only advances once the result is
+            // really landing: advancing before the bookmark
+            // await let a load that went stale in between
+            // skip a page the grid never showed
+            hasMore = result.hasNextPage
+            listingLoadState = hasMore ? .notLoading : .allLoaded
+            page += 1
             loading = false
 
             if initial {
@@ -969,10 +1118,11 @@ extension SourceHomeContentView {
                     entries = deduped
                 }
                 if !deduped.isEmpty {
-                    listingEntriesCache[listingCarouselPoolKey()] = deduped
-                    listingEntriesHasMoreCache[listingCarouselPoolKey()] = hasMore
+                    listingEntriesCache[loadCacheKey] = deduped
+                    listingEntriesHasMoreCache[loadCacheKey] = hasMore
                 }
-                startListingCarouselPool(listing: listing)
+                prefetchDefaultListingEntries(listing: listing, selection: loadFilters)
+                startListingCarouselPool(listing: listing, selection: loadFilters)
             } else {
                 // append only what is not already on screen:
                 // pages overlap when new entries push the
@@ -1092,7 +1242,7 @@ extension SourceHomeContentView {
                 // lands; starting here too would fetch the same
                 // pages twice on the source queue and could
                 // reveal the carousel over a still-empty grid
-                startListingCarouselPool(listing: listing)
+                startListingCarouselPool(listing: listing, selection: listingFilters)
             }
         }
     }
@@ -1372,10 +1522,45 @@ extension SourceHomeContentView {
     /// Filters as they apply to the current listing: none
     /// on a ranking listing (see isRankingListing)
     private var effectiveListingFilters: [FilterValue] {
-        if let listing = currentListing, Self.isRankingListing(listing) {
-            return []
+        guard let listing = currentListing else { return listingFilters }
+        return normalizedListingFilters(for: listing, selection: listingFilters)
+    }
+
+    /// The selection with default-valued entries removed:
+    /// the buttons write no entry for a default, but a
+    /// selection carried in from elsewhere (preserved
+    /// across a source rebuild, pruned against refreshed
+    /// definitions) can still carry one explicitly. Left
+    /// in, "sort = 最新 (the default)" keys and fetches as
+    /// a different combination from "no filters", misses
+    /// the entries cache, and refetches into the empty
+    /// page; normalized, both are the plain listing.
+    /// Duplicate ids collapse to the first entry, the one
+    /// the menu shows (the buttons replace in place, so a
+    /// duplicate tail is a ghost, not the selection).
+    /// Once a definition is known — including an empty
+    /// one, a source that defines no filters at all —
+    /// entries it cannot account for (unknown id, changed
+    /// type, vanished option) drop here too, so the
+    /// request never sends a ghost the bar cannot show or
+    /// clear while waiting for the prune reload. With no
+    /// definition cached yet there is nothing to judge
+    /// against, and the selection passes through; the
+    /// definition landing prunes and reloads then.
+    /// `selection` is explicit so a load fetches and keys
+    /// by the filters it started with, never by whatever
+    /// the user picked while it was in flight
+    private func normalizedListingFilters(
+        for listing: AidokuRunner.Listing,
+        selection: [FilterValue]
+    ) -> [FilterValue] {
+        if Self.isRankingListing(listing) { return [] }
+        var seenIds = Set<String>()
+        let deduped = selection.filter { seenIds.insert($0.id).inserted }
+        guard let definitions = SearchFilterCache.cached(for: source) else {
+            return deduped
         }
-        return listingFilters
+        return FilterHeaderView.prunedFilters(deduped, against: definitions)
     }
 
     /// One page of the current listing, filters applied.
@@ -1407,12 +1592,17 @@ extension SourceHomeContentView {
     /// selection this request would override.
     private func fetchListingPage(
         listing: AidokuRunner.Listing,
-        page: Int
+        page: Int,
+        selection: [FilterValue]
     ) async throws -> AidokuRunner.MangaPageResult {
         // ranking listings never carry filters, even a
-        // selection kept from another listing
-        guard !listingFilters.isEmpty,
-              !Self.isRankingListing(listing)
+        // selection kept from another listing; a selection
+        // that is only defaults is the plain listing too.
+        // The selection is the caller's captured one: reading
+        // the live property here sent the newest pick with
+        // the outgoing listing when a load outlived a switch
+        let activeFilters = normalizedListingFilters(for: listing, selection: selection)
+        guard !activeFilters.isEmpty
         else {
             return try await source.getMangaList(listing: listing, page: page)
         }
@@ -1428,7 +1618,7 @@ extension SourceHomeContentView {
         }
         let marker = FilterValue.select(id: "aidoku.listing", value: listing.id)
         let filters = (constraint.map { [$0] } ?? [])
-            + listingFilters.filter {
+            + activeFilters.filter {
                 $0.id != constraint?.id && $0.id != marker.id
             }
             + [marker]
@@ -1543,11 +1733,70 @@ extension SourceHomeContentView {
     }
 
     private func listingCarouselPoolKey() -> String {
-        let listingId = currentListing?.id ?? ""
-        let filters = effectiveListingFilters
-            .map { "\($0.id)=\($0)" }
+        listingCacheKey(listing: currentListing, filters: effectiveListingFilters)
+    }
+
+    /// Cache identity of one listing/filter combination.
+    /// Filters sort by id: the same set toggled back in a
+    /// different order is the same combination and must
+    /// hit the same cache entry, not refetch. The listing
+    /// name rides along with its id (a source can reuse an
+    /// id across subcategories), and the source version
+    /// keeps a just-updated source from restoring the old
+    /// version's entries or pool
+    private func listingCacheKey(
+        listing: AidokuRunner.Listing?,
+        filters: [FilterValue]
+    ) -> String {
+        let filterKey = filters
+            .sorted { $0.id < $1.id }
+            .map { value in
+                // multiselect option order is not part of
+                // the combination: the same set toggled back
+                // in a different order must hit this entry,
+                // not refetch into the empty page
+                if case let .multiselect(_, included, excluded) = value {
+                    return "\(value.id)=+\(included.sorted().joined(separator: ","))"
+                        + "-\(excluded.sorted().joined(separator: ","))"
+                }
+                return "\(value.id)=\(value)"
+            }
             .joined(separator: "&")
-        return "\(source.key)|\(listingId)|\(filters)"
+        return "\(source.key)@\(source.version)|\(listing?.id ?? "")|\(listing?.name ?? "")|\(filterKey)"
+    }
+
+    /// Cache this listing's default (unfiltered) first page
+    /// in the background when it was entered with filters
+    /// on, so clearing them later restores from cache in
+    /// every category — not only ones whose default was
+    /// visited first. One plain page-1 request, queued
+    /// ahead of the carousel pool walk; a failure or an
+    /// empty answer caches nothing and the next filtered
+    /// entry tries again. Landing only fills an absent
+    /// entry, so a pull-to-refresh of the default in the
+    /// meantime is never overwritten by this older page
+    private func prefetchDefaultListingEntries(listing: AidokuRunner.Listing, selection: [FilterValue]) {
+        guard showsCarousel,
+              !Self.isRankingListing(listing),
+              !normalizedListingFilters(for: listing, selection: selection).isEmpty
+        else { return }
+        let key = listingCacheKey(listing: listing, filters: [])
+        guard listingEntriesCache[key] == nil,
+              !listingDefaultPrefetchKeys.contains(key)
+        else { return }
+        listingDefaultPrefetchKeys.insert(key)
+        Task {
+            defer { listingDefaultPrefetchKeys.remove(key) }
+            guard let result = try? await source.getMangaList(listing: listing, page: 1),
+                  !result.entries.isEmpty,
+                  listingEntriesCache[key] == nil
+            else { return }
+            var seen: Set<String> = []
+            let deduped = result.entries.filter { seen.insert($0.key).inserted }
+            guard !deduped.isEmpty else { return }
+            listingEntriesCache[key] = deduped
+            listingEntriesHasMoreCache[key] = result.hasNextPage
+        }
     }
 
     /// Tops the listing carousel pool up to the listing's
@@ -1564,9 +1813,16 @@ extension SourceHomeContentView {
     /// A pool fetched earlier this session draws immediately.
     /// A listing/filter switch cancels the fetch, and
     /// results only land if the key is still current.
-    private func startListingCarouselPool(listing: AidokuRunner.Listing) {
+    private func startListingCarouselPool(listing: AidokuRunner.Listing, selection: [FilterValue]) {
         guard showsCarousel else { return }
-        let key = listingCarouselPoolKey()
+        // keyed by the listing/selection this walk belongs
+        // to, not by whatever is current when it starts:
+        // a stale start must not cache its pool under the
+        // incoming listing's key
+        let key = listingCacheKey(
+            listing: listing,
+            filters: normalizedListingFilters(for: listing, selection: selection)
+        )
         if key == listingCarouselKey, !listingCarouselItems.isEmpty,
            listingCarouselPools[key] != nil {
             // already settled from the cached pool; only a
@@ -1741,7 +1997,8 @@ extension SourceHomeContentView {
                             group.addTask {
                                 let result = try? await fetchListingPage(
                                     listing: listing,
-                                    page: batchPage
+                                    page: batchPage,
+                                    selection: selection
                                 )
                                 return (batchPage, result)
                             }

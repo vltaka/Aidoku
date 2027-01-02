@@ -379,6 +379,8 @@ class SearchViewController: UIViewController {
         let generation = loadSourcesGeneration
         let loadedSources = await SourceManager.shared.getLoadedSources(sorted: true)
         guard generation == loadSourcesGeneration else { return }
+        let previousSourceKeys = Set(sources.map { $0.key })
+        let filtersBeforeLoad = filters
         sources = loadedSources
         hasLoadedSources = true
 
@@ -408,6 +410,29 @@ class SearchViewController: UIViewController {
         // the hosting controllers on every source load
         if prunedFilters != filters {
             filters = prunedFilters
+        }
+
+        // The source set changed under a query already
+        // searched (a source installed/removed, or the
+        // first load landing after the word was typed
+        // against an empty list): the plain search guard
+        // would skip the same word as already-searched,
+        // leaving the removed source's results up and the
+        // new source unsearched. A filter prune above
+        // already re-ran the search through updateFilters,
+        // so only re-run here when the filters survived
+        // unchanged. While this tab is not on screen,
+        // cancel and mark it interrupted instead, so
+        // returning re-runs it rather than launching
+        // sources behind another tab.
+        if Set(loadedSources.map { $0.key }) != previousSourceKeys,
+           !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if viewIfLoaded?.window == nil {
+                viewModel.cancelSearch()
+                searchInterruptedOnLeave = true
+            } else if filters == filtersBeforeLoad {
+                viewModel.forceResearch(query: searchText)
+            }
         }
     }
 

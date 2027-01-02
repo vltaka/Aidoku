@@ -92,6 +92,18 @@ class NewSourceViewController: UIViewController {
         }
     }
 
+    // browse-home: the container bumps this when the
+    // filter definition lands/changes under a showing
+    // filtered listing, so the content reloads with the
+    // scope constraint the menu now shows (its grid may
+    // have been fetched marker-only, before any definition
+    // was cached)
+    private var listingReloadToken = 0
+    func reloadListingFilters() {
+        listingReloadToken += 1
+        updateHostingControllers()
+    }
+
     // browse-home top bar's import button (local-files source);
     // same sheet the old layout's navbar plus opens
     func presentLocalImport() {
@@ -109,6 +121,19 @@ class NewSourceViewController: UIViewController {
     }
     private var filters: [AidokuRunner.Filter]? {
         didSet {
+            // a definition landing cleans the restored
+            // search selection: without this the source page
+            // kept sending ghost/default entries the buttons
+            // could not show or clear (the browse container
+            // prunes its own copies the same way). The
+            // enabledFilters didSet pushes the cleaned
+            // selection to the search page and persists it
+            if let filters {
+                let pruned = FilterHeaderView.prunedFilters(enabledFilters, against: filters)
+                if pruned != enabledFilters {
+                    enabledFilters = pruned
+                }
+            }
             updateHostingControllers()
         }
     }
@@ -223,6 +248,7 @@ class NewSourceViewController: UIViewController {
             headerListingSelection: headerListingSelectionBinding,
             showsCarousel: browseHome,
             listingFilters: browseHome ? listingFilters : [],
+            listingReloadToken: listingReloadToken,
             topContentInset: browseHome ? topContentInset : 0,
             onTintChange: onTintChange
         )

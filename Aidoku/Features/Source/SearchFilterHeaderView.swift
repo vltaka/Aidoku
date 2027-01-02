@@ -83,6 +83,22 @@ struct SearchFilterHeaderView: View {
         }
     }
 
+    /// Drop enabled entries the definition cannot account
+    /// for (see FilterHeaderView.prunedFilters): a saved selection
+    /// outlives the definition it was made against, and a
+    /// ghost entry filters the search with no button
+    /// showing it active and no way to clear it. Writing
+    /// through the binding lets the caller reload and
+    /// persist the pruned selection; unchanged selections
+    /// are not written, so a definition landing does not
+    /// reload a search that was already correct.
+    private func pruneEnabledFilters(against definitions: [AidokuRunner.Filter]) {
+        let pruned = FilterHeaderView.prunedFilters(enabledFilters, against: definitions)
+        if pruned != enabledFilters {
+            enabledFilters = pruned
+        }
+    }
+
     func loadFilters(force: Bool = false) async {
         // cached (memory or disk) definition shows instantly;
         // a stale one refreshes in the background and swaps in
@@ -92,17 +108,23 @@ struct SearchFilterHeaderView: View {
             filtersEmpty = cached.isEmpty
             error = nil
             onLoadError?(false)
+            pruneEnabledFilters(against: cached)
             if SearchFilterCache.isStale(for: source),
-               let fresh = try? await SearchFilterCache.load(source: source, force: true),
-               fresh != cached {
-                filters = fresh
-                filtersEmpty = fresh.isEmpty
+               let fresh = try? await SearchFilterCache.load(source: source, force: true) {
+                if fresh != cached {
+                    filters = fresh
+                    filtersEmpty = fresh.isEmpty
+                }
+                pruneEnabledFilters(against: fresh)
             }
             return
         }
         do {
             filters = try await SearchFilterCache.load(source: source, force: force)
             filtersEmpty = filters?.isEmpty ?? true
+            if let filters {
+                pruneEnabledFilters(against: filters)
+            }
             // a definition landing after an earlier failure
             // replaces the error label, and its reserved width
             error = nil
@@ -147,7 +169,12 @@ enum SearchFilterCache {
     private static let prefetchTimeoutSeconds: UInt64 = 20
     private static let lock = NSLock()
     private static var store: [String: Entry] = [:]
-    private static var inFlight: [String: Task<[AidokuRunner.Filter], Error>] = [:]
+    /// In-flight fetches with their waiter count: the entry
+    /// is dropped only when the last waiter leaves, or a
+    /// caller arriving while earlier joiners still wait
+    /// would start a duplicate fetch behind the first on
+    /// the source's serial queue
+    private static var inFlight: [String: (task: Task<[AidokuRunner.Filter], Error>, waiters: Int)] = [:]
     private static var prefetchingAll = false
 
     private static var directory: URL {
@@ -185,6 +212,13 @@ enum SearchFilterCache {
               entry.sourceVersion == source.version
         else { return nil }
         lock.lock()
+        // a fresher definition may have landed while the
+        // disk read was in flight; the disk copy must not
+        // overwrite it in memory
+        if let current = store[source.key] {
+            lock.unlock()
+            return current.sourceVersion == source.version ? current : nil
+        }
         store[source.key] = entry
         lock.unlock()
         return entry
@@ -219,10 +253,16 @@ enum SearchFilterCache {
         if !force, let cached = cached(for: source), !isStale(for: source) {
             return cached
         }
+        // in-flight is keyed by version too: joining the
+        // previous version's fetch after an in-place update
+        // handed the new version the old definition, and no
+        // later trigger re-asked for the right one
+        let flightKey = "\(source.key)@\(source.version)"
         lock.lock()
         let task: Task<[AidokuRunner.Filter], Error>
-        if let existing = inFlight[source.key] {
-            task = existing
+        if let existing = inFlight[flightKey] {
+            task = existing.task
+            inFlight[flightKey] = (task: task, waiters: existing.waiters + 1)
         } else {
             let startedAt = Date()
             task = Task {
@@ -237,8 +277,12 @@ enum SearchFilterCache {
                 // an abandoned fetch (a prefetch that timed
                 // out and was retried) landing after the
                 // retry must not overwrite the retry's newer
-                // definition and mark the old one fresh
-                let superseded = store[source.key].map { $0.updatedAt > startedAt } ?? false
+                // definition and mark the old one fresh; nor
+                // may an older source version's fetch landing
+                // late evict the new version's definition
+                let superseded = store[source.key].map {
+                    $0.updatedAt > startedAt || $0.sourceVersion > source.version
+                } ?? false
                 if !superseded {
                     store[source.key] = entry
                 }
@@ -248,21 +292,35 @@ enum SearchFilterCache {
                 }
                 return result
             }
-            inFlight[source.key] = task
+            inFlight[flightKey] = (task: task, waiters: 1)
         }
         lock.unlock()
-        // creator and joiners alike: leaving (done, failed,
-        // or timed out) drops the entry only if it still
-        // points at this task, so a retry that already
-        // replaced it is never evicted by a late exit
+        // Creator and joiners alike count themselves out on
+        // leaving; the last one drops the entry. A timed-out
+        // waiter drops it outright even with joiners left,
+        // so the next prefetch/search retries with a fresh
+        // call instead of joining the hung one — the other
+        // waiters still hold the task itself, and their own
+        // exits find the entry gone or replaced and leave
+        // the replacement alone.
+        var timedOut = false
         defer {
             lock.lock()
-            if inFlight[source.key] == task {
-                inFlight[source.key] = nil
+            if let existing = inFlight[flightKey], existing.task == task {
+                if timedOut || existing.waiters <= 1 {
+                    inFlight[flightKey] = nil
+                } else {
+                    inFlight[flightKey] = (task: task, waiters: existing.waiters - 1)
+                }
             }
             lock.unlock()
         }
-        return try await value(of: task, timeoutSeconds: timeoutSeconds)
+        do {
+            return try await value(of: task, timeoutSeconds: timeoutSeconds)
+        } catch is LoadTimeoutError {
+            timedOut = true
+            throw LoadTimeoutError()
+        }
     }
 
     private struct LoadTimeoutError: Error {}

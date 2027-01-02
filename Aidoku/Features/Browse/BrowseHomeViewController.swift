@@ -714,6 +714,17 @@ class BrowseHomeViewController: UIViewController {
         }
         listingFilterLoadFailed = false
         listingFilterDefinitions = source.flatMap { SearchFilterCache.cached(for: $0) }
+        // a preserved selection (in-place source update) is
+        // cleaned against the new version's cached definition
+        // before the page is built, so its first request
+        // never carries a ghost/default entry the new
+        // definition cannot account for
+        if preservingFilters != nil, let listingFilterDefinitions {
+            enabledListingFilters = prunedFilters(
+                enabledListingFilters,
+                against: listingFilterDefinitions
+            )
+        }
         refreshListingFilterBar()
         // don't keep the previous source's tint/icon while the new
         // source loads (an in-place update of the same source
@@ -738,15 +749,7 @@ class BrowseHomeViewController: UIViewController {
                   generation == self.sourceGeneration,
                   self.currentSource?.key == source.key
             else { return }
-            self.listingFilterDefinitions = filters
-            self.listingFilterLoadFailed = false
-            self.pruneListingFilters(against: filters)
-            // refresh rootView, not just the width: the
-            // definitions reach the header through a plain
-            // closure binding SwiftUI does not observe, so
-            // without a new rootView the buttons never appear
-            // even though the width now reserves room for them
-            self.refreshListingFilterBar()
+            self.applyListingDefinitions(filters)
         }
 
         let controller = NewSourceViewController(source: source, browseHome: true)
@@ -783,6 +786,15 @@ class BrowseHomeViewController: UIViewController {
                     self.preferredListingName = nil
                 }
             }
+            // the definition may have been warmed into the
+            // cache by another page (aggregate search) since
+            // this bar last rendered: sync it here, at a
+            // listing change, so the menu's lock and the
+            // request's constraint read the same definition
+            if let cached = SearchFilterCache.cached(for: source),
+               cached != self.listingFilterDefinitions {
+                self.applyListingDefinitions(cached)
+            }
             self.updateListingMenu()
             // the locked filter follows the listing: rebuild
             // the bar when the scope constraint changed, so
@@ -802,8 +814,8 @@ class BrowseHomeViewController: UIViewController {
             self.applyTint(color, animated: animated)
         }
         controller.topContentInset = topContentInset
-        if let preservingFilters {
-            controller.listingFilters = preservingFilters
+        if preservingFilters != nil {
+            controller.listingFilters = enabledListingFilters
         }
         if let preservingSelection, preservingSelection != 0 {
             controller.selectListing(preservingSelection)
@@ -875,16 +887,20 @@ class BrowseHomeViewController: UIViewController {
                 filters: Binding(
                     get: { [weak self] in self?.listingFilterDefinitions },
                     set: { [weak self] in
-                        guard let self, self.currentSource?.key == source.key else { return }
-                        self.listingFilterDefinitions = $0
+                        // version too: after an in-place source
+                        // update the old bar's in-flight load
+                        // must not overwrite the new version's
+                        // definition (same key, older filters)
+                        guard let self,
+                              self.currentSource?.key == source.key,
+                              self.currentSource?.version == source.version
+                        else { return }
                         if let definitions = $0 {
-                            self.listingFilterLoadFailed = false
-                            self.pruneListingFilters(against: definitions)
+                            self.applyListingDefinitions(definitions)
+                        } else {
+                            self.listingFilterDefinitions = nil
+                            self.refreshListingFilterBar()
                         }
-                        // new rootView so the header re-reads the
-                        // definitions through its binding (plain
-                        // closures are not observed by SwiftUI)
-                        self.refreshListingFilterBar()
                     }
                 ),
                 search: .constant(""),
@@ -892,8 +908,17 @@ class BrowseHomeViewController: UIViewController {
                     get: { [weak self] in self?.enabledListingFilters ?? [] },
                     set: { [weak self] in
                         guard let self, self.currentSource?.key == source.key else { return }
-                        self.enabledListingFilters = $0
-                        self.sourceController?.listingFilters = $0
+                        // clean against the known definition on
+                        // the way in: a stale editor sheet (the
+                        // definition changed under it) must not
+                        // write a ghost/default entry the bar
+                        // then cannot show or clear
+                        let incoming = $0
+                        let applied = self.listingFilterDefinitions.map { definitions in
+                            self.prunedFilters(incoming, against: definitions)
+                        } ?? incoming
+                        self.enabledListingFilters = applied
+                        self.sourceController?.listingFilters = applied
                         self.refreshListingFilterBar()
                     }
                 ),
@@ -982,105 +1007,31 @@ class BrowseHomeViewController: UIViewController {
 
     // MARK: Ghost filter cleanup
     //
-    // A saved selection outlives the definition it was made
-    // against: the source updates and a filter id disappears,
-    // changes type, or loses the chosen option. Sending such
-    // an entry back filters by something the source no longer
-    // offers, with no button showing it active and no way to
-    // clear it. Whenever a definition lands, drop (or trim)
-    // every enabled entry it cannot account for.
+    // A saved/preserved selection outlives the definition it
+    // was made against; FilterHeaderView.prunedFilters holds
+    // the shared rules every host cleans by. Whenever a
+    // definition lands, drop (or trim) every enabled entry
+    // it cannot account for.
     private func prunedFilters(
         _ enabled: [FilterValue],
         against definitions: [AidokuRunner.Filter]
     ) -> [FilterValue] {
-        var seenIds = Set<String>()
-        return enabled.compactMap { value in
-            guard seenIds.insert(value.id).inserted,
-                  let definition = definitions.first(where: { $0.id == value.id })
-            else { return nil }
-            switch (definition.value, value) {
-                case let (.sort(canAscend, options, _), .sort(sortValue)):
-                    guard options.indices.contains(Int(sortValue.index)) else { return nil }
-                    // direction the definition cannot express
-                    // normalizes to the only one it can
-                    return canAscend || !sortValue.ascending
-                        ? value
-                        : .sort(.init(id: value.id, index: Int(sortValue.index), ascending: false))
-                case let (.select(selectFilter), .select(_, selected)):
-                    let valid = Set(selectFilter.options.indices.map {
-                        selectFilter.ids?[safe: $0] ?? selectFilter.options[$0]
-                    })
-                    // the default is represented by no entry at
-                    // all (the buttons write nil for it), and a
-                    // value the definition no longer offers is
-                    // a ghost either way
-                    guard valid.contains(selected),
-                          selected != selectFilter.resolvedDefaultValue
-                    else { return nil }
-                    return value
-                case let (.multiselect(multiSelectFilter), .multiselect(_, included, excluded)):
-                    let valid = Set(multiSelectFilter.options.indices.map {
-                        multiSelectFilter.ids?[safe: $0] ?? multiSelectFilter.options[$0]
-                    })
-                    var keptIncluded: [String] = []
-                    for option in included where valid.contains(option)
-                        && !keptIncluded.contains(option) {
-                        keptIncluded.append(option)
-                    }
-                    var keptExcluded: [String] = []
-                    if multiSelectFilter.canExclude {
-                        for option in excluded where valid.contains(option)
-                            && !keptIncluded.contains(option)
-                            && !keptExcluded.contains(option) {
-                            keptExcluded.append(option)
-                        }
-                    }
-                    guard !keptIncluded.isEmpty || !keptExcluded.isEmpty else { return nil }
-                    return .multiselect(
-                        id: value.id,
-                        included: keptIncluded,
-                        excluded: keptExcluded
-                    )
-                case let (.check(_, canExclude, _), .check(_, state)):
-                    // 0 is off (no entry), 2 needs canExclude
-                    guard state == 1 || (state == 2 && canExclude) else { return nil }
-                    return value
-                case let (.text, .text(_, text)):
-                    return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? nil
-                        : value
-                case let (.range(min, max, _), .range(_, from, to)):
-                    var from = from
-                    var to = to
-                    if let min {
-                        from = from.map { Swift.max($0, min) }
-                        to = to.map { Swift.max($0, min) }
-                    }
-                    if let max {
-                        from = from.map { Swift.min($0, max) }
-                        to = to.map { Swift.min($0, max) }
-                    }
-                    guard from != nil || to != nil,
-                          !(from != nil && to != nil && from! > to!)
-                    else { return nil }
-                    return .range(id: value.id, from: from, to: to)
-                default:
-                    // type changed under the saved entry, or the
-                    // definition is a note, which holds no value
-                    return nil
-            }
-        }
+        FilterHeaderView.prunedFilters(enabled, against: definitions)
     }
 
     /// Listing selection is session-only, but a refreshed
     /// definition can still ghost it; only push to the page
     /// when something actually dropped, so a definition
-    /// landing unchanged does not reload the listing
-    private func pruneListingFilters(against definitions: [AidokuRunner.Filter]) {
+    /// landing unchanged does not reload the listing.
+    /// Returns whether the selection changed (that push
+    /// already reloads, so callers need no second reload)
+    @discardableResult
+    private func pruneListingFilters(against definitions: [AidokuRunner.Filter]) -> Bool {
         let pruned = prunedFilters(enabledListingFilters, against: definitions)
-        guard pruned != enabledListingFilters else { return }
+        guard pruned != enabledListingFilters else { return false }
         enabledListingFilters = pruned
         sourceController?.listingFilters = pruned
+        return true
     }
 
     /// Search selection is persisted, so the pruned result is
@@ -1091,6 +1042,40 @@ class BrowseHomeViewController: UIViewController {
         enabledSearchFilters = pruned
         searchResultsController?.enabledFilters = pruned
         saveSearchFilters()
+    }
+
+    /// A filter definition landed or changed (prefetch,
+    /// the bar's own load, a cache warmed elsewhere):
+    /// prune the selection against it, re-render the bar
+    /// (the definitions reach the header through a plain
+    /// closure binding SwiftUI does not observe, so without
+    /// a new rootView the buttons never appear), and — when
+    /// a filtered listing is already showing and the prune
+    /// did not already reload it — reload that listing:
+    /// its grid may have been fetched before this
+    /// definition existed, marker-only with no scope
+    /// constraint and no default normalization, while the
+    /// menu now shows the lock the request never sent.
+    /// Home and ranking listings never carry the filters,
+    /// so they need no reload; entering a listing reads
+    /// the new definition then
+    private func applyListingDefinitions(_ definitions: [AidokuRunner.Filter]) {
+        let previous = listingFilterDefinitions
+        listingFilterDefinitions = definitions
+        listingFilterLoadFailed = false
+        let prunedChanged = pruneListingFilters(against: definitions)
+        refreshListingFilterBar()
+        guard previous != definitions, !prunedChanged,
+              !enabledListingFilters.isEmpty,
+              let currentSource,
+              !currentSource.features.providesHome || listingSelection != 0
+        else { return }
+        let listingIndex = listingSelection
+            - (currentSource.features.providesHome ? 1 : 0)
+        guard let listing = listings[safe: listingIndex],
+              !SourceHomeContentView.isRankingListing(listing)
+        else { return }
+        sourceController?.reloadListingFilters()
     }
 
     private func applyTint(_ color: UIColor?, animated: Bool = true) {
@@ -1376,14 +1361,44 @@ class BrowseHomeViewController: UIViewController {
             nodes.append(.plain(offset: offset, name: name))
         }
         let selection = listingSelection
+        let sourceKey = currentSource.key
+        // identity behind each offset, judged again at tap
+        // time: listings can reload under an open menu
+        // (source update, refresh), and a captured offset
+        // alone would then select whatever listing moved
+        // into that slot instead of the row tapped
+        let optionIdentities: [String] = options.indices.map { offset in
+            let listingIndex = offset - (currentSource.features.providesHome ? 1 : 0)
+            guard let listing = listings[safe: listingIndex] else { return "home" }
+            return "\(listing.id)|\(listing.name)"
+        }
+        // a closure with weak self, not a nested func:
+        // the menu is retained by a button this controller
+        // owns, so capturing self strongly would cycle
+        let selectListing: (Int) -> Void = { [weak self] offset in
+            guard let self,
+                  let currentSource = self.currentSource,
+                  currentSource.key == sourceKey
+            else { return }
+            let listingIndex = offset - (currentSource.features.providesHome ? 1 : 0)
+            let identity = self.listings[safe: listingIndex]
+                .map { "\($0.id)|\($0.name)" } ?? "home"
+            guard optionIdentities[safe: offset] == identity else {
+                // the list moved under the menu: rebuild it
+                // rather than select a listing never tapped
+                self.updateListingMenu()
+                return
+            }
+            self.sourceController?.selectListing(offset)
+        }
         listingButton.menu = UIMenu(children: nodes.map { node -> UIMenuElement in
             switch node {
                 case let .plain(offset, name):
                     return UIAction(
                         title: name,
                         state: offset == selection ? .on : .off
-                    ) { [weak self] _ in
-                        self?.sourceController?.selectListing(offset)
+                    ) { _ in
+                        selectListing(offset)
                     }
                 case let .group(category):
                     let items = groupItems[category] ?? []
@@ -1397,8 +1412,8 @@ class BrowseHomeViewController: UIViewController {
                             UIAction(
                                 title: item.name,
                                 state: item.offset == selection ? .on : .off
-                            ) { [weak self] _ in
-                                self?.sourceController?.selectListing(item.offset)
+                            ) { _ in
+                                selectListing(item.offset)
                             }
                         }
                     )
@@ -1650,8 +1665,15 @@ class BrowseHomeViewController: UIViewController {
                 get: { [weak self] in self?.enabledSearchFilters ?? [] },
                 set: { [weak self] in
                     guard let self, self.currentSource?.key == source.key else { return }
-                    self.enabledSearchFilters = $0
-                    self.searchResultsController?.enabledFilters = $0
+                    // same write-side cleanup as the listing
+                    // bar: never persist or send an entry the
+                    // known definition cannot account for
+                    let incoming = $0
+                    let applied = self.searchFilters.map { definitions in
+                        self.prunedFilters(incoming, against: definitions)
+                    } ?? incoming
+                    self.enabledSearchFilters = applied
+                    self.searchResultsController?.enabledFilters = applied
                     self.saveSearchFilters()
                     self.refreshSearchFilterHeader()
                 }

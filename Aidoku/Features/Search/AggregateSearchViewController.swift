@@ -120,8 +120,9 @@ class AggregateSearchViewController: UIViewController {
                     // source must not land on the new one
                     guard let self, self.scopeSource?.key == scopeSource.key else { return }
                     sourceFilters = $0
-                    if $0 != nil {
+                    if let definitions = $0 {
                         sourceFiltersFailed = false
+                        pruneEnabledSourceFilters(against: definitions)
                     }
                     // the definition reaches the header through
                     // this plain closure binding, which SwiftUI
@@ -314,7 +315,11 @@ class AggregateSearchViewController: UIViewController {
         // or re-run the search
         guard key != scopeSourceKey else { return }
         scopeSourceKey = key
-        AppSettings.browse.aggregateSearchScopeKey.set(key)
+        // the chosen scope is remembered like a filter
+        // selection, so incognito does not persist it
+        if !AppSettings.general.incognitoMode.get() {
+            AppSettings.browse.aggregateSearchScopeKey.set(key)
+        }
         applyScope()
         updateGlobeMenu()
         if scopeSource == nil {
@@ -338,6 +343,11 @@ class AggregateSearchViewController: UIViewController {
         // name, or 聚合搜索 for the all-sources scope
         title = scopeSource?.name ?? NSLocalizedString("聚合搜索")
         if let scopeSource {
+            // the grouped search must not keep launching
+            // every source behind the single-source grid,
+            // competing for the same serial queues; switching
+            // back to aggregate re-runs it (setScope)
+            viewModel.cancelSearch()
             viewModel.sources = [scopeSource]
             // restore this source's saved filter selection
             if let data: Data = SettingsStore.shared.get(key: "\(scopeSource.key).filters"),
@@ -346,8 +356,15 @@ class AggregateSearchViewController: UIViewController {
             } else {
                 enabledSourceFilters = []
             }
-            viewModel.searchFilters = enabledSourceFilters
             sourceFilters = SearchFilterCache.cached(for: scopeSource)
+            // clean the restored selection against the
+            // cached definition before the grid's first
+            // search sends it; a definition landing later
+            // prunes again in loadFilterDefinitions
+            if let sourceFilters {
+                pruneEnabledSourceFilters(against: sourceFilters)
+            }
+            viewModel.searchFilters = enabledSourceFilters
             sourceFiltersFailed = false
             loadFilterDefinitions(for: scopeSource)
         } else {
@@ -496,6 +513,29 @@ class AggregateSearchViewController: UIViewController {
     /// second source request is queued. A failure with nothing
     /// cached is recorded so the header's error label gets
     /// width instead of being squeezed into the 0-wide bar.
+    /// Drop saved entries the definition cannot account
+    /// for (source updated under the selection): a ghost
+    /// entry would filter the grid with no button showing
+    /// it active and no reset to clear it. The pruned
+    /// selection is persisted and pushed to the grid,
+    /// whose enabledFilters didSet reloads without it;
+    /// an unchanged selection writes nothing.
+    private func pruneEnabledSourceFilters(against definitions: [AidokuRunner.Filter]) {
+        let pruned = FilterHeaderView.prunedFilters(enabledSourceFilters, against: definitions)
+        guard pruned != enabledSourceFilters else { return }
+        enabledSourceFilters = pruned
+        viewModel.searchFilters = pruned
+        saveSourceFilters()
+        // during applyScope the grid may still be the
+        // previous scope's controller, about to be replaced
+        // with one built from the pruned selection; pushing
+        // this source's filters into it would queue a
+        // search on the wrong source
+        if singleSourceKey == scopeSource?.key {
+            singleSourceController?.enabledFilters = pruned
+        }
+    }
+
     private func loadFilterDefinitions(for source: AidokuRunner.Source) {
         Task { @MainActor [weak self] in
             do {
@@ -503,6 +543,7 @@ class AggregateSearchViewController: UIViewController {
                 guard let self, scopeSource?.key == source.key else { return }
                 sourceFilters = filters
                 sourceFiltersFailed = false
+                pruneEnabledSourceFilters(against: filters)
                 refreshFilterHeader()
             } catch {
                 guard let self, scopeSource?.key == source.key else { return }

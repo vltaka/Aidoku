@@ -90,7 +90,11 @@ struct FilterHeaderView: View {
     /// hosting view from the same formula.
     static func barWidth(filterCount: Int) -> CGFloat {
         guard filterCount > 0 else { return 0 }
-        return min(CGFloat(filterCount) * 50 - 10, 290)
+        // +2: trailing room for the last button's badge,
+        // which spills 2pt past its disc; the row clips its
+        // scroll content (see body), so the badge needs the
+        // room inside the frame instead of over the neighbour
+        return min(CGFloat(filterCount) * 50 - 8, 292)
     }
 
     /// Same width from a definition directly: notes render no
@@ -99,6 +103,120 @@ struct FilterHeaderView: View {
     /// button-sized gap for each note
     static func barWidth(filters: [AidokuRunner.Filter]?) -> CGFloat {
         barWidth(filterCount: actionableFilters(in: filters ?? []).count)
+    }
+
+    /// Drop (or trim) every enabled entry the definition
+    /// cannot account for. A saved/preserved selection
+    /// outlives the definition it was made against: the
+    /// source updates and a filter id disappears, changes
+    /// type, or loses the chosen option — sending such an
+    /// entry back filters by something the source no longer
+    /// offers, with no button showing it active and no way
+    /// to clear it. Explicit default-valued entries drop
+    /// too: the buttons write no entry for a default, and
+    /// keeping one makes "default" a different combination
+    /// from "no filters" for the request and its caches.
+    /// Duplicates collapse to the first entry, the one the
+    /// menu shows. Shared by every host that restores a
+    /// selection (browse listing/search, source page), so
+    /// they all clean ghosts by the same rules.
+    static func prunedFilters(
+        _ enabled: [FilterValue],
+        against definitions: [AidokuRunner.Filter]
+    ) -> [FilterValue] {
+        var seenIds = Set<String>()
+        return enabled.compactMap { value in
+            guard seenIds.insert(value.id).inserted,
+                  let definition = definitions.first(where: { $0.id == value.id })
+            else { return nil }
+            switch (definition.value, value) {
+                case let (.sort(canAscend, options, defaultValue), .sort(sortValue)):
+                    guard options.indices.contains(Int(sortValue.index)) else { return nil }
+                    // direction the definition cannot express
+                    // normalizes to the only one it can
+                    let ascending = canAscend && sortValue.ascending
+                    let isDefault = Int(sortValue.index) == (defaultValue?.index ?? 0)
+                        && ascending == (defaultValue?.ascending ?? false)
+                    guard !isDefault else { return nil }
+                    return ascending == sortValue.ascending
+                        ? value
+                        : .sort(.init(id: value.id, index: Int(sortValue.index), ascending: ascending))
+                case let (.select(selectFilter), .select(_, selected)):
+                    let valid = Set(selectFilter.options.indices.map {
+                        selectFilter.ids?[safe: $0] ?? selectFilter.options[$0]
+                    })
+                    guard valid.contains(selected),
+                          selected != selectFilter.resolvedDefaultValue
+                    else { return nil }
+                    return value
+                case let (.multiselect(multiSelectFilter), .multiselect(_, included, excluded)):
+                    let valid = Set(multiSelectFilter.options.indices.map {
+                        multiSelectFilter.ids?[safe: $0] ?? multiSelectFilter.options[$0]
+                    })
+                    var keptIncluded: [String] = []
+                    for option in included where valid.contains(option)
+                        && !keptIncluded.contains(option) {
+                        keptIncluded.append(option)
+                    }
+                    var keptExcluded: [String] = []
+                    if multiSelectFilter.canExclude {
+                        for option in excluded where valid.contains(option)
+                            && !keptIncluded.contains(option)
+                            && !keptExcluded.contains(option) {
+                            keptExcluded.append(option)
+                        }
+                    }
+                    // empty only survives as an explicit
+                    // override of a non-empty default; an
+                    // entry emptied by ghost options, or one
+                    // equal to the default, is no selection
+                    let isDefault = Set(keptIncluded) == Set(multiSelectFilter.defaultIncluded ?? [])
+                        && Set(keptExcluded) == Set(multiSelectFilter.defaultExcluded ?? [])
+                    guard !isDefault else { return nil }
+                    if keptIncluded.isEmpty, keptExcluded.isEmpty {
+                        guard included.isEmpty, excluded.isEmpty else { return nil }
+                    }
+                    return .multiselect(
+                        id: value.id,
+                        included: keptIncluded,
+                        excluded: keptExcluded
+                    )
+                case let (.check(_, canExclude, defaultValue), .check(_, state)):
+                    // 0 is a real selection when the default
+                    // is on/excluded (toggling writes it), so
+                    // only the default state itself drops;
+                    // 2 needs canExclude unless it is the
+                    // default, which the line above removed
+                    let defaultState = defaultValue.map { $0 ? 1 : 2 } ?? 0
+                    guard state != defaultState,
+                          state == 0 || state == 1 || (state == 2 && canExclude)
+                    else { return nil }
+                    return value
+                case let (.text, .text(_, text)):
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? nil
+                        : value
+                case let (.range(min, max, _), .range(_, from, to)):
+                    var from = from
+                    var to = to
+                    if let min {
+                        from = from.map { Swift.max($0, min) }
+                        to = to.map { Swift.max($0, min) }
+                    }
+                    if let max {
+                        from = from.map { Swift.min($0, max) }
+                        to = to.map { Swift.min($0, max) }
+                    }
+                    guard from != nil || to != nil,
+                          !(from != nil && to != nil && from! > to!)
+                    else { return nil }
+                    return .range(id: value.id, from: from, to: to)
+                default:
+                    // type changed under the saved entry, or the
+                    // definition is a note, which holds no value
+                    return nil
+            }
+        }
     }
 
     var body: some View {
@@ -115,9 +233,24 @@ struct FilterHeaderView: View {
                             filterButton(filter)
                         }
                     }
+                    // badge spill room for the last disc,
+                    // inside the clipped frame (barWidth
+                    // carries the same 2pt)
+                    .padding(.trailing, 2)
                     .frame(height: 44)
                 }
-                .scrollClipDisabledPlease()
+                // clipped, not scrollClipDisabled: with the
+                // clip off, a scrolled row drew its buttons
+                // outside the bar over the heart/title/search
+                // field beside it. The badge no longer needs
+                // the spill — barWidth reserves its 2pt
+                .clipped()
+                // a new source (or a definition landing with a
+                // different button count) starts unscrolled:
+                // the old row's scroll offset otherwise carried
+                // over and could leave the new buttons shifted
+                // partly or wholly out of view
+                .id("\(sourceKey ?? "")-\(actionableFilters.count)")
                 // maxWidth, not width: a host with less room
                 // than the natural bar width (iPhone top bar /
                 // search row protecting its search field) caps
@@ -507,16 +640,56 @@ struct FilterHeaderView: View {
         // reset item (resetting the entry underneath would
         // not change this listing's request anyway)
         guard !isLocked(filter) else { return false }
-        // an entry whose type no longer matches the definition
-        // (saved against an older version of the source) is a
-        // ghost: it cannot be shown or edited here, so it must
-        // not light the button up as if it were in effect
+        // an entry the request would not actually send must
+        // not light the button up: a ghost whose type/value
+        // the definition no longer offers (saved against an
+        // older version of the source), and an explicit entry
+        // equal to the default (the buttons write no entry
+        // for a default, but a preserved/saved selection can
+        // carry one — the listing request normalizes it away,
+        // so a lit button + reset item here would claim a
+        // filter is in effect when none is)
         guard let enabled = enabledValue(for: filter.id) else { return false }
         switch (filter.value, enabled) {
-            case (.sort, .sort), (.select, .select),
-                 (.multiselect, .multiselect), (.check, .check),
-                 (.text, .text), (.range, .range):
-                return true
+            case let (.sort(canAscend, options, defaultValue), .sort(value)):
+                guard options.indices.contains(Int(value.index)) else { return false }
+                let ascending = canAscend && value.ascending
+                return Int(value.index) != (defaultValue?.index ?? 0)
+                    || ascending != (defaultValue?.ascending ?? false)
+            case let (.select(selectFilter), .select(_, selected)):
+                let valid = Set(selectFilter.options.indices.map {
+                    selectFilter.ids?[safe: $0] ?? selectFilter.options[$0]
+                })
+                return valid.contains(selected)
+                    && selected != selectFilter.resolvedDefaultValue
+            case let (.multiselect(multiSelectFilter), .multiselect(_, included, excluded)):
+                let valid = Set(multiSelectFilter.options.indices.map {
+                    multiSelectFilter.ids?[safe: $0] ?? multiSelectFilter.options[$0]
+                })
+                let keptIncluded = Set(included).intersection(valid)
+                let keptExcluded = multiSelectFilter.canExclude
+                    ? Set(excluded).intersection(valid).subtracting(keptIncluded)
+                    : []
+                // an entry emptied by ghost options is not in
+                // effect — unless empty itself overrides a
+                // non-empty default, which the menu shows as
+                // nothing checked and reset must stay reachable
+                if keptIncluded.isEmpty, keptExcluded.isEmpty {
+                    return included.isEmpty && excluded.isEmpty
+                        && (!(multiSelectFilter.defaultIncluded ?? []).isEmpty
+                            || !(multiSelectFilter.defaultExcluded ?? []).isEmpty)
+                }
+                return keptIncluded != Set(multiSelectFilter.defaultIncluded ?? [])
+                    || keptExcluded != Set(multiSelectFilter.defaultExcluded ?? [])
+            case let (.check(_, canExclude, defaultValue), .check(_, state)):
+                let defaultState = defaultValue.map { $0 ? 1 : 2 } ?? 0
+                guard state != defaultState else { return false }
+                return state == 0 || state == 1 || (state == 2 && canExclude)
+            case let (.text, .text(_, text)):
+                return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case let (.range, .range(_, from, to)):
+                guard from != nil || to != nil else { return false }
+                return !(from != nil && to != nil && from! > to!)
             default:
                 return false
         }
@@ -583,8 +756,18 @@ struct FilterHeaderView: View {
         guard isActive(filter), case let .multiselect(multiSelectFilter) = filter.value else {
             return nil
         }
+        // count only options the definition still offers:
+        // ghost ids in a saved entry are not checked in the
+        // menu and must not inflate the badge
+        let valid = Set(multiSelectFilter.options.indices.map {
+            multiSelectFilter.ids?[safe: $0] ?? multiSelectFilter.options[$0]
+        })
         let current = multiSelectValue(filter: filter, multiSelectFilter: multiSelectFilter)
-        return current.included.count + current.excluded.count
+        let included = Set(current.included).intersection(valid)
+        let excluded = multiSelectFilter.canExclude
+            ? Set(current.excluded).intersection(valid).subtracting(included)
+            : []
+        return included.count + excluded.count
     }
 
     // MARK: - Mutations
@@ -598,15 +781,19 @@ struct FilterHeaderView: View {
         // all: writing the entry would only make the button
         // show a selection the request overrides
         guard lockedFilterValue?.id != id else { return }
-        var newEnabledFilters = enabledFilters
-        if let index = newEnabledFilters.firstIndex(where: { $0.id == id }) {
-            if let value {
-                newEnabledFilters[index] = value
-            } else {
-                newEnabledFilters.remove(at: index)
-            }
-        } else if let value {
-            newEnabledFilters.append(value)
+        // replace/remove every entry with this id, not just
+        // the first: a saved selection carrying duplicates
+        // would otherwise keep a ghost tail that reset could
+        // not clear and the request might read instead of
+        // the value the menu shows
+        var newEnabledFilters = enabledFilters.filter { $0.id != id }
+        if let value {
+            // keep the entry where the first duplicate sat,
+            // so unrelated filters keep their order
+            let index = enabledFilters.firstIndex(where: { $0.id == id })
+                .map { min($0, newEnabledFilters.count) }
+                ?? newEnabledFilters.count
+            newEnabledFilters.insert(value, at: index)
         }
         if newEnabledFilters != enabledFilters {
             enabledFilters = newEnabledFilters
@@ -639,6 +826,16 @@ struct FilterHeaderView: View {
         option: String
     ) {
         var current = multiSelectValue(filter: filter, multiSelectFilter: multiSelectFilter)
+        // drop ghost ids the definition no longer offers
+        // before toggling, or they ride along in every
+        // entry this menu writes from now on
+        let valid = Set(multiSelectFilter.options.indices.map {
+            multiSelectFilter.ids?[safe: $0] ?? multiSelectFilter.options[$0]
+        })
+        current.included = current.included.filter { valid.contains($0) }
+        current.excluded = multiSelectFilter.canExclude
+            ? current.excluded.filter { valid.contains($0) }
+            : []
         if let index = current.included.firstIndex(of: option) {
             let removed = current.included.remove(at: index)
             if multiSelectFilter.canExclude {
@@ -650,8 +847,12 @@ struct FilterHeaderView: View {
         } else {
             current.included.append(option)
         }
-        let isDefault = current.included == (multiSelectFilter.defaultIncluded ?? [])
-            && current.excluded == (multiSelectFilter.defaultExcluded ?? [])
+        // set comparison: toggling options off and back on
+        // in a different order is the default again, not a
+        // selection the request would normalize away while
+        // the button stayed lit
+        let isDefault = Set(current.included) == Set(multiSelectFilter.defaultIncluded ?? [])
+            && Set(current.excluded) == Set(multiSelectFilter.defaultExcluded ?? [])
         setFilterValue(
             isDefault
                 ? nil
