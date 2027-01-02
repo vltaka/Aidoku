@@ -877,7 +877,7 @@ extension Settings {
             title: NSLocalizedString("LOGGING"),
             value: .group(.init(items: [
                 .init(
-                    key: "Logs.diagnosticEnabled",
+                    key: LogManager.diagnosticEnabledKey,
                     title: NSLocalizedString("RECORD_DIAGNOSTIC_INFO"),
                     value: .toggle(.init())
                 ),

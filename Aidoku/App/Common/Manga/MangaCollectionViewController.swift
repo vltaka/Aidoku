@@ -296,7 +296,12 @@ extension MangaCollectionViewController {
                 originalTitle: manga.title
             )
             cell.showsBookmark = self?.bookmarkedItems.contains(manga.key) ?? false
+            let identifier = cell.identifier
             Task {
+                // reused for another manga before this ran:
+                // loading the old cover under the new
+                // identity would cancel the new load
+                guard cell.identifier == identifier else { return }
                 await cell.loadImage(url: manga.cover.flatMap { URL(string: $0) })
             }
         }
@@ -350,11 +355,13 @@ extension MangaCollectionViewController {
             ) ?? manga.title,
             tags: manga.tags ?? [],
             language: CoverLanguageBadge.text(for: SourceManager.shared.store.source(for: manga.sourceKey)),
-            aspectRatio: CoverAspectCache.shared.aspectRatio(for: manga.cover) ?? (2.0 / 3.0),
+            aspectRatio: CoverAspectCache.shared.aspectRatio(for: manga.cover, sourceKey: manga.sourceKey) ?? (2.0 / 3.0),
             bookmarked: bookmarkedItems.contains(manga.key),
             translation: (manga.sourceKey, manga.key, manga.title)
         )
+        let identifier = cell.identifier
         Task {
+            guard cell.identifier == identifier else { return }
             await cell.loadImage(url: manga.cover.flatMap { URL(string: $0) })
         }
     }
@@ -701,8 +708,11 @@ extension MangaCollectionViewController: MangaWaterfallLayoutDelegate {
         _ layout: MangaWaterfallLayout,
         aspectRatioForItemAt indexPath: IndexPath
     ) -> CGFloat {
-        let cover = dataSource.itemIdentifier(for: indexPath)?.cover
-        return CoverAspectCache.shared.aspectRatio(for: cover) ?? (2.0 / 3.0)
+        let manga = dataSource.itemIdentifier(for: indexPath)
+        return CoverAspectCache.shared.aspectRatio(
+            for: manga?.cover,
+            sourceKey: manga?.sourceKey
+        ) ?? (2.0 / 3.0)
     }
 
     func waterfallLayout(

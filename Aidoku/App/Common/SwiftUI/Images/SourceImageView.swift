@@ -40,6 +40,11 @@ struct SourceImageView: View {
     // it — the cover stayed wrong until the view was thrown away.
     @State private var pinnedImage: UIImage?
     @State private var pinnedImageUrl: String?
+    // source the pin belongs to: the same cover url from
+    // another source can be a different image, and a view
+    // reused across sources with the url unchanged never
+    // sees onChange(of: imageUrl)
+    @State private var pinnedImageSourceKey: String?
     // the downsample width the pin was decoded for; a pin decoded
     // for a smaller slot must not satisfy a larger one, or growing
     // the grid keeps showing the small decode stretched
@@ -55,7 +60,7 @@ struct SourceImageView: View {
     // the url a request build is already in flight for, so the
     // onAppear and onChange hops don't both queue a build behind
     // the source's serial work for the same cover
-    @State private var buildingRequestUrl: String?
+    @State private var buildingRequestKeys: Set<String> = []
     // a failed load gets exactly one retry with a freshly built
     // request (see the failure branch in the lazy image below);
     // reset whenever the url changes
@@ -74,6 +79,22 @@ struct SourceImageView: View {
 
     var body: some View {
         content
+            .onChange(of: source?.key) { _ in
+                // same url, different source: same reset as
+                // a url change, or the previous source's pin
+                // and request keep painting here
+                loadGeneration += 1
+                imageRequest = nil
+                imageRequestUrl = nil
+                pinnedImage = nil
+                pinnedImageUrl = nil
+                pinnedImageSourceKey = nil
+                pinnedImageWidth = nil
+                retriedAfterFailure = false
+                Task {
+                    await loadImageRequest(url: imageUrl)
+                }
+            }
             .onChange(of: imageUrl) { newValue in
                 // This reset lives on the whole view, not on the lazy
                 // image: when a view instance is reused for another
@@ -90,6 +111,7 @@ struct SourceImageView: View {
                 imageRequestUrl = nil
                 pinnedImage = nil
                 pinnedImageUrl = nil
+                pinnedImageSourceKey = nil
                 pinnedImageWidth = nil
                 retriedAfterFailure = false
                 Task {
@@ -107,13 +129,14 @@ struct SourceImageView: View {
         // from a previous manga falls through to the lazy image, which
         // then loads the cover this view is actually for.
         if let pinnedImage, pinnedImageUrl == imageUrl,
+           pinnedImageSourceKey == source?.key,
            pinnedImageWidth == nil || downsampleWidth == nil
                || (pinnedImageWidth ?? 0) >= (downsampleWidth ?? 0) {
             Image(uiImage: pinnedImage)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
                 .frame(width: width, height: height)
-        } else if let cachedImage = CoverImageMemoryCache.shared.image(for: imageUrl, downsampleWidth: downsampleWidth) {
+        } else if let cachedImage = CoverImageMemoryCache.shared.image(for: imageUrl, sourceKey: source?.key, downsampleWidth: downsampleWidth) {
             Image(uiImage: cachedImage)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
@@ -213,14 +236,16 @@ struct SourceImageView: View {
             if response.container.type != .gif {
                 pinnedImage = response.image
                 pinnedImageUrl = imageUrl
+                pinnedImageSourceKey = source?.key
                 pinnedImageWidth = downsampleWidth
                 CoverImageMemoryCache.shared.store(
                     response.image,
                     for: imageUrl,
+                    sourceKey: source?.key,
                     downsampleWidth: downsampleWidth
                 )
             }
-            CoverAspectCache.shared.record(url: imageUrl, size: response.image.size)
+            CoverAspectCache.shared.record(url: imageUrl, sourceKey: source?.key, size: response.image.size)
         }
         .onAppear {
             // a request left over from a previous url this view was
@@ -260,28 +285,40 @@ struct SourceImageView: View {
 
     func loadImageRequest(url: String, forceRebuild: Bool = false) async {
         guard !url.isEmpty else { return }
-        guard buildingRequestUrl != url else { return }
+        // keyed by source too: a build for the same url
+        // under another source must not block this one.
+        // A forced rebuild (the failure retry) is never
+        // blocked: the in-flight build may be the very
+        // request that just failed, and returning here
+        // burned the one retry with nothing loading
+        let buildingKey = "\(source?.key ?? "")|\(url)"
+        // currency is judged by the shared generation, not
+        // imageUrl: this method runs on the view value
+        // captured when the build started, whose imageUrl
+        // never changes, so comparing it to `url` was
+        // always true and a stale build could overwrite
+        // the current cover's request in state
+        let generation = loadGeneration
+        guard forceRebuild || !buildingRequestKeys.contains(buildingKey) else { return }
         // a request another view already built for this cover is
         // just as good; rebuilding queues behind the source's
         // serial work and delays every other cover behind it
         if !forceRebuild,
            let shared = CoverRequestCache.shared.request(sourceKey: source?.key, url: url) {
-            guard imageUrl == url else { return }
+            guard generation == loadGeneration else { return }
             imageRequest = shared
             imageRequestUrl = url
             return
         }
-        buildingRequestUrl = url
+        buildingRequestKeys.insert(buildingKey)
         defer {
-            if buildingRequestUrl == url {
-                buildingRequestUrl = nil
-            }
+            buildingRequestKeys.remove(buildingKey)
         }
         let urlObject = URL(string: url)
         if let fileUrl = urlObject?.toAidokuFileUrl() {
             let request = ImageRequest(url: fileUrl)
             CoverRequestCache.shared.store(request, sourceKey: source?.key, url: url)
-            guard imageUrl == url else { return }
+            guard generation == loadGeneration else { return }
             imageRequest = request
             imageRequestUrl = url
             return
@@ -289,7 +326,7 @@ struct SourceImageView: View {
         guard let source, let urlObject, !urlObject.isFileURL else {
             let request = ImageRequest(url: urlObject)
             CoverRequestCache.shared.store(request, sourceKey: source?.key, url: url)
-            guard imageUrl == url else { return }
+            guard generation == loadGeneration else { return }
             imageRequest = request
             imageRequestUrl = url
             return
@@ -303,7 +340,7 @@ struct SourceImageView: View {
         // request was being built; a stale request completing late must
         // never paint the previous manga's cover into the new cell
         // (covers landing in the wrong places after views rebuild)
-        guard imageUrl == url else { return }
+        guard generation == loadGeneration else { return }
         imageRequest = request
         imageRequestUrl = url
     }

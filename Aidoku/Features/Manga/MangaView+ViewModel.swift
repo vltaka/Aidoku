@@ -400,6 +400,9 @@ extension MangaView.ViewModel {
         let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
             CoreDataManager.shared.hasLibraryManga(mangaId: mangaId, context: context)
         }
+        // migrated during the check: fetching now would
+        // pair the new manga/source with the old identity
+        guard self.manga.identifier == mangaId else { return }
         if inLibrary {
             // load data from db
             let chapters = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
@@ -434,14 +437,15 @@ extension MangaView.ViewModel {
             }
             do {
                 let newManga = try await source.getMangaUpdate(
-                    manga: manga,
+                    manga: self.manga,
                     needsDetails: true,
                     needsChapters: true
                 )
-                guard self.manga.identifier == mangaId else {
-                    await source.partialMangaPublisher?.removeSink()
-                    return
-                }
+                // migrated while fetching: the new manga's
+                // fetch owns the screen (and possibly this
+                // same source's sink — removing it here
+                // would detach the new fetch's partials)
+                guard self.manga.identifier == mangaId else { return }
                 withAnimation {
                     manga = newManga
                     chapters = filteredChapters()
@@ -451,23 +455,99 @@ extension MangaView.ViewModel {
                 // refresh() does; no-op when nothing is stored
                 await CoreDataManager.shared.updateMangaDetails(newManga: newManga)
             } catch {
-                // keep whatever chapters already arrived (partial
-                // results, or the list the reader came from): a
-                // transient failure must not blank a chapter list
-                // that was on screen. The error view replaces the
-                // list, so only surface it when there is no list.
-                if self.chapters.isEmpty {
+                // keep whatever chapters already arrived
+                // (partial results, or the list the reader
+                // came from): a transient failure must not
+                // blank a chapter list that was on screen.
+                // The error is still surfaced — the view
+                // shows it as a retry row above the chapters
+                // instead of replacing them — because
+                // swallowing it left no retry entry point
+                // at all when chapters were already up
+                // a failure for the pre-migration manga is
+                // not the current manga's error
+                if self.manga.identifier == mangaId {
+                    fetchedDetails = false
                     withAnimation {
                         self.error = error
                     }
                 }
             }
-            await source.partialMangaPublisher?.removeSink()
+            if self.manga.identifier == mangaId {
+                await source.partialMangaPublisher?.removeSink()
+            }
+        } else {
+            // not in the library and no source loaded
+            // (uninstalled, or still loading): nothing was
+            // fetched, and marking it fetched left a blank
+            // chapter list with no error and no retry even
+            // after the source arrived
+            if self.manga.identifier == mangaId {
+                fetchedDetails = false
+                withAnimation {
+                    self.error = SourceError.message("UNKNOWN_ERROR")
+                }
+            }
         }
+        // migrated while loading: the new manga's fetch
+        // owns the tail below (downloaded chapters,
+        // initialDataLoaded) for the new manga
+        guard self.manga.identifier == mangaId else { return }
         await fetchDownloadedChapters()
         await loadDownloadStatus()
         updateReadButton()
         initialDataLoaded = true
+    }
+
+    /// Retry after a failed fetch. fetchData alone is not
+    /// a retry for a library manga (it only re-reads the
+    /// database and clears the error), and refresh alone
+    /// silently returns with no source or no connection;
+    /// this walks both and always leaves either chapters
+    /// or an error with its retry row on screen
+    func retryFetch() async {
+        withAnimation {
+            error = nil
+        }
+        guard source != nil else {
+            fetchedDetails = false
+            withAnimation {
+                error = SourceError.message("UNKNOWN_ERROR")
+            }
+            return
+        }
+        let mangaId = manga.identifier
+        let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
+            CoreDataManager.shared.hasLibraryManga(mangaId: mangaId, context: context)
+        }
+        if inLibrary {
+            // fetchData would only re-read the database and
+            // clear the error without ever retrying the
+            // source — with chapters already on screen that
+            // made the retry row a dismiss button. Go to
+            // the source first; only when refresh fetched
+            // nothing (offline no-op) or came back chapter-
+            // less does the database get its turn
+            await refresh()
+            if error == nil, manga.chapters?.isEmpty ?? chapters.isEmpty {
+                await fetchData()
+            }
+        } else {
+            await fetchData()
+        }
+        // judge by the unfiltered chapter list: chapters
+        // filtered out by the chapter filters are not a
+        // failed fetch, and must not resurrect the error
+        if error == nil, manga.chapters?.isEmpty ?? chapters.isEmpty {
+            // refresh returned without fetching (offline)
+            // or the source genuinely has no chapters:
+            // keep a retry entry point instead of a blank
+            // list
+            fetchedDetails = false
+            withAnimation {
+                error = SourceError.message("NETWORK_ERROR")
+            }
+        }
     }
 
     func fetchDownloadedChapters() async {
@@ -542,6 +622,7 @@ extension MangaView.ViewModel {
         let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { @Sendable context in
             CoreDataManager.shared.hasLibraryManga(mangaId: mangaId, context: context)
         }
+        guard self.manga.identifier == mangaId else { return }
 
         do {
             let oldManga = self.manga
@@ -608,7 +689,7 @@ extension MangaView.ViewModel {
                         return mangaObject.toNewManga()
                     }
 
-                if newManga.chapters != nil {
+                if newManga.chapters != nil, self.manga.identifier == mangaId {
                     await markUpdatesViewed()
                 }
 
@@ -629,10 +710,11 @@ extension MangaView.ViewModel {
                 await CoreDataManager.shared.updateMangaDetails(newManga: newManga)
             }
 
-            await loadHistory()
-
             // migrated to another manga while refreshing: the new
-            // manga's own fetch owns the screen now
+            // manga's own fetch owns the screen now (the db
+            // write above was for the old manga and stands)
+            guard self.manga.identifier == mangaId else { return }
+            await loadHistory()
             guard self.manga.identifier == mangaId else { return }
             withAnimation {
                 manga = newManga
@@ -646,17 +728,21 @@ extension MangaView.ViewModel {
             // sync history with tracker
             await syncTrackerProgress()
         } catch {
-            // a failed pull-to-refresh keeps the chapters already
-            // on screen instead of wiping the list; the error view
-            // replaces the list, so only surface it with no list
-            if self.chapters.isEmpty {
+            // a failed pull-to-refresh keeps the chapters
+            // already on screen instead of wiping the list,
+            // and surfaces the error as a retry row above
+            // them (see fetchData) instead of swallowing it
+            if self.manga.identifier == mangaId {
+                fetchedDetails = false
                 withAnimation {
                     self.error = error
                 }
             }
         }
 
-        updateReadButton()
+        if self.manga.identifier == mangaId {
+            updateReadButton()
+        }
     }
 
     private func loadDownloadStatus() async {
@@ -675,13 +761,17 @@ extension MangaView.ViewModel {
                 context: context
             )
         }
+        guard self.manga.identifier == mangaId else { return }
         if bookmarked != inLibrary {
             bookmarked = inLibrary
         }
     }
 
     private func loadHistory() async {
-        readingHistory = await CoreDataManager.shared.getReadingHistory(mangaId: manga.identifier)
+        let mangaId = manga.identifier
+        let history = await CoreDataManager.shared.getReadingHistory(mangaId: mangaId)
+        guard self.manga.identifier == mangaId else { return }
+        readingHistory = history
     }
 
     private func checkTrackerSync(item: TrackItem) async {

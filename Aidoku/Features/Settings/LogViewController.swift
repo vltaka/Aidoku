@@ -9,9 +9,15 @@ import UIKit
 
 class LogViewController: UIViewController {
     private let textView = UITextView()
+    // only ever touched on the main actor: consumeStream,
+    // loadLog and clearLog are all main-actor isolated
     private var entries: [LogEntry] = []
 
     private var logTask: Task<Void, Never>?
+
+    deinit {
+        logTask?.cancel()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -37,17 +43,41 @@ class LogViewController: UIViewController {
         textView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
         textView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
 
-        logTask = Task {
-            entries = await LogManager.logger.store.entries
-            loadLog()
-            let stream = await LogManager.logger.store.logStream()
-            for await entry in stream {
-                self.entries.append(entry)
-                self.logEntry(entry: entry)
+        startLogTask()
+    }
+
+    private func startLogTask() {
+        // weak self: the stream loop must not keep this
+        // controller alive after it is popped
+        logTask = Task { [weak self] in
+            await self?.consumeStream()
+        }
+    }
+
+    @MainActor
+    private func consumeStream() async {
+        // snapshot and stream registration are one actor
+        // turn in the store, so nothing is lost or doubled
+        // between the initial entries and the live ones
+        let (snapshot, stream) = await LogManager.logger.store.snapshotAndStream()
+        guard !Task.isCancelled else { return }
+        entries = snapshot
+        loadLog()
+        for await entry in stream {
+            guard !Task.isCancelled else { return }
+            entries.append(entry)
+            if entries.count > LogStore.maxEntries {
+                // mirror the store's bound instead of growing
+                // the text view forever; rebuild in a batch
+                entries.removeFirst(entries.count - LogStore.maxEntries / 2)
+                loadLog()
+            } else {
+                logEntry(entry: entry)
             }
         }
     }
 
+    @MainActor
     func loadLog() {
         textView.attributedText = NSMutableAttributedString()
         entries.forEach { logEntry(entry: $0) }
@@ -75,10 +105,17 @@ class LogViewController: UIViewController {
     }
 
     @objc func clearLog() {
+        // cancel first so entries already yielded by the
+        // stream but not yet consumed cannot reappear after
+        // the clear; the restarted task snapshots the
+        // post-clear store
+        logTask?.cancel()
         entries = []
         textView.attributedText = NSMutableAttributedString()
-        Task {
-            await LogManager.logger.store.clear()
+        logTask = Task { [weak self] in
+            await LogManager.logger.clear()
+            guard let self, !Task.isCancelled else { return }
+            await self.consumeStream()
         }
     }
 }

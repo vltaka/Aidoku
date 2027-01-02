@@ -62,31 +62,33 @@ struct MangaView: View {
                 headerView
 
                 if let error = viewModel.error {
+                    // retry row above whatever chapters are
+                    // already on screen: a failed fetch must
+                    // neither blank the list nor swallow the
+                    // failure with no way to retry
                     ErrorView(
                         error: error,
                         restart: { try await viewModel.source?.restart() },
                         retry: {
-                            viewModel.error = nil
-                            await viewModel.fetchData()
+                            await viewModel.retryFetch()
                         }
                     )
                     .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
+                }
+                if viewModel.chapters.count > 24 && editMode == .inactive {
+                    chapterGrid
                 } else {
-                    if viewModel.chapters.count > 24 && editMode == .inactive {
-                        chapterGrid
-                    } else {
-                        ForEach(viewModel.chapters.indices, id: \.self) { index in
-                            let chapter = viewModel.chapters[index]
-                            viewForChapter(chapter, index: index)
-                        }
+                    ForEach(viewModel.chapters.indices, id: \.self) { index in
+                        let chapter = viewModel.chapters[index]
+                        viewForChapter(chapter, index: index)
                     }
+                }
 
-                    // hide the separator if there are no chapters, or all the chapters are filtered and the other section is shown
-                    if !viewModel.chapters.isEmpty || (!(viewModel.manga.chapters?.isEmpty ?? true) && !viewModel.otherDownloadedChapters.isEmpty) {
-                        bottomSeparator
-                    }
+                // hide the separator if there are no chapters, or all the chapters are filtered and the other section is shown
+                if !viewModel.chapters.isEmpty || (!(viewModel.manga.chapters?.isEmpty ?? true) && !viewModel.otherDownloadedChapters.isEmpty) {
+                    bottomSeparator
                 }
 
                 if !viewModel.otherDownloadedChapters.isEmpty {

@@ -177,7 +177,7 @@ struct HomeGridView: View {
             columns: columnCount
         ) { index in
             let entry = entries[index]
-            let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover) ?? (2.0 / 3.0)
+            let ratio = CoverAspectCache.shared.aspectRatio(for: entry.cover, sourceKey: source.key) ?? (2.0 / 3.0)
             return itemWidth / min(max(ratio, 0.2), 5) + WaterfallItemMetrics.textHeight(
                 title: titleStore.displayTitle(sourceKey: source.key, manga: entry),
                 tags: entry.tags ?? [],
@@ -193,7 +193,7 @@ struct HomeGridView: View {
                             mangaWaterfallItem(
                                 entry: entries[index],
                                 itemWidth: itemWidth,
-                                aspectRatio: CoverAspectCache.shared.aspectRatio(for: entries[index].cover) ?? (2.0 / 3.0)
+                                aspectRatio: CoverAspectCache.shared.aspectRatio(for: entries[index].cover, sourceKey: source.key) ?? (2.0 / 3.0)
                             )
                         }
                     }

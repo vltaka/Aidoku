@@ -53,6 +53,11 @@ class ReaderPageViewController: BaseObservingViewController {
 
     var page: Page?
     private var pageSet = false
+    // bumped on every setPage/clearPage: a load finishing
+    // after a clear + re-set of the same page must not
+    // apply its (cancelled) result over the new load —
+    // page equality alone can't tell the two apart
+    private var pageLoadGeneration = 0
     private var didLoadPageSuccessfully = false
     private var sourceId: String?
     private var imageAspectRatio: CGFloat? // Aspect ratio of the image, > 1 means wide image
@@ -182,14 +187,18 @@ class ReaderPageViewController: BaseObservingViewController {
     func setPage(_ page: Page, sourceId: String? = nil, skipProcessing: Bool = false) {
         guard !pageSet, let pageView else { return }
         pageSet = true
+        pageLoadGeneration += 1
+        let generation = pageLoadGeneration
         self.page = page
         self.sourceId = sourceId
+        didLoadPageSuccessfully = false
+        pageBackground = nil
         updateDoubleTapZoomSetting()
         reloadButton.isHidden = true
         zoomView?.zoomEnabled = false
         Task {
             let result = await pageView.setPage(page, sourceId: sourceId, skipProcessing: skipProcessing)
-            guard self.page == page else { return }
+            guard generation == pageLoadGeneration, self.page == page else { return }
 
             didLoadPageSuccessfully = result
             zoomView?.zoomEnabled = result && !isInDoublePageController
@@ -265,7 +274,19 @@ class ReaderPageViewController: BaseObservingViewController {
     func clearPage() {
         page = nil
         pageSet = false
-        pageView?.imageView.image = nil
+        pageLoadGeneration += 1
+        didLoadPageSuccessfully = false
+        // the cleared page's background must not tint
+        // whatever page this controller is reused for
+        pageBackground = nil
+        viewIfLoaded?.layer.sublayers?.removeAll(where: { $0 is CAGradientLayer })
+        viewIfLoaded?.backgroundColor = nil
+        // cancel the load and its waiters, stop the GIF,
+        // and clear image/text/progress: nil-ing the image
+        // alone let an in-flight load repaint the cleared
+        // page when it landed
+        pageView?.clearPage()
+        reloadButton.isHidden = true
         zoomView?.zoomEnabled = false
         imageAspectRatio = nil
     }

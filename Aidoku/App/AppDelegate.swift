@@ -114,6 +114,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         UserDefaults.standard.register(
             defaults: [
                 "History.lockHistoryTab": false,
+                // diagnostic logging on unless turned off in
+                // settings; registered once here at launch so
+                // the toggle and Logger read the same default
+                LogManager.diagnosticEnabledKey: true,
 
                 "Reader.readingMode": "auto",
                 "Reader.skipDuplicateChapters": true,

@@ -70,6 +70,23 @@ struct FavoritesView: View {
     /// the picked source still passes) does not queue a
     /// duplicate load behind it on the source's serial queue
     @State private var loadingQuery: String?
+    // in-flight loads, kept so superseding one (another
+    // favorite, a filter change, clearing the selection)
+    // cancels it instead of leaving it queued in the
+    // source ahead of the load that replaced it; the
+    // generation check alone only discarded its result
+    @State private var resultsTask: Task<Void, Never>?
+    @State private var loadMoreTask: Task<Void, Never>?
+    // token of the load-more currently walking pages: a
+    // second trigger while it runs must not fetch the same
+    // page again, and a superseded walk's cleanup must not
+    // clear the token of the walk that replaced it
+    @State private var loadMoreToken = 0
+    @State private var loadMoreInFlightToken: Int?
+    // consecutive load-more failures: the grid's spacer
+    // re-triggers after every failure, so an uncapped
+    // failure refetched the same page forever
+    @State private var loadMoreFailureCount = 0
 
     @State private var managing = false
     @State private var manageSelection: Set<FavoriteStore.Item> = []
@@ -205,7 +222,95 @@ struct FavoritesView: View {
             }
             merged.append(extra)
         }
-        return try? await source.getSearchMangaList(query: nil, page: page, filters: merged)
+        // bounded wait, like the search/listing pages: a
+        // source call stuck in its serial queue never
+        // answers and does not respond to cancellation, so
+        // an unbounded await left the spinner (or the
+        // grid's load-more) hanging forever. On timeout or
+        // cancellation the operation task is cancelled too,
+        // so a request still queued app-side is dropped
+        // instead of occupying the source later; a call
+        // already inside the source may ignore it, and its
+        // result is discarded either way
+        return await withFetchTimeout(seconds: 20) {
+            try? await source.getSearchMangaList(query: nil, page: page, filters: merged)
+        }
+    }
+
+    /// Race an operation against a deadline (and outer
+    /// cancellation), returning nil when either wins,
+    /// without a task group: a group would still wait for
+    /// the losing child, and a stuck source call does not
+    /// respond to cancellation, so the timeout would never
+    /// fire (same shape as the listing pool timeout)
+    private static func withFetchTimeout<T>(
+        seconds: UInt64,
+        operation: @escaping () async -> T?
+    ) async -> T? {
+        let box = FetchTimeoutResumeOnce<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.setContinuation(continuation)
+                let operationTask = Task {
+                    box.resume(await operation())
+                }
+                box.setOperationTask(operationTask)
+                let timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    box.cancelAndResumeNil()
+                }
+                box.setTimeoutTask(timeoutTask)
+            }
+        } onCancel: {
+            box.cancelAndResumeNil()
+        }
+    }
+
+    /// Fetch pages until one adds entries the caller does
+    /// not already have, walking past empty and
+    /// all-duplicate pages (a source answering empty
+    /// while claiming a next page, or repeating the
+    /// previous page, otherwise stalled paging: the grid
+    /// never grew, so its load-more never re-triggered).
+    /// The walk is capped so a source returning empty
+    /// pages forever does not page endlessly; hitting the
+    /// cap reports no next page, stopping paging instead
+    /// of refetching. Entries are de-duplicated against
+    /// `known` and within each page. Nil means the fetch
+    /// failed/timed out or the walk was cancelled.
+    private static func fetchWalking(
+        source: AidokuRunner.Source,
+        item: FavoriteStore.Item,
+        startPage: Int,
+        extraFilters: [FilterValue],
+        known: Set<String>
+    ) async -> (entries: [AidokuRunner.Manga], page: Int, hasNextPage: Bool)? {
+        let maxEmptyPages = 10
+        var known = known
+        var page = startPage
+        var emptyStreak = 0
+        while true {
+            if Task.isCancelled { return nil }
+            guard let result = await fetch(
+                source: source, item: item, page: page, extraFilters: extraFilters
+            ) else { return nil }
+            if Task.isCancelled { return nil }
+            let newEntries = result.entries.filter {
+                known.insert($0.key).inserted
+            }
+            if !newEntries.isEmpty {
+                return (newEntries, page, result.hasNextPage)
+            }
+            guard result.hasNextPage else {
+                return ([], page, false)
+            }
+            emptyStreak += 1
+            if emptyStreak >= maxEmptyPages {
+                return ([], page, false)
+            }
+            page += 1
+        }
     }
 
     // MARK: - Body
@@ -664,7 +769,36 @@ struct FavoritesView: View {
         }
     }
 
+    /// Cancel whatever load the outgoing selection/filter
+    /// set still has in flight, so it stops occupying the
+    /// source queue ahead of its replacement
+    private func cancelInFlightLoads() {
+        resultsTask?.cancel()
+        resultsTask = nil
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
+        loadMoreInFlightToken = nil
+        loadMoreFailureCount = 0
+    }
+
+    private func startLoadResults() {
+        resultsTask?.cancel()
+        // capture the generation at schedule time: a
+        // cancelled task that only runs after its
+        // replacement was scheduled would otherwise read
+        // the replacement's generation, pass every
+        // currency check, and mark the query loaded with
+        // its empty cancelled result — the replacement
+        // then early-returned on those markers and the
+        // favorite showed no results until re-tapped
+        let generation = resultsGeneration
+        resultsTask = Task {
+            await loadResults(generation: generation)
+        }
+    }
+
     private func clearSelection() {
+        cancelInFlightLoads()
         resultsGeneration += 1
         loadedEligibleKeys = nil
         loadedFilterSignature = nil
@@ -678,6 +812,7 @@ struct FavoritesView: View {
     }
 
     private func select(_ item: FavoriteStore.Item) {
+        cancelInFlightLoads()
         resultsGeneration += 1
         loadedEligibleKeys = nil
         loadedFilterSignature = nil
@@ -686,9 +821,7 @@ struct FavoritesView: View {
         selection = item
         resultGroups = []
         guard !eligibleSources(for: item).isEmpty else { return }
-        Task {
-            await loadResults()
-        }
+        startLoadResults()
     }
 
     /// After the filters change, the selected favorite's content follows
@@ -698,6 +831,7 @@ struct FavoritesView: View {
         guard let selection else { return }
         let eligibleKeys = eligibleSources(for: selection).map { $0.key }
         if eligibleKeys.isEmpty {
+            cancelInFlightLoads()
             resultsGeneration += 1
             loadedEligibleKeys = eligibleKeys
             loadedFilterSignature = filterSignature
@@ -724,9 +858,14 @@ struct FavoritesView: View {
             // results (the generation check in loadResults
             // only helps if something actually bumps it)
             resultsGeneration += 1
-            Task {
-                await loadResults()
-            }
+            // supersede, don't queue behind: the previous
+            // load's fetch is cancelled, not left in the
+            // source ahead of this one
+            loadMoreTask?.cancel()
+            loadMoreTask = nil
+            loadMoreInFlightToken = nil
+            loadMoreFailureCount = 0
+            startLoadResults()
         }
     }
 
@@ -741,9 +880,9 @@ struct FavoritesView: View {
         eligibleKeys.joined(separator: ",") + "|" + filterSignature
     }
 
-    private func loadResults() async {
+    private func loadResults(generation: Int) async {
+        guard generation == resultsGeneration, !Task.isCancelled else { return }
         guard let selection else { return }
-        let generation = resultsGeneration
         let eligible = eligibleSources(for: selection)
         guard !eligible.isEmpty else {
             resultGroups = []
@@ -774,29 +913,45 @@ struct FavoritesView: View {
         // sources freeze if too many are queried at once (the search
         // page caps at three), so go in small batches
         var groups: [ResultGroup] = []
+        var anyFetchFailed = false
         var index = 0
         while index < eligible.count {
             let chunk = Array(eligible[index ..< min(index + 3, eligible.count)])
-            let fetched: [(String, AidokuRunner.MangaPageResult?)] = await withTaskGroup(
-                of: (String, AidokuRunner.MangaPageResult?).self
-            ) { group in
-                for source in chunk {
-                    group.addTask {
-                        (source.key, await Self.fetch(source: source, item: selection, page: 1, extraFilters: sourceFilterValues))
+            // walk past empty/all-duplicate first pages:
+            // landing one as "no results" hid every later
+            // page behind a first page the source answered
+            // empty while claiming a next one
+            let extraFilters = sourceFilterValues
+            let fetched: [(String, (entries: [AidokuRunner.Manga], page: Int, hasNextPage: Bool)?)] =
+                await withTaskGroup(
+                    of: (String, (entries: [AidokuRunner.Manga], page: Int, hasNextPage: Bool)?).self
+                ) { group in
+                    for source in chunk {
+                        group.addTask {
+                            (source.key, await Self.fetchWalking(
+                                source: source, item: selection, startPage: 1,
+                                extraFilters: extraFilters, known: []
+                            ))
+                        }
                     }
+                    var collected: [(String, (entries: [AidokuRunner.Manga], page: Int, hasNextPage: Bool)?)] = []
+                    for await pair in group {
+                        collected.append(pair)
+                    }
+                    return collected
                 }
-                var collected: [(String, AidokuRunner.MangaPageResult?)] = []
-                for await pair in group {
-                    collected.append(pair)
-                }
-                return collected
-            }
             for source in chunk {
-                if let result = fetched.first(where: { $0.0 == source.key })?.1, !result.entries.isEmpty {
+                // nil is a failed/timed-out/cancelled fetch,
+                // not an empty result (see fetchWalking)
+                if fetched.first(where: { $0.0 == source.key })?.1 == nil {
+                    anyFetchFailed = true
+                }
+                if let result = fetched.first(where: { $0.0 == source.key })?.1,
+                   !result.entries.isEmpty {
                     groups.append(ResultGroup(
                         source: source,
                         entries: result.entries,
-                        page: 1,
+                        page: result.page,
                         hasNextPage: result.hasNextPage
                     ))
                 }
@@ -809,13 +964,44 @@ struct FavoritesView: View {
         // top of the newer state (the selection check alone let a
         // slow load for the same favorite overwrite the results of
         // the filters picked in the meantime)
-        guard generation == resultsGeneration, self.selection == selection else { return }
+        guard generation == resultsGeneration, self.selection == selection,
+              !Task.isCancelled
+        else { return }
         resultGroups = groups
-        loadedEligibleKeys = eligible.map { $0.key }
-        loadedFilterSignature = filterSignature
+        // a failed/timed-out fetch is not "searched, came
+        // back empty": marking it loaded showed NO_RESULTS
+        // and blocked every later refresh trigger from
+        // retrying (the 20s timeout made this the common
+        // case whenever the source queue was busy)
+        if !anyFetchFailed {
+            loadedEligibleKeys = eligible.map { $0.key }
+            loadedFilterSignature = filterSignature
+        } else {
+            loadedEligibleKeys = nil
+            loadedFilterSignature = nil
+        }
     }
 
     private func loadMore(groupId: String) async {
+        // one walk at a time: the grid's bottom spacer can
+        // re-trigger while a page is still fetching, and
+        // two walks would fetch the same page twice
+        guard loadMoreInFlightToken == nil else { return }
+        loadMoreToken += 1
+        let token = loadMoreToken
+        loadMoreInFlightToken = token
+        let task = Task {
+            await loadMoreWalk(groupId: groupId)
+        }
+        loadMoreTask = task
+        await task.value
+        if loadMoreInFlightToken == token {
+            loadMoreInFlightToken = nil
+            loadMoreTask = nil
+        }
+    }
+
+    private func loadMoreWalk(groupId: String) async {
         guard
             let selection,
             let index = resultGroups.firstIndex(where: { $0.id == groupId }),
@@ -823,18 +1009,40 @@ struct FavoritesView: View {
         else { return }
         let group = resultGroups[index]
         let generation = resultsGeneration
-        let result = await Self.fetch(source: group.source, item: selection, page: group.page + 1, extraFilters: sourceFilterValues)
-        guard let result, generation == resultsGeneration, self.selection == selection else { return }
+        // walk past empty/all-duplicate pages (capped in
+        // fetchWalking) instead of appending nothing and
+        // stalling: the grid never grows on an empty page,
+        // so nothing would ever trigger the next fetch
+        let result = await Self.fetchWalking(
+            source: group.source,
+            item: selection,
+            startPage: group.page + 1,
+            extraFilters: sourceFilterValues,
+            known: Set(group.entries.map { $0.key })
+        )
+        guard generation == resultsGeneration, self.selection == selection,
+              !Task.isCancelled
+        else { return }
         guard let newIndex = resultGroups.firstIndex(where: { $0.id == groupId }) else { return }
+        guard let result else {
+            // failed/timed out: retryable a bounded number
+            // of times, then paging stops (a reload or
+            // re-tap resets the count via the new group)
+            loadMoreFailureCount += 1
+            if loadMoreFailureCount >= 3 {
+                resultGroups[newIndex].hasNextPage = false
+            }
+            return
+        }
+        loadMoreFailureCount = 0
         // the results may have been reloaded while this page was in
         // flight; writing the captured page number into the fresh
         // group would skip a page (its entries are only deduped,
         // never backfilled). Only append when the group is still on
         // the page this load started from.
         guard resultGroups[newIndex].page == group.page else { return }
-        let known = Set(resultGroups[newIndex].entries.map { $0.identifier })
-        resultGroups[newIndex].entries += result.entries.filter { !known.contains($0.identifier) }
-        resultGroups[newIndex].page = group.page + 1
+        resultGroups[newIndex].entries += result.entries
+        resultGroups[newIndex].page = result.page
         resultGroups[newIndex].hasNextPage = result.hasNextPage
     }
 
@@ -996,5 +1204,95 @@ struct FavoritesView: View {
         if pruned != sourceFilterValues {
             filters = filters.filter { Self.genericFilterIds.contains($0.id) } + pruned
         }
+    }
+}
+
+/// Resumes a favorites fetch timeout continuation exactly
+/// once, whichever of the fetch, the deadline, and outer
+/// cancellation lands first; the losing operation task is
+/// cancelled so a still-queued request is dropped
+private final class FetchTimeoutResumeOnce<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+    private var operationTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var finished = false
+    private var cancelPending = false
+
+    func setContinuation(_ continuation: CheckedContinuation<T?, Never>) {
+        lock.lock()
+        if cancelPending {
+            finished = true
+            lock.unlock()
+            continuation.resume(returning: nil)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func setOperationTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        operationTask = task
+        lock.unlock()
+    }
+
+    func setTimeoutTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        timeoutTask = task
+        lock.unlock()
+    }
+
+    func resume(_ value: T?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        let timeoutTask = self.timeoutTask
+        self.timeoutTask = nil
+        operationTask = nil
+        lock.unlock()
+        timeoutTask?.cancel()
+        continuation?.resume(returning: value)
+    }
+
+    func cancelAndResumeNil() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        if continuation == nil {
+            // cancellation beat the continuation setup:
+            // remember it, setContinuation resumes nil
+            cancelPending = true
+            lock.unlock()
+            return
+        }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        let operationTask = self.operationTask
+        self.operationTask = nil
+        let timeoutTask = self.timeoutTask
+        self.timeoutTask = nil
+        lock.unlock()
+        operationTask?.cancel()
+        timeoutTask?.cancel()
+        continuation?.resume(returning: nil)
     }
 }

@@ -761,6 +761,7 @@ private struct CategoryMultiSelectSettingView: View {
 
 private struct LogSizeSettingView: View {
     @State private var sizeText = "—"
+    @State private var refreshGeneration = 0
 
     var body: some View {
         HStack {
@@ -772,13 +773,21 @@ private struct LogSizeSettingView: View {
         .task {
             await refresh()
         }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("Logs.deleted"))) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: LogManager.deletedNotification)) { _ in
             Task { await refresh() }
         }
     }
 
+    // MainActor so the @State write never lands off the
+    // main thread, and generation-guarded so a slow older
+    // refresh (e.g. the initial one racing the post-delete
+    // one) cannot overwrite a newer result with stale size
+    @MainActor
     private func refresh() async {
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let size = await LogManager.totalSize()
+        guard generation == refreshGeneration else { return }
         sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 }

@@ -929,7 +929,15 @@ class BrowseHomeViewController: UIViewController {
                 enabledFilters: Binding(
                     get: { [weak self] in self?.enabledListingFilters ?? [] },
                     set: { [weak self] in
-                        guard let self, self.currentSource?.key == source.key else { return }
+                        // version too, like the filters binding
+                        // above: a bar left over from before an
+                        // in-place source update (same key) must
+                        // not write its old-definition selection
+                        // into the new version's page
+                        guard let self,
+                              self.currentSource?.key == source.key,
+                              self.currentSource?.version == source.version
+                        else { return }
                         // clean against the known definition on
                         // the way in: a stale editor sheet (the
                         // definition changed under it) must not
@@ -940,6 +948,22 @@ class BrowseHomeViewController: UIViewController {
                             self.prunedFilters(incoming, against: definitions)
                         } ?? incoming
                         let unchanged = applied == self.enabledListingFilters
+                        // log every write (reset = empty) with
+                        // the full context — source, listing and
+                        // the actual filter values, matching the
+                        // [Listing] request lines — so a tap that
+                        // never reloads is traceable to the exact
+                        // page and selection it happened on
+                        let listingIndex = self.listingSelection
+                            - (source.features.providesHome ? 1 : 0)
+                        let listing = self.listings[safe: listingIndex]
+                        LogManager.logger.info(
+                            "[Listing] filter write source=\(source.key) v\(source.version)"
+                                + " listing=\(listing.map { "\($0.id)/\($0.name)" } ?? "none")"
+                                + " selection=\(self.listingSelection)"
+                                + " filters=\(SourceHomeContentView.describeFilters(applied))"
+                                + " applied=\(applied.count) unchanged=\(unchanged)"
+                        )
                         self.enabledListingFilters = applied
                         self.sourceController?.listingFilters = applied
                         self.refreshListingFilterBar()
@@ -957,12 +981,18 @@ class BrowseHomeViewController: UIViewController {
                 filtersEmpty: Binding(get: { false }, set: { _ in }),
                 lockedFilterValue: scopeConstraint,
                 onLoadError: { [weak self] failed in
-                    guard let self, self.currentSource?.key == source.key else { return }
+                    guard let self,
+                          self.currentSource?.key == source.key,
+                          self.currentSource?.version == source.version
+                    else { return }
                     self.listingFilterLoadFailed = failed
                     self.updateListingFilterBar()
                 }
             )
-            .id(source.key)
+            // version in the identity too: an in-place update
+            // must rebuild the bar's state, not reuse the old
+            // version's under the same key
+            .id("\(source.key)@\(source.version)")
         )
     }
 
@@ -1662,7 +1692,10 @@ class BrowseHomeViewController: UIViewController {
                 set: { [weak self] in
                     // a slow filter load for a previous source must
                     // not land in this source's overlay
-                    guard let self, self.currentSource?.key == source.key else { return }
+                    guard let self,
+                          self.currentSource?.key == source.key,
+                          self.currentSource?.version == source.version
+                    else { return }
                     self.searchFilters = $0
                     if let definitions = $0 {
                         self.searchFilterLoadFailed = false
@@ -1681,7 +1714,10 @@ class BrowseHomeViewController: UIViewController {
                     // binding above: a write landing after the
                     // source changed must not drive the new
                     // source's overlay (or save under its key)
-                    guard let self, self.currentSource?.key == source.key else { return }
+                    guard let self,
+                          self.currentSource?.key == source.key,
+                          self.currentSource?.version == source.version
+                    else { return }
                     self.searchText = $0
                     self.searchField?.text = $0
                     self.updateSearchHistoryVisibility()
@@ -1696,7 +1732,10 @@ class BrowseHomeViewController: UIViewController {
             enabledFilters: Binding(
                 get: { [weak self] in self?.enabledSearchFilters ?? [] },
                 set: { [weak self] in
-                    guard let self, self.currentSource?.key == source.key else { return }
+                    guard let self,
+                          self.currentSource?.key == source.key,
+                          self.currentSource?.version == source.version
+                    else { return }
                     // same write-side cleanup as the listing
                     // bar: never persist or send an entry the
                     // known definition cannot account for
@@ -1712,20 +1751,27 @@ class BrowseHomeViewController: UIViewController {
             ),
             filtersEmpty: Binding(get: { false }, set: { _ in }),
             onLoadError: { [weak self] failed in
-                guard let self, self.currentSource?.key == source.key else { return }
+                guard let self,
+                      self.currentSource?.key == source.key,
+                      self.currentSource?.version == source.version
+                else { return }
                 self.searchFilterLoadFailed = failed
                 self.updateSearchFilterBarLayout()
             }
         ) { [weak self] in
             guard let self, let currentSource = self.currentSource,
-                  currentSource.key == source.key else { return }
+                  currentSource.key == source.key,
+                  currentSource.version == source.version else { return }
             let sheet = FilterListSheetView(
                 sourceKey: currentSource.key,
                 filters: self.searchFilters ?? [],
                 search: Binding(
                     get: { [weak self] in self?.searchText ?? "" },
                     set: { [weak self] in
-                        guard let self, self.currentSource?.key == source.key else { return }
+                        guard let self,
+                              self.currentSource?.key == source.key,
+                              self.currentSource?.version == source.version
+                        else { return }
                         // applying a saved search writes search first,
                         // then enabledFilters (FilterListSheetView
                         // onDisappear). Sync the field and the results
@@ -1745,7 +1791,10 @@ class BrowseHomeViewController: UIViewController {
                 enabledFilters: Binding(
                     get: { [weak self] in self?.enabledSearchFilters ?? [] },
                     set: { [weak self] in
-                        guard let self, self.currentSource?.key == source.key else { return }
+                        guard let self,
+                              self.currentSource?.key == source.key,
+                              self.currentSource?.version == source.version
+                        else { return }
                         // a saved search can carry entries the
                         // current definition no longer offers;
                         // prune before they reach the results

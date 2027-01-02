@@ -31,26 +31,37 @@ struct ErrorView: View {
             .foregroundStyle(.secondary)
 
             if let retry {
-                if let error = error as? SourceError {
-                    if case .unimplemented = error {
-                        // don't show retry button
-                    } else {
-                        retryButton(action: retry)
+                if let error = error as? SourceError,
+                   case .unimplemented = error {
+                    // don't show retry button: the source
+                    // does not implement this at all
+                } else if let restart, let error = error as? Wasm3Error,
+                          case .trap = error {
+                    retryButton(title: NSLocalizedString("RESTART")) {
+                        do {
+                            try await restart()
+                            await retry()
+                        } catch {
+                            LogManager.logger.error("Failed to restart source: \(error)")
+                        }
                     }
-                } else if let restart, let error = error as? Wasm3Error {
-                    switch error {
-                        case .trap, .runtimeDisabled:
-                            retryButton(title: NSLocalizedString("RESTART")) {
-                                do {
-                                    try await restart()
-                                    await retry()
-                                } catch {
-                                    LogManager.logger.error("Failed to restart source: \(error)")
-                                }
-                            }
-                        default:
-                            EmptyView()
+                } else if let restart, let error = error as? Wasm3Error,
+                          case .runtimeDisabled = error {
+                    retryButton(title: NSLocalizedString("RESTART")) {
+                        do {
+                            try await restart()
+                            await retry()
+                        } catch {
+                            LogManager.logger.error("Failed to restart source: \(error)")
+                        }
                     }
+                } else {
+                    // every other failure (network, decoding,
+                    // timeout, ...) is retryable: previously
+                    // only SourceError got a button, and a
+                    // plain URLError left the error page as
+                    // a dead end with no way to retry
+                    retryButton(action: retry)
                 }
             }
         }

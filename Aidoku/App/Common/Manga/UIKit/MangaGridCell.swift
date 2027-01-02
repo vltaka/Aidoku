@@ -58,6 +58,10 @@ class MangaGridCell: UICollectionViewCell {
     // after the cell moved on to another cover can tell it is stale
     // even when the manga identity stayed the same (cover changed)
     private var loadGeneration = 0
+    // identity the running load belongs to: the same
+    // cover url under a different manga/source is a
+    // different load, not a joinable one
+    private var loadingIdentifier: MangaIdentifier?
     var isEditing = false
 
     // shadow shown when in selection mode
@@ -205,11 +209,23 @@ class MangaGridCell: UICollectionViewCell {
         // reload the cover if the cell got bigger than it was downsampled for (e.g. when changing the row count)
         if let imageUrl, bounds.width > downsampleWidth {
             downsampleWidth = bounds.width
+            // bump before cancelling: the cancelled task's
+            // failure completion must be stale, or it
+            // evicts the shared request and runs recovery
+            // for a cover that never failed
+            loadGeneration += 1
             imageTask?.cancel()
             imageTask = nil
+            let generation = loadGeneration
+            let expectedIdentifier = identifier
             Task {
-                // the cell may have been reused meanwhile
-                guard self.imageUrl == imageUrl else { return }
+                // the cell may have been reused (or a newer
+                // load started) meanwhile; that load owns
+                // the cover now, at its own width
+                guard self.imageUrl == imageUrl,
+                      self.loadGeneration == generation,
+                      self.identifier == expectedIdentifier
+                else { return }
                 await loadImage(url: imageUrl)
             }
         }
@@ -225,6 +241,7 @@ class MangaGridCell: UICollectionViewCell {
         imageTask = nil
         url = nil
         identifier = nil
+        loadingIdentifier = nil
         highlightView.alpha = 0
         setTranslateBadge(sourceKey: nil, mangaKey: nil, originalTitle: nil)
     }
@@ -314,11 +331,13 @@ extension MangaGridCell {
 
         // the same cover is already loading; a different cover must
         // not be blocked by the previous cover's task
-        if let imageTask, imageTask.state == .running, imageUrl == url {
+        if let imageTask, imageTask.state == .running, imageUrl == url,
+           loadingIdentifier == expectedIdentifier {
             return
         }
         loadGeneration += 1
         let generation = loadGeneration
+        loadingIdentifier = expectedIdentifier
         imageTask?.cancel()
         imageTask = nil
 
@@ -384,7 +403,7 @@ extension MangaGridCell {
                     if response.request.imageID != self.url {
                         return
                     }
-                    CoverAspectCache.shared.record(url: coverUrlString, size: response.image.size)
+                    CoverAspectCache.shared.record(url: coverUrlString, sourceKey: expectedIdentifier?.sourceKey, size: response.image.size)
                     Task { @MainActor in
                         // the cell may have been reused while this
                         // hopped to the main actor

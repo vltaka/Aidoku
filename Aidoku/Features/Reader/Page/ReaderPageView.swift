@@ -56,22 +56,80 @@ class ReaderPageView: UIView {
     }
 
     // waiters that asked for the page already loading; drained
-    // exactly once when that load finishes or is superseded
-    private var pendingCompletions: [(Bool) -> Void] = []
+    // exactly once when that load finishes or is superseded.
+    // Tagged with the generation of the load they joined: a
+    // superseded load finishing late must only release its
+    // own waiters, never the waiters of the load that
+    // replaced it (they would report failure for a page
+    // still loading, and their own completion would then
+    // drain nobody)
+    private var pendingCompletions: [(generation: Int, completion: (Bool) -> Void)] = []
     // bumped on every setPage, so a load that finishes after this
     // view was pointed at another page can't paint over it, and a
     // second setPage for a different page cancels the first load
     // instead of waiting for it and showing its page
     private var pageGeneration = 0
     private var imageTaskGeneration = 0
+    // generation of the load actually fetching (the first
+    // setPage that started it), stable across same-page
+    // joiners adopting imageTaskGeneration: pending
+    // waiters tag this, and that load's completion drains
+    // exactly its own tag
+    private var currentLoadGeneration = 0
     private var buildingImageUrl: URL?
     private var forceReloadNextSetPage = false
 
-    private func drainCompletions(_ success: Bool) {
+    /// Release only the waiters of one load generation
+    private func drainCompletions(generation: Int, _ success: Bool) {
+        let completions = pendingCompletions.filter { $0.generation == generation }
+        pendingCompletions.removeAll { $0.generation == generation }
+        for entry in completions {
+            entry.completion(success)
+        }
+    }
+
+    /// Release every waiter (supersede / clear): no load
+    /// they joined will ever land for them
+    private func drainAllCompletions(_ success: Bool) {
         let completions = pendingCompletions
         pendingCompletions = []
-        for completion in completions {
-            completion(success)
+        for entry in completions {
+            entry.completion(success)
+        }
+    }
+
+    /// Clear the page completely: cancel the in-flight
+    /// load and its waiters, stop the GIF, and drop the
+    /// image/text/progress. Clearing only the image (the
+    /// old clearPage) left the load running, and it
+    /// repainted the cleared page when it landed — after a
+    /// memory-warning clear or a split-page replacement
+    func clearPage() {
+        pageGeneration += 1
+        // not pageGeneration: a load still building its
+        // request judges currency by the pair being equal
+        // (see setPageImage), so equating them here let
+        // that load start after the clear and repaint the
+        // cleared page
+        imageTaskGeneration = -1
+        currentLoadGeneration = -1
+        imageTask?.cancel()
+        imageTask = nil
+        buildingImageUrl = nil
+        drainAllCompletions(false)
+        cancelLiveTextAnalysis()
+        cancelDictionaryTextAnalysis()
+        clearDictionaryOverlays()
+        imageView.stopAnimatingGIF()
+        imageView.image = nil
+        progressView.isHidden = true
+        currentPage = nil
+        currentImageRequest = nil
+        forceReloadNextSetPage = false
+        if let textView {
+            textView.view.removeFromSuperview()
+            textView.didMove(toParent: nil)
+            self.textView = nil
         }
     }
 
@@ -188,7 +246,9 @@ extension ReaderPageView {
             imageTask?.cancel()
             imageTask = nil
             buildingImageUrl = nil
-            drainCompletions(false)
+            // waiters of the superseded load only; the new
+            // generation has none yet
+            drainAllCompletions(false)
         }
 
         if var image = page.image {
@@ -280,14 +340,27 @@ extension ReaderPageView {
         if (imageTask?.state == .running && currentImageRequest?.urlRequest?.url == url)
             || buildingImageUrl == url {
             return await withCheckedContinuation { continuation in
-                pendingCompletions.append { success in
-                    continuation.resume(returning: success)
-                }
+                pendingCompletions.append((
+                    generation: currentLoadGeneration,
+                    completion: { success in
+                        continuation.resume(returning: success)
+                    }
+                ))
             }
         }
 
+        // a load that only reaches here after being
+        // superseded (a zip page whose extraction outlived
+        // the switch to another page) must not touch the
+        // shared load state at all: writing its stale
+        // generation over the incoming load's made the
+        // incoming load judge itself superseded and never
+        // start, leaving the new page blank
+        guard generation == pageGeneration else { return false }
+
         buildingImageUrl = url
         imageTaskGeneration = generation
+        currentLoadGeneration = generation
         let request = await Self.imageRequest(url: url, context: context, sourceKey: sourceId)
         if buildingImageUrl == url {
             buildingImageUrl = nil
@@ -305,10 +378,10 @@ extension ReaderPageView {
             progressView.isHidden = false
         }
 
-        return await startImageTask(request)
+        return await startImageTask(request, generation: generation)
     }
 
-    private func startImageTask(_ request: ImageRequest) async -> Bool {
+    private func startImageTask(_ request: ImageRequest, generation: Int) async -> Bool {
         let task = ImagePipeline.shared.loadImage(
             with: request,
             progress: { [weak self] _, completed, total in
@@ -339,7 +412,7 @@ extension ReaderPageView {
             if isCurrent {
                 setPageImage(response.image, gifData: response.container.type == .gif ? response.container.data : nil)
             }
-            drainCompletions(true)
+            drainCompletions(generation: generation, true)
             return isCurrent
         } catch {
             // we can still send to image processor even if the request failed
@@ -360,17 +433,20 @@ extension ReaderPageView {
                         if isCurrent {
                             setPageImage(result.image, gifData: result.type == .gif ? result.data : nil)
                         }
-                        drainCompletions(true)
+                        drainCompletions(generation: generation, true)
                         return isCurrent
                     }
                 }
             }
-            drainCompletions(false)
+            drainCompletions(generation: generation, false)
             return false
         }
     }
 
     func setPageImage(base64: String, key: String, generation: Int) async -> Bool {
+        // superseded before starting: don't overwrite the
+        // incoming page's stored request or progress state
+        guard generation == pageGeneration else { return false }
         // remove text view if it exists
         if let textView {
             textView.view.removeFromSuperview()
@@ -386,7 +462,13 @@ extension ReaderPageView {
 
         progressView.setProgress(value: 0, withAnimation: false)
         progressView.isHidden = false
-        defer { progressView.isHidden = true }
+        defer {
+            // a superseded decode must not hide the
+            // incoming page's progress ring
+            if generation == pageGeneration {
+                progressView.isHidden = true
+            }
+        }
 
         if ImagePipeline.shared.cache.containsCachedImage(for: request) {
             let imageContainer = ImagePipeline.shared.cache.cachedImage(for: request)
@@ -496,6 +578,7 @@ extension ReaderPageView {
     func setPageText(text: String) {
         cancelDictionaryTextAnalysis()
         clearDictionaryOverlays()
+        imageView.stopAnimatingGIF()
         imageView.image = nil
         progressView.isHidden = true
 
@@ -532,6 +615,9 @@ extension ReaderPageView {
     }
 
     func setPageImage(_ image: UIImage?, gifData: Data? = nil) {
+        // a previous page's GIF must not keep animating
+        // over (or instead of) the still image replacing it
+        imageView.stopAnimatingGIF()
         imageView.image = image
         if let gifData {
             imageView.animate(withGIFData: gifData)

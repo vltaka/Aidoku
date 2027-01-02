@@ -137,6 +137,12 @@ struct SourceHomeContentView: View {
     @State private var fallbackEntries: [AidokuRunner.Manga] = []
     @State private var fallbackListingId: String = ""
     @State private var fallbackListingName: String = ""
+    // the switch/filter generation the fallback snapshot
+    // belongs to: it may only land for that one reload,
+    // never for a later visit that happens to be empty,
+    // and landing (or a real result landing instead)
+    // consumes it
+    @State private var fallbackSwitchGeneration = -1
 
     @State private var home: Home?
     @State private var listingHome: Home? // Home-like layout for current listing
@@ -144,17 +150,49 @@ struct SourceHomeContentView: View {
     @State private var containerWidth: CGFloat = 0
 
     @State private var hasLoaded = false
+    // the initial load was cancelled by disappearing
+    // (detail page, tab switch) before it landed: the
+    // skeleton/hold it left up must not sit forever on
+    // return, so onAppear reloads it. hasLoaded stays
+    // true meanwhile so listings/filter changes do not
+    // race a second initial load in the background
+    @State private var initialLoadInterrupted = false
+    @State private var initialLoadInFlight = false
+    @State private var initialLoadGeneration = 0
+    @State private var viewIsAppeared = false
     @State private var loading = true
     @State private var homeFullyLoaded = false
     @State private var listingSelection = 0
     @State private var page = 1
     @State private var hasMore = false
+    // consecutive load-more attempts that came back
+    // empty (claiming a next page) or failed: the grid's
+    // bottom spacer re-triggers load-more on its own, so
+    // without a cap a deterministically empty/failing
+    // page refetches forever. Reset by an initial load
+    // and by any load-more that lands
+    @State private var loadMoreFailureCount = 0
     @State private var bookmarkedItems: Set<String> = .init()
 
     @State private var error: Error?
 
     @State private var loadTask: Task<(), Never>?
     @State private var loadListingTask: Task<(), Never>?
+    // a reload already in flight coalesces later reload
+    // calls instead of racing a second fetch of the same
+    // page (listings landing during the initial load, a
+    // double-tapped retry, refresh-content landing on a
+    // pull-to-refresh). A coalesced call is only replayed
+    // when the in-flight reload was cancelled, so a
+    // refresh that cancelled the initial load still runs
+    @State private var reloadInFlight = false
+    @State private var reloadInFlightWasInitial = false
+    @State private var reloadCoalesced = false
+    // load-more fetch, kept so disappearing can cancel it
+    // instead of leaving it occupying the source queue
+    // behind whatever page replaced this one
+    @State private var loadMoreTask: Task<(), Never>?
+    @State private var loadMoreTaskGeneration = 0
     // app-side request queue for this browse page (glak
     // 提速方案): one request at a time goes into the
     // source, the rest wait here where a switch can drop
@@ -380,6 +418,15 @@ struct SourceHomeContentView: View {
                                 // competes with the listing's pool
                                 // walk for the source queue)
                                 updateCarousel()
+                                if !homeFullyLoaded {
+                                    // only a partial home ever
+                                    // landed (its full load was
+                                    // cancelled/discarded): show
+                                    // it, but refetch the full
+                                    // home instead of leaving its
+                                    // empty sections shimmering
+                                    await loadHome()
+                                }
                                 // resume the detail backfill
                                 // cancelled when leaving home;
                                 // already-detailed items are
@@ -440,7 +487,13 @@ struct SourceHomeContentView: View {
                    !source.features.providesHome || listingSelection != 0 {
                     listingContentHeldForCarousel = true
                 }
-                await reload(initial: true)
+                // unstructured (stored in loadTask) so
+                // onDisappear can cancel it and onAppear
+                // can resume it; a plain .task body that
+                // is cancelled mid-load left loading/hold
+                // up with hasLoaded already true, so
+                // nothing ever reloaded on return
+                startInitialLoad()
             }
             .onChange(of: carouselSeed) { _ in
                 updateCarousel(force: true)
@@ -449,6 +502,17 @@ struct SourceHomeContentView: View {
                 drawListingCarousel()
             }
             .onChange(of: listingFilters) { _ in
+                // every filter write logs, reset included:
+                // a reset that never reached the reload used
+                // to leave no trace at all (glak repeated
+                // 汉化->今年->重置, the log showed no reset)
+                LogManager.logger.info(
+                    "[Listing] filters changed to "
+                        + Self.describeFilters(listingFilters)
+                        + " header=\(headerListingSelection)"
+                        + " listing=\(listingSelection)"
+                        + " hasLoaded=\(hasLoaded)"
+                )
                 // filters apply to the current listing in place;
                 // on home they are hidden and only take effect
                 // when a listing is entered (loadEntries reads
@@ -461,7 +525,12 @@ struct SourceHomeContentView: View {
                 guard showsCarousel,
                       !source.features.providesHome || headerListingSelection != 0,
                       hasLoaded
-                else { return }
+                else {
+                    LogManager.logger.info(
+                        "[Listing] filter change ignored: home/not-loaded"
+                    )
+                    return
+                }
                 // a listing switch is still pending: it reads
                 // the newest filters when it runs, so there
                 // is nothing to reload — and cancelling it
@@ -469,7 +538,12 @@ struct SourceHomeContentView: View {
                 // mid-switch does exactly this) would load
                 // the outgoing listing under the incoming
                 // listing's menu and lock
-                guard headerListingSelection == listingSelection else { return }
+                guard headerListingSelection == listingSelection else {
+                    LogManager.logger.info(
+                        "[Listing] filter change deferred: switch pending"
+                    )
+                    return
+                }
                 // ranking listings never carry the filters:
                 // a prune landing while one shows must not
                 // reload it (skeleton, pool redraw) for a
@@ -492,10 +566,16 @@ struct SourceHomeContentView: View {
             }
             .environmentObject(path)
             .onAppear {
+                viewIsAppeared = true
                 containerWidth = geometry.size.width
-                resumeCarouselWorkAfterAppear()
+                if initialLoadInterrupted {
+                    resumeInitialLoadIfNeeded()
+                } else {
+                    resumeCarouselWorkAfterAppear()
+                }
             }
             .onDisappear {
+                viewIsAppeared = false
                 // remember what was in flight so returning
                 // (from a detail page, another tab, ...) resumes
                 // it instead of leaving the carousel pool walk
@@ -512,6 +592,33 @@ struct SourceHomeContentView: View {
                             && !listingCarouselItems.isEmpty))
                 cancelHomeCarouselDetail()
                 cancelListingCarouselWork()
+                // a load-more left running off screen keeps
+                // occupying the source queue behind the page
+                // that replaced this one; cancelling restores
+                // its paging state, and the grid's bottom
+                // spacer re-triggers it on return
+                loadMoreTask?.cancel()
+                loadMoreTask = nil
+                if initialLoadInFlight
+                    || loading
+                    || listingContentHeldForCarousel
+                    || (source.features.providesHome
+                        && listingSelection == 0
+                        && !homeFullyLoaded
+                        && error == nil) {
+                    // disappearing before the first screen
+                    // landed (initial load, listing switch,
+                    // filter reload alike): mark it
+                    // interrupted before cancelling, so the
+                    // skeleton/hold it leaves behind gets an
+                    // onAppear reload instead of sitting
+                    // forever, and cancel the fetch itself
+                    // rather than leaving it queued in the
+                    // source ahead of the incoming page
+                    initialLoadInterrupted = true
+                    loadTask?.cancel()
+                    loadListingTask?.cancel()
+                }
             }
             .onChange(of: geometry.size.width) { width in
                 containerWidth = width
@@ -591,7 +698,7 @@ struct SourceHomeContentView: View {
                                 // screen
                                 loadMore: hasMore ? {
                                     if listingLoadState != .loading {
-                                        await loadEntries()
+                                        await loadMoreEntries()
                                     }
                                 } : nil
                             )
@@ -603,7 +710,7 @@ struct SourceHomeContentView: View {
                                 // nil at the end, like the grid
                                 loadMore: hasMore ? {
                                     if listingLoadState != .loading {
-                                        await loadEntries()
+                                        await loadMoreEntries()
                                     }
                                 } : nil
                             )
@@ -742,6 +849,11 @@ extension SourceHomeContentView {
         )
     }
 
+    /// A first-screen request that never answers: the
+    /// skeleton/hold gives up and the error page (with
+    /// retry) takes over instead of sitting forever
+    struct FirstPageTimeoutError: Error {}
+
     /// Run one source request through the app-side queue.
     /// Throws CancellationError when the request is
     /// dropped while queued (switch / filter change /
@@ -750,7 +862,11 @@ extension SourceHomeContentView {
     /// (a stuck in-flight request ahead of it) bypasses
     /// the gate and submits anyway, as it would have
     /// before the queue existed, rather than holding the
-    /// page forever
+    /// page forever. Once submitted, a first-page request
+    /// is also bounded (20s, like the search/listing
+    /// pages): the queue bypass only bounded the wait for
+    /// the gate, and a source call stuck inside the
+    /// source held the first screen's skeleton forever
     private static func runQueued<T>(
         queue: BrowseRequestQueue,
         priority: Int,
@@ -780,7 +896,9 @@ extension SourceHomeContentView {
                     "[Listing] queue bypass label=\(label)"
                         + " priority=\(priority) waitedMs=\(waitedMs)"
                 )
-                return try await operation()
+                return try await runOperation(
+                    priority: priority, label: label, operation: operation
+                )
             case .granted:
                 if waitedMs >= 50
                     || priority == BrowseRequestQueue.Priority.firstPage {
@@ -791,8 +909,43 @@ extension SourceHomeContentView {
                 }
                 defer { queue.release() }
                 if Task.isCancelled { throw CancellationError() }
-                return try await operation()
+                return try await runOperation(
+                    priority: priority, label: label, operation: operation
+                )
         }
+    }
+
+    /// Submit one queued request, bounding first-page
+    /// requests with the first-screen timeout. The race
+    /// uses the pool timeout's resume-once shape: a task
+    /// group would still wait for the losing child, and a
+    /// source call stuck in its serial queue does not
+    /// respond to cancellation. On timeout the operation
+    /// task is cancelled (a request still queued app-side
+    /// is dropped; one already inside the source may
+    /// ignore it and its result is discarded)
+    private static func runOperation<T>(
+        priority: Int,
+        label: String,
+        operation: @escaping () async throws -> T
+    ) async throws -> T {
+        guard priority == BrowseRequestQueue.Priority.firstPage else {
+            return try await operation()
+        }
+        let result = await withPoolTimeout(seconds: 20) {
+            do {
+                return Result<T, Error>.success(try await operation())
+            } catch {
+                return Result<T, Error>.failure(error)
+            }
+        }
+        guard let result else {
+            LogManager.logger.error(
+                "[Listing] first-page timeout label=\(label)"
+            )
+            throw FirstPageTimeoutError()
+        }
+        return try result.get()
     }
 
     /// Reset / return to the default listing restored the
@@ -865,6 +1018,98 @@ extension SourceHomeContentView {
         }
     }
 
+    // MARK: Initial-load interruption / fallback lifetime
+
+    /// Whether a cancelled initial load still owes the
+    /// page content: skeleton or carousel hold still up,
+    /// or a home that only ever landed partially
+    private var initialLoadStillOwed: Bool {
+        error == nil
+            && (loading
+                || listingContentHeldForCarousel
+                || (source.features.providesHome
+                    && listingSelection == 0
+                    && !homeFullyLoaded))
+    }
+
+    private func startInitialLoad() {
+        initialLoadGeneration += 1
+        let generation = initialLoadGeneration
+        initialLoadInFlight = true
+        loadTask = Task {
+            await reload(initial: true)
+            finishInitialLoad(
+                generation: generation,
+                cancelled: Task.isCancelled
+            )
+        }
+    }
+
+    private func finishInitialLoad(generation: Int, cancelled: Bool) {
+        // a newer initial load (resumed on a quick return)
+        // owns the state now; this completion must not
+        // clear its in-flight flag or re-mark it
+        guard generation == initialLoadGeneration else { return }
+        initialLoadInFlight = false
+        guard cancelled, initialLoadStillOwed else {
+            initialLoadInterrupted = false
+            return
+        }
+        // only a disappearance-caused cancellation (marked
+        // in onDisappear, or still disappeared) owes a
+        // resume; a load cancelled while on screen by a
+        // refresh/switch is owned by whatever replaced it
+        guard initialLoadInterrupted || !viewIsAppeared else { return }
+        initialLoadInterrupted = true
+        // returned before the cancelled load unwound:
+        // onAppear already passed, so resume from here
+        if viewIsAppeared {
+            resumeInitialLoadIfNeeded()
+        }
+    }
+
+    private func resumeInitialLoadIfNeeded() {
+        guard initialLoadInterrupted else { return }
+        initialLoadInterrupted = false
+        guard error == nil else { return }
+        if !loading,
+           !source.features.providesHome || listingSelection != 0,
+           !entries.isEmpty || listingHome != nil {
+            // the listing itself landed before the
+            // cancellation; only its carousel pool was
+            // cut off, which the normal resume restarts
+            resumeCarouselWorkAfterAppear()
+            return
+        }
+        // nothing (or only a partial home) landed: reload
+        // the initial page instead of leaving its
+        // skeleton/hold up forever. Carousel work the
+        // resume would have restarted is superseded by
+        // this reload, which starts its own
+        suspendedHomeCarouselDetail = false
+        suspendedListingCarousel = false
+        cancelListingCarouselWork()
+        cancelHomeCarouselDetail()
+        startInitialLoad()
+    }
+
+    private func clearFallbackEntries() {
+        fallbackEntries = []
+        fallbackListingId = ""
+        fallbackListingName = ""
+        fallbackSwitchGeneration = -1
+    }
+
+    /// A real (or cached) result landing for the reload
+    /// the fallback was snapshot for consumes it: keeping
+    /// it would let a later, unrelated empty load restore
+    /// entries from before this reload
+    private func consumeFallbackIfCurrent() {
+        if fallbackSwitchGeneration == listingSwitchGeneration {
+            clearFallbackEntries()
+        }
+    }
+
     /// Reload the showing listing in place after its
     /// filters (or their definition) changed: skeleton,
     /// held for the carousel pool, exactly like a switch
@@ -872,6 +1117,10 @@ extension SourceHomeContentView {
     func reloadCurrentListingForFilters() {
         clearBrowseQueue(reason: "filter change")
         listingSwitchInFlight = true
+        // was the existing snapshot made for the load this
+        // reload supersedes? Only then may it carry over
+        let fallbackWasCurrent =
+            fallbackSwitchGeneration == listingSwitchGeneration
         listingSwitchGeneration += 1
         let switchGeneration = listingSwitchGeneration
         // remember what is on screen before clearing: an
@@ -880,6 +1129,22 @@ extension SourceHomeContentView {
             fallbackEntries = entries
             fallbackListingId = listing.id
             fallbackListingName = listing.name
+            fallbackSwitchGeneration = switchGeneration
+        } else if fallbackWasCurrent,
+                  let listing = currentListing,
+                  fallbackListingId == listing.id,
+                  fallbackListingName == listing.name,
+                  !fallbackEntries.isEmpty {
+            // rapid second filter change while the first
+            // reload is still loading (entries already
+            // cleared): the same snapshot now belongs to
+            // this reload instead of expiring with the
+            // superseded one
+            fallbackSwitchGeneration = switchGeneration
+        } else {
+            // a snapshot from an older switch/reload is
+            // stale; never let it land under this one
+            clearFallbackEntries()
         }
         // cancel the outgoing work, but never wait for it
         // to drain: a detail backfill stuck in the source's
@@ -920,7 +1185,59 @@ extension SourceHomeContentView {
         }
     }
 
+    /// Load-more through a stored task so onDisappear can
+    /// cancel it; a second trigger while one runs joins
+    /// nothing and fetches nothing
+    private func loadMoreEntries() async {
+        guard loadMoreTask == nil else { return }
+        loadMoreTaskGeneration += 1
+        let generation = loadMoreTaskGeneration
+        let task = Task {
+            await loadEntries()
+        }
+        loadMoreTask = task
+        await task.value
+        if loadMoreTaskGeneration == generation {
+            loadMoreTask = nil
+        }
+    }
+
     func reload(initial: Bool = false) async {
+        if reloadInFlight {
+            reloadCoalesced = true
+            LogManager.logger.info(
+                "[Listing] reload coalesced initial=\(initial)"
+            )
+            return
+        }
+        reloadInFlight = true
+        reloadInFlightWasInitial = initial
+        defer {
+            reloadInFlight = false
+            if reloadCoalesced {
+                reloadCoalesced = false
+                // a cancelled reload owes the coalesced call
+                // a replay (refresh-content cancelling the
+                // initial load), and so does an initial load
+                // (listings landing under it may have
+                // changed what it should show; the replay
+                // runs after it, never concurrently). A
+                // completed non-initial reload already
+                // fetched the page the coalesced call wanted
+                if Task.isCancelled || reloadInFlightWasInitial {
+                    // owned by loadTask so disappearing can
+                    // cancel the replay like any other load
+                    loadTask = Task {
+                        await reload()
+                    }
+                }
+            }
+            reloadInFlightWasInitial = false
+        }
+        await reloadBody(initial: initial)
+    }
+
+    private func reloadBody(initial: Bool = false) async {
         if listingSwitchInFlight {
             // a listing switch is mid-flight; cancelling it here would
             // strand the page on the old listing while the chip bar
@@ -989,11 +1306,22 @@ extension SourceHomeContentView {
         homeLoadGeneration += 1
         let generation = homeLoadGeneration
         homeFullyLoaded = false
+        // only a full home that actually lands may mark
+        // the page fully loaded: a discarded one (cancelled
+        // or superseded after a partial landed) used to
+        // mark the partial home fully loaded, so its empty
+        // sections never shimmered and nothing refetched it
+        var landedFullHome = false
         await source.partialHomePublisher?.sink { @Sendable partialHome in
             Task { @MainActor in
                 // a superseded load's partial must not land
                 // over the newer load's home
-                guard generation == self.homeLoadGeneration else { return }
+                guard generation == self.homeLoadGeneration,
+                      // an empty partial is not a home yet:
+                      // landing it blanked the page (and its
+                      // carousel) until the full home arrived
+                      !partialHome.components.isEmpty
+                else { return }
                 withAnimation {
                     self.home = partialHome
                     if headerListingSelection == 0 {
@@ -1022,12 +1350,32 @@ extension SourceHomeContentView {
             // cancellation) must not overwrite the current
             // page's home or restart its carousel work
             if !Task.isCancelled, generation == homeLoadGeneration {
-                withAnimation {
-                    self.home = home
+                if home.components.isEmpty {
+                    // an empty home is the transient empty
+                    // answer in home shape: landing it left
+                    // a blank page with no retry and the
+                    // previous tint. Surface it as an error
+                    // (retry reloads) and drop the carousel
+                    // drawn from the previous home
+                    carouselItems = []
+                    carouselPoolItems = []
+                    withAnimation {
+                        self.home = nil
+                        self.error = SourceError.message("NO_RESULTS")
+                    }
+                    clearTintIfNoCarousel()
+                } else {
+                    landedFullHome = true
+                    withAnimation {
+                        self.home = home
+                    }
+                    updateCarousel()
                 }
-                updateCarousel()
 
-                // update stored component types for skeleton loading
+                // update stored component types for skeleton
+                // loading (never from an empty home: it would
+                // erase the stored skeleton shape)
+                if !home.components.isEmpty {
                 let storedComponentsKey = "\(source.key).homeComponents"
                 let storedComponents = UserDefaults.standard.array(forKey: storedComponentsKey)
                 let componentCount = storedComponents.flatMap { $0.count / 2 } ?? 0
@@ -1044,6 +1392,7 @@ extension SourceHomeContentView {
                     }
                     UserDefaults.standard.set(result, forKey: storedComponentsKey)
                 }
+                }
             }
         } catch {
             // cancellation is not an error page: switching to
@@ -1052,9 +1401,22 @@ extension SourceHomeContentView {
             // the cached home) when the fetch honoured it
             if !Task.isCancelled, !(error is CancellationError),
                generation == homeLoadGeneration {
-                self.home = nil
-                withAnimation {
-                    self.error = error
+                if error is FirstPageTimeoutError, self.home != nil {
+                    // a partial home already landed and is on
+                    // screen: a timeout waiting for the full
+                    // home must not wipe it into an error
+                    // page. It stays marked partial, so
+                    // returning home (or pull-to-refresh)
+                    // refetches the full home
+                    LogManager.logger.info(
+                        "[Listing] home timeout, keeping partial home"
+                    )
+                } else {
+                    self.home = nil
+                    withAnimation {
+                        self.error = error
+                    }
+                    clearTintIfNoCarousel()
                 }
             }
         }
@@ -1064,11 +1426,21 @@ extension SourceHomeContentView {
             await source.partialHomePublisher?.removeSink()
         }
         guard generation == homeLoadGeneration else { return }
-        if Task.isCancelled {
-            // whatever partial home is cached is what
-            // returning home will show; don't leave it
-            // marked partial (placeholder shimmer) forever
-            homeFullyLoaded = home != nil
+        guard landedFullHome else {
+            // cancelled, discarded, or failed: whatever
+            // partial home is cached stays marked partial
+            // (it is not the full home), and a cancelled
+            // load leaves loading/hold as they are for the
+            // onAppear initial-load resume / the incoming
+            // page that owns them now
+            homeFullyLoaded = false
+            if !Task.isCancelled, headerListingSelection == 0 {
+                // a real failure lands the error page;
+                // don't leave the skeleton up behind it
+                withAnimation {
+                    loading = false
+                }
+            }
             return
         }
 
@@ -1098,6 +1470,7 @@ extension SourceHomeContentView {
             // invalidate any load-more still in flight from
             // before this (re)load, even of the same listing
             listingLoadGeneration += 1
+            loadMoreFailureCount = 0
         }
         let generation = listingLoadGeneration
         // restored if a load-more fails, so it stays retryable
@@ -1128,6 +1501,36 @@ extension SourceHomeContentView {
                 && currentListing?.id == listing.id
                 && currentListing?.name == listing.name
                 && listingFilters == loadFilters
+        }
+        // a cancelled load-more consumed hasMore/state
+        // before fetching; restore them so paging stays
+        // retryable — but only while this load is still
+        // the current one, or the restore would overwrite
+        // the incoming load's paging state
+        func restoreLoadMorePagingAfterCancellation() {
+            guard !initial, isCurrentLoad() else { return }
+            hasMore = previousHasMore
+            listingLoadState = hasMore ? .notLoading : .allLoaded
+        }
+        // an empty/failing load-more page: retryable a
+        // bounded number of times, then paging stops
+        // instead of the grid's bottom spacer refetching
+        // the same page forever
+        func registerLoadMoreFailure() {
+            loadMoreFailureCount += 1
+            if loadMoreFailureCount >= 3 {
+                hasMore = false
+                listingLoadState = .allLoaded
+                LogManager.logger.info(
+                    "[Listing] load-more stopped after"
+                        + " \(loadMoreFailureCount) empty/failed attempts"
+                        + " listing=\(listing.id)/\(listing.name)"
+                        + " page=\(page)"
+                )
+            } else {
+                hasMore = previousHasMore
+                listingLoadState = hasMore ? .notLoading : .allLoaded
+            }
         }
         LogManager.logger.info(
             "[Listing] load start initial=\(initial) source=\(source.key)"
@@ -1171,6 +1574,7 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = cached
                 }
+                consumeFallbackIfCurrent()
                 startListingCarouselPool(listing: listing, selection: loadFilters)
                 if loadNormalizedFilters.isEmpty {
                     refreshDefaultFirstPageInBackground(
@@ -1204,6 +1608,7 @@ extension SourceHomeContentView {
                     // listing. The selection already flipped when the
                     // switch started; only the layout lands here, in
                     // the same short fade as a regular swap.
+                    consumeFallbackIfCurrent()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         listingHome = home
                         entries = []
@@ -1264,20 +1669,21 @@ extension SourceHomeContentView {
 
             // load new results
             var result = try await resultTask.value
+            // true when the result below is the fallback
+            // snapshot rather than this combination's own
+            // page: it must not be written into this
+            // combination's entries cache or seed/cache
+            // its carousel pool
+            var landedFallback = false
             // an empty first page right after a filter change
             // is usually transient (the source queue was still
             // draining the previous filter's pool pages and
-            // answered with an empty page): retry once before
+            // answered with an empty page): retry before
             // landing an empty grid, which reads as a blank
             // page with no loading and no explanation (glak)
             // an empty page claiming a next page is the
             // same transient answer, not a real first page
             if result.entries.isEmpty, initial || result.hasNextPage {
-                LogManager.logger.info(
-                    "[Listing] empty page, retrying listing=\(listing.id)/\(listing.name)"
-                        + " page=\(page) hasNext=\(result.hasNextPage)"
-                        + " filters=\(Self.describeFilters(loadFilters))"
-                )
                 // short backoff: the empty answer can follow
                 // the pool/detail flood, but a genuinely empty
                 // listing must not sit through 7s of sleeps
@@ -1285,10 +1691,44 @@ extension SourceHomeContentView {
                 // empty page claiming a next page is the same
                 // transient answer; landing it would advance
                 // past a page never shown
-                for delay in [0.5, 1, 2] as [Double] {
+                // with a cache/fallback to land, retrying
+                // only holds the skeleton (and the next tap,
+                // e.g. 重置, behind it) for ~4s over an
+                // answer the source gives deterministically
+                // (韩漫·汉化 今年 search is always empty):
+                // land the fallback now, retry only when
+                // there is nothing to show
+                // a stale/cancelled load must not consume
+                // the fallback: the reload that superseded
+                // it may still need the same snapshot
+                let hasFallback = initial
+                    && !Task.isCancelled
+                    && isCurrentLoad()
+                    && (!(listingEntriesCache[loadCacheKey]?.isEmpty ?? true)
+                        || (fallbackSwitchGeneration == listingSwitchGeneration
+                            && fallbackListingId == listing.id
+                            && fallbackListingName == listing.name
+                            && !fallbackEntries.isEmpty))
+                // log the decision actually taken: with a
+                // cache/fallback to land no retry runs, and
+                // claiming "retrying" here sent debugging
+                // after fetches that never happened
+                LogManager.logger.info(
+                    "[Listing] empty page listing=\(listing.id)/\(listing.name)"
+                        + " page=\(page) hasNext=\(result.hasNextPage)"
+                        + " filters=\(Self.describeFilters(loadFilters))"
+                        + (hasFallback
+                            ? " landing cache/fallback without retry"
+                            : Task.isCancelled || !isCurrentLoad()
+                                ? " stale/cancelled, no retry"
+                                : " retrying up to 3 times")
+                )
+                var retryAttempts = 0
+                for delay in (hasFallback ? [] : [0.5, 1, 2]) as [Double] {
                     if Task.isCancelled || !isCurrentLoad() { break }
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     if Task.isCancelled || !isCurrentLoad() { break }
+                    retryAttempts += 1
                     if let retry = try? await fetchListingPage(
                         listing: listing, page: page, selection: loadFilters,
                         priority: initial
@@ -1321,7 +1761,7 @@ extension SourceHomeContentView {
                 // landing 无结果 over a listing with content
                 if initial, result.entries.isEmpty {
                     LogManager.logger.info(
-                        "[Listing] still empty after retries"
+                        "[Listing] still empty retryAttempts=\(retryAttempts)"
                             + " listing=\(listing.id)/\(listing.name)"
                             + " cache=\(listingEntriesCache[loadCacheKey]?.count ?? 0)"
                             + " fallback=\(fallbackEntries.count)"
@@ -1329,6 +1769,8 @@ extension SourceHomeContentView {
                     )
                 }
                 if initial, result.entries.isEmpty,
+                   !Task.isCancelled, isCurrentLoad(),
+                   fallbackSwitchGeneration == listingSwitchGeneration,
                    fallbackListingId == listing.id,
                    fallbackListingName == listing.name,
                    !fallbackEntries.isEmpty {
@@ -1336,6 +1778,10 @@ extension SourceHomeContentView {
                         entries: fallbackEntries,
                         hasNextPage: false
                     )
+                    landedFallback = true
+                    // one-time: consumed by this landing,
+                    // never restored again by a later load
+                    clearFallbackEntries()
                 }
             }
 
@@ -1346,6 +1792,9 @@ extension SourceHomeContentView {
                         + " current=\(currentListing?.id ?? "none")/\(currentListing?.name ?? "none")"
                         + " currentFilters=\(Self.describeFilters(listingFilters))"
                 )
+                if Task.isCancelled {
+                    restoreLoadMorePagingAfterCancellation()
+                }
                 return
             }
             LogManager.logger.info(
@@ -1360,15 +1809,26 @@ extension SourceHomeContentView {
 
             if !initial, result.entries.isEmpty, result.hasNextPage {
                 // still empty after the retries: keep the
-                // page unadvanced and paging retryable (the
-                // grid's bottom spacer re-triggers, as on a
-                // load-more error) instead of skipping it
-                hasMore = previousHasMore
-                listingLoadState = hasMore ? .notLoading : .allLoaded
+                // page unadvanced instead of skipping it,
+                // and let the grid's bottom spacer retry —
+                // but only up to the failure cap, after
+                // which paging stops rather than refetching
+                // this page forever
+                registerLoadMoreFailure()
                 return
             }
 
-            guard !Task.isCancelled, isCurrentLoad() else { return }
+            guard !Task.isCancelled, isCurrentLoad() else {
+                if Task.isCancelled {
+                    restoreLoadMorePagingAfterCancellation()
+                }
+                return
+            }
+            if !initial {
+                // a load-more that lands clears the
+                // consecutive empty/failed count
+                loadMoreFailureCount = 0
+            }
 
             // paging state only advances once the result is
             // really landing: advancing before the bookmark
@@ -1395,11 +1855,50 @@ extension SourceHomeContentView {
                     listingHome = nil
                     entries = deduped
                 }
-                if !deduped.isEmpty {
-                    listingEntriesCache[loadCacheKey] = deduped
-                    listingEntriesHasMoreCache[loadCacheKey] = hasMore
+                if landedFallback {
+                    // the fallback is the previous
+                    // combination's entries, not this one's:
+                    // writing it into this combination's
+                    // entries cache (or seeding/caching a
+                    // carousel pool from it) would poison
+                    // both for the rest of the session.
+                    // Reveal the grid alone instead of
+                    // holding it for a pool walk seeded
+                    // with entries that are not this
+                    // listing/filter set's first pages
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        listingContentHeldForCarousel = false
+                    }
+                    clearTintIfNoCarousel()
+                } else {
+                    // a real result landing consumes any
+                    // fallback snapshot for this reload
+                    consumeFallbackIfCurrent()
+                    if deduped.isEmpty {
+                        // empty first screen: never seed a
+                        // carousel pool from it. The walk
+                        // would start past page 1 (page has
+                        // already advanced), fetch later
+                        // pages, and cache that as the
+                        // listing's first-100 pool — poisoning
+                        // every later entry with a pool
+                        // missing its first page, drawn over
+                        // a NO_RESULTS grid that shows no
+                        // carousel at all. Reveal the empty
+                        // result alone and clear the tint;
+                        // a pool cached from an earlier,
+                        // non-empty entry is left untouched
+                        cancelListingCarouselWork(clearItems: true)
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            listingContentHeldForCarousel = false
+                        }
+                        clearTintIfNoCarousel()
+                    } else {
+                        listingEntriesCache[loadCacheKey] = deduped
+                        listingEntriesHasMoreCache[loadCacheKey] = hasMore
+                        startListingCarouselPool(listing: listing, selection: loadFilters)
+                    }
                 }
-                startListingCarouselPool(listing: listing, selection: loadFilters)
             } else {
                 // append only what is not already on screen:
                 // pages overlap when new entries push the
@@ -1429,18 +1928,38 @@ extension SourceHomeContentView {
                     }
                     return keys
                 }
+                // a switch/filter change while this ran
+                // makes these keys the old listing's: unioning
+                // them badges same-key entries of the new
+                // listing (keys are only unique per source)
+                guard isCurrentLoad() else { return }
                 bookmarkedItems.formUnion(bookmarkedKeys)
             }
         } catch is CancellationError {
             // dropped from the app-side queue by a switch /
-            // filter change, or the task itself cancelled:
-            // the incoming load owns the page now
+            // filter change, or the task itself cancelled.
+            // A superseded load's incoming replacement owns
+            // the page; a load-more cancelled while still
+            // current (disappear, queue clear) must hand
+            // back the paging state it consumed, or
+            // hasMore=false/.loading blocks paging for good.
+            // Cancellation is not a failure: it does not
+            // count toward the load-more failure cap
+            restoreLoadMorePagingAfterCancellation()
             return
         } catch {
             // a stale load's error is not the current
             // listing's: it must not clear the new listing's
-            // hold or replace it with the error page
-            guard !Task.isCancelled, isCurrentLoad() else { return }
+            // hold or replace it with the error page. A
+            // load-more whose task was cancelled but whose
+            // fetch threw something else still restores
+            // its paging state when it is current
+            guard !Task.isCancelled, isCurrentLoad() else {
+                if Task.isCancelled {
+                    restoreLoadMorePagingAfterCancellation()
+                }
+                return
+            }
 
             loading = false
             if initial {
@@ -1455,6 +1974,7 @@ extension SourceHomeContentView {
                 withAnimation {
                     self.error = error
                 }
+                clearTintIfNoCarousel()
             } else {
                 // load-more failed: keep the entries on screen
                 // (no full-page error) and restore the paging
@@ -1462,9 +1982,10 @@ extension SourceHomeContentView {
                 // false and the state left at .loading above,
                 // which together blocked every retry. The page
                 // never advanced, so the next scroll trigger
-                // refetches the same page
-                hasMore = previousHasMore
-                listingLoadState = hasMore ? .notLoading : .allLoaded
+                // refetches the same page — up to the failure
+                // cap, after which paging stops instead of
+                // the bottom spacer refetching it forever
+                registerLoadMoreFailure()
             }
         }
     }
@@ -1502,13 +2023,26 @@ extension SourceHomeContentView {
 
     /// A page with no carousel carries no tint: clear whatever
     /// the previous listing/home left behind instead of
-    /// keeping its color under a carousel-less page
+    /// keeping its color under a carousel-less page. Judged
+    /// by the carousel actually on screen, not by items
+    /// merely existing: an error page, a NO_RESULTS page,
+    /// and an empty home all replace the carousel in the
+    /// hierarchy while its items still exist, and the old
+    /// check kept the previous cover's tint under them.
+    /// The carousel re-reports its tint on appear, so
+    /// clearing here never strands a returning carousel
     private func clearTintIfNoCarousel() {
         guard showsCarousel else { return }
-        let hasCarousel = source.features.providesHome && listingSelection == 0
-            ? !carouselItems.isEmpty
-            : !listingCarouselItems.isEmpty
-        if !hasCarousel {
+        let hasVisibleCarousel: Bool
+        if error != nil {
+            hasVisibleCarousel = false
+        } else if source.features.providesHome && listingSelection == 0 {
+            hasVisibleCarousel = home != nil && !carouselItems.isEmpty
+        } else {
+            hasVisibleCarousel = (listingHome != nil || !entries.isEmpty)
+                && !listingCarouselItems.isEmpty
+        }
+        if !hasVisibleCarousel {
             onTintChange?(nil, true)
         }
     }
@@ -1759,7 +2293,7 @@ extension SourceHomeContentView {
             else { continue }
             // already in the memory cache the cover view reads:
             // nothing to request
-            if CoverImageMemoryCache.shared.image(for: cover, downsampleWidth: 500) != nil {
+            if CoverImageMemoryCache.shared.image(for: cover, sourceKey: source.key, downsampleWidth: 500) != nil {
                 continue
             }
             let urlRequest: URLRequest
@@ -1772,15 +2306,20 @@ extension SourceHomeContentView {
                 // detail backfill, behind the first page.
                 // Dropped by a switch = skip this cover; the
                 // incoming page builds its own requests
-                guard let built = try? await Self.runQueued(
-                    queue: queue,
-                    priority: BrowseRequestQueue.Priority.cover,
-                    generation: queueGeneration,
-                    label: "carousel cover request",
-                    operation: {
-                        await source.getModifiedImageRequest(url: url, context: nil)
-                    }
-                ) else { continue }
+                let built: URLRequest
+                do {
+                    built = try await Self.runQueued(
+                        queue: queue,
+                        priority: BrowseRequestQueue.Priority.cover,
+                        generation: queueGeneration,
+                        label: "carousel cover request",
+                        operation: {
+                            await source.getModifiedImageRequest(url: url, context: nil)
+                        }
+                    )
+                } catch {
+                    continue
+                }
                 urlRequest = built
             }
             if Task.isCancelled { return }
@@ -1815,9 +2354,10 @@ extension SourceHomeContentView {
                     CoverImageMemoryCache.shared.store(
                         image,
                         for: cover,
+                        sourceKey: source.key,
                         downsampleWidth: 500
                     )
-                    CoverAspectCache.shared.record(url: cover, size: image.size)
+                    CoverAspectCache.shared.record(url: cover, sourceKey: source.key, size: image.size)
                 }
             }
         }
@@ -1921,7 +2461,7 @@ extension SourceHomeContentView {
     /// the locked value checked and disabled instead of a
     /// selection this request would override.
     /// Filter values as one loggable string (id=value pairs)
-    private static func describeFilters(_ filters: [FilterValue]) -> String {
+    static func describeFilters(_ filters: [FilterValue]) -> String {
         if filters.isEmpty { return "[]" }
         return "[" + filters.map { filter in
             switch filter {
@@ -2235,6 +2775,20 @@ extension SourceHomeContentView {
 
         let seed = entries
         let startPage = max(page, 1)
+        if seed.isEmpty, listingHome == nil, startPage > 1 {
+            // an empty first page already landed and page
+            // advanced past it: walking from here would
+            // build (and cache) a first-100 pool missing
+            // page 1. Settle incomplete instead; the empty
+            // result reveals alone, nothing is cached
+            listingCarouselPoolSettled = true
+            withAnimation(.easeInOut(duration: 0.2)) {
+                listingCarouselItems = []
+                listingContentHeldForCarousel = false
+            }
+            clearTintIfNoCarousel()
+            return
+        }
         // with entries fetched, hasMore already knows whether
         // another page exists; an empty grid whose first page
         // already landed (page advanced past 1, no next page)
@@ -2296,6 +2850,16 @@ extension SourceHomeContentView {
         }
         listingCarouselPoolRunning = true
         let poolQueueGeneration = browseQueueGeneration
+        // overall deadline while the grid is held behind
+        // this walk: the per-page bound alone allowed
+        // 121 pages x 30s of skeleton. Past 12s the walk
+        // settles incomplete and the grid reveals alone.
+        // A pull-to-refresh walk (old carousel/grid still
+        // up, nothing held) keeps only the per-page bound,
+        // so a slow-but-progressing refresh is not cut off
+        let poolDeadline = listingContentHeldForCarousel
+            ? Date().addingTimeInterval(12)
+            : nil
         listingCarouselTask = Task {
             defer {
                 if listingCarouselPoolGeneration == generation {
@@ -2344,9 +2908,26 @@ extension SourceHomeContentView {
                 // would hold the page forever — on timeout
                 // the walk settles incomplete and the grid
                 // reveals alone (the stuck call itself may
-                // still land later; its result is discarded)
+                // still land later; its result is discarded).
+                // While held, the page bound is also capped
+                // by the walk's overall 12s deadline
+                var pageTimeout: TimeInterval = 30
+                if let poolDeadline {
+                    let remaining = poolDeadline.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        LogManager.logger.info(
+                            "[Listing] carousel pool deadline exceeded,"
+                                + " revealing grid without carousel"
+                                + " listing=\(listing.id)/\(listing.name)"
+                                + " pool=\(pool.count)"
+                        )
+                        failed = true
+                        break
+                    }
+                    pageTimeout = min(30, remaining)
+                }
                 let pageToFetch = nextPage
-                let pageResult = await Self.withPoolTimeout(seconds: 30) {
+                let pageResult = await Self.withPoolTimeout(seconds: pageTimeout) {
                     try? await fetchListingPage(
                         listing: listing,
                         page: pageToFetch,
@@ -2421,20 +3002,31 @@ extension SourceHomeContentView {
     /// wait for the losing child, and a source call stuck in
     /// its serial queue does not respond to cancellation, so
     /// the timeout would never fire (same shape as
-    /// MangaListViewController.withTimeout)
+    /// MangaListViewController.withTimeout). On timeout the
+    /// operation task is cancelled too: a page still queued
+    /// in the app-side queue is dropped unsubmitted instead
+    /// of later occupying the source ahead of the revealed
+    /// grid's own requests (a call already inside the
+    /// source may still ignore cancellation; its result is
+    /// discarded either way)
     private static func withPoolTimeout<T>(
-        seconds: UInt64,
+        seconds: TimeInterval,
         operation: @escaping () async -> T
     ) async -> T? {
         await withCheckedContinuation { continuation in
             let box = PoolTimeoutResumeOnce(continuation)
-            Task {
+            let operationTask = Task {
                 box.resume(await operation())
             }
-            Task {
-                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            let timeoutTask = Task {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(max(0, seconds) * 1_000_000_000)
+                )
+                guard !Task.isCancelled else { return }
+                operationTask.cancel()
                 box.resume(nil)
             }
+            box.setTimeoutTask(timeoutTask)
         }
     }
 
@@ -2678,6 +3270,12 @@ final class BrowseRequestQueue: @unchecked Sendable {
     private var busy = false
     private var waiters: [Waiter] = []
     private var nextSequence = 0
+    // generation floor set by clearQueued: a request from
+    // an older generation that only reaches the queue
+    // after the clear (its task started before the switch
+    // but enqueued after it) is dropped on arrival instead
+    // of being granted behind the incoming page
+    private var minimumGeneration = 0
 
     func acquire(
         priority: Int,
@@ -2697,7 +3295,7 @@ final class BrowseRequestQueue: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
-                if Task.isCancelled {
+                if Task.isCancelled || generation < minimumGeneration {
                     lock.unlock()
                     continuation.resume(returning: .dropped)
                 } else if !busy, waiters.isEmpty {
@@ -2747,11 +3345,14 @@ final class BrowseRequestQueue: @unchecked Sendable {
     }
 
     /// Drop every queued request from an older generation
-    /// (a switch happened); returns how many were dropped
+    /// (a switch happened) and raise the generation floor
+    /// so older requests arriving later drop on arrival;
+    /// returns how many queued requests were dropped
     func clearQueued(keepingGeneration generation: Int) -> Int {
         lock.lock()
-        let dropped = waiters.filter { $0.generation != generation }
-        waiters.removeAll { $0.generation != generation }
+        minimumGeneration = max(minimumGeneration, generation)
+        let dropped = waiters.filter { $0.generation < minimumGeneration }
+        waiters.removeAll { $0.generation < minimumGeneration }
         lock.unlock()
         for waiter in dropped {
             waiter.continuation.resume(returning: .dropped)
@@ -2781,16 +3382,34 @@ final class BrowseRequestQueue: @unchecked Sendable {
 private final class PoolTimeoutResumeOnce<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T?, Never>?
+    private var timeoutTask: Task<(), Never>?
 
     init(_ continuation: CheckedContinuation<T?, Never>) {
         self.continuation = continuation
+    }
+
+    func setTimeoutTask(_ task: Task<(), Never>) {
+        lock.lock()
+        if continuation == nil {
+            // already resumed before the timeout task was
+            // stored: stop it now instead of letting it
+            // sleep out the full bound
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        timeoutTask = task
+        lock.unlock()
     }
 
     func resume(_ value: T?) {
         lock.lock()
         let continuation = self.continuation
         self.continuation = nil
+        let timeoutTask = self.timeoutTask
+        self.timeoutTask = nil
         lock.unlock()
+        timeoutTask?.cancel()
         continuation?.resume(returning: value)
     }
 }

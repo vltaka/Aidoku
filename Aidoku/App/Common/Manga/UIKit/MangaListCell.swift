@@ -19,6 +19,7 @@ class MangaListCell: UICollectionViewCell {
     // after the cell moved on to another cover can tell it is stale
     // even when the manga identity stayed the same (cover changed)
     private var loadGeneration = 0
+    private var loadingIdentifier: MangaIdentifier?
 
     private var isEditing = false
 
@@ -188,6 +189,7 @@ class MangaListCell: UICollectionViewCell {
         url = nil
         requestedCoverUrl = nil
         identifier = nil
+        loadingIdentifier = nil
         setBadgeVisible(false)
         alpha = 1
         hasTranslateBadge = false
@@ -291,7 +293,9 @@ extension MangaListCell {
             tagScrollView.isHidden = true
         }
 
+        let expectedIdentifier = identifier
         Task {
+            guard self.identifier == expectedIdentifier else { return }
             await loadImage(url: manga.cover.flatMap { URL(string: $0) })
         }
     }
@@ -309,7 +313,9 @@ extension MangaListCell {
         subtitleLabel.text = info.author
         subtitleLabel.isHidden = subtitleLabel.text?.isEmpty ?? true
 
+        let expectedIdentifier = identifier
         Task {
+            guard self.identifier == expectedIdentifier else { return }
             await loadImage(url: info.coverUrl)
         }
     }
@@ -341,11 +347,13 @@ extension MangaListCell {
 
         // the same cover is already loading; a different cover must
         // not be blocked by the previous cover's task
-        if let imageTask, imageTask.state == .running, requestedCoverUrl == url {
+        if let imageTask, imageTask.state == .running, requestedCoverUrl == url,
+           loadingIdentifier == expectedIdentifier {
             return
         }
         loadGeneration += 1
         let generation = loadGeneration
+        loadingIdentifier = expectedIdentifier
         imageTask?.cancel()
         imageTask = nil
         requestedCoverUrl = url

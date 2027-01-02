@@ -379,7 +379,7 @@ struct HistoryView: View {
         ) { index in
             let entry = section.entries[index]
             let manga = viewModel.mangaCache[entry.chapterId.mangaIdentifier]
-            let ratio = CoverAspectCache.shared.aspectRatio(for: manga?.cover) ?? (2.0 / 3.0)
+            let ratio = CoverAspectCache.shared.aspectRatio(for: manga?.cover, sourceKey: entry.chapterId.sourceKey) ?? (2.0 / 3.0)
             ratios[entry.chapterId.mangaIdentifier.mangaKey] = ratio
             return itemWidth / min(max(ratio, 0.2), 5)
                 + WaterfallItemMetrics.textHeight(

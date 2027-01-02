@@ -155,7 +155,9 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
             originalTitle: info.title ?? ""
         )
 
+        let identifier = cell.identifier
         Task {
+            guard cell.identifier == identifier else { return }
             await cell.loadImage(url: info.coverUrl)
         }
 
@@ -185,13 +187,15 @@ class OldMangaCollectionViewController: BaseCollectionViewController {
             ) ?? info.title,
             tags: info.tags ?? [],
             language: CoverLanguageBadge.text(for: cellSource),
-            aspectRatio: CoverAspectCache.shared.aspectRatio(for: info.coverUrl?.absoluteString) ?? (2.0 / 3.0),
+            aspectRatio: CoverAspectCache.shared.aspectRatio(for: info.coverUrl?.absoluteString, sourceKey: info.id.sourceKey) ?? (2.0 / 3.0),
             bookmarked: false,
             sourceName: waterfallCellsShowSourceBadge ? cellSource?.name : nil,
             translation: (info.id.sourceKey, info.id.mangaKey, info.title ?? "")
         )
 
+        let identifier = cell.identifier
         Task {
+            guard cell.identifier == identifier else { return }
             await cell.loadImage(url: info.coverUrl)
         }
 
@@ -588,8 +592,11 @@ extension OldMangaCollectionViewController: MangaWaterfallLayoutDelegate {
         _ layout: MangaWaterfallLayout,
         aspectRatioForItemAt indexPath: IndexPath
     ) -> CGFloat {
-        let coverUrl = dataSource.itemIdentifier(for: indexPath)?.coverUrl?.absoluteString
-        return CoverAspectCache.shared.aspectRatio(for: coverUrl) ?? (2.0 / 3.0)
+        let info = dataSource.itemIdentifier(for: indexPath)
+        return CoverAspectCache.shared.aspectRatio(
+            for: info?.coverUrl?.absoluteString,
+            sourceKey: info?.id.sourceKey
+        ) ?? (2.0 / 3.0)
     }
 
     func waterfallLayout(

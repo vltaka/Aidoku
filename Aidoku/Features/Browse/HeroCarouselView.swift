@@ -495,16 +495,20 @@ struct HeroCarouselView: View {
         func color(at rawIndex: Int) -> UIColor? {
             let idx = ((rawIndex % items.count) + items.count) % items.count
             let cover = items[idx].cover ?? ""
-            if let cached = tintColorCache[cover] {
+            // source in the key, like the image caches:
+            // the same cover url from another source can
+            // be a different image with a different tint
+            let cacheKey = "\(source.key)|\(cover)"
+            if let cached = tintColorCache[cacheKey] {
                 return cached
             }
             guard let color = CoverImageMemoryCache.shared
-                .image(for: cover, downsampleWidth: 500)?.averageColor
+                .image(for: cover, sourceKey: source.key, downsampleWidth: 500)?.averageColor
             else { return nil }
             if tintColorCache.count > 32 {
                 tintColorCache.removeAll()
             }
-            tintColorCache[cover] = color
+            tintColorCache[cacheKey] = color
             return color
         }
         if fraction < 0.01 || items.count == 1 {
@@ -567,7 +571,7 @@ struct HeroCarouselView: View {
             }
             let cover = items[safe: clampedIndex]?.cover ?? ""
             if CoverImageMemoryCache.shared.image(
-                for: cover, downsampleWidth: 500
+                for: cover, sourceKey: source.key, downsampleWidth: 500
             ) != nil {
                 tintRetryKey = nil
                 reportTint(animated: animated)

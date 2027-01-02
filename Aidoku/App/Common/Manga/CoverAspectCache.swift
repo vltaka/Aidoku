@@ -13,7 +13,10 @@ final class CoverAspectCache {
     static let shared = CoverAspectCache()
     static let didUpdateNotification = Notification.Name("CoverAspectCacheDidUpdate")
 
-    private static let defaultsKey = "CoverAspectCache.ratios.v1"
+    // v2: keys carry the source (see key(sourceKey:url:));
+    // v1 url-only entries are orphaned rather than read
+    // back under the wrong source
+    private static let defaultsKey = "CoverAspectCache.ratios.v2"
 
     // record() is called from wherever a cover finished loading,
     // which includes background task groups prefetching carousel
@@ -28,14 +31,24 @@ final class CoverAspectCache {
         ratios = stored.mapValues { CGFloat($0) }
     }
 
-    func aspectRatio(for url: String?) -> CGFloat? {
+    /// Cache identity of one cover: source + url. The same
+    /// cover url served by two sources can be different
+    /// images (different headers, signing, or cover
+    /// processing), so a url-only key let one source's
+    /// cover/ratio poison another's
+    static func key(sourceKey: String?, url: String) -> String {
+        "\(sourceKey ?? "")|\(url)"
+    }
+
+    func aspectRatio(for url: String?, sourceKey: String?) -> CGFloat? {
         guard let url else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return ratios[url]
+        return ratios[Self.key(sourceKey: sourceKey, url: url)]
     }
 
-    func record(url: String, size: CGSize) {
+    func record(url: String, sourceKey: String?, size: CGSize) {
+        let url = Self.key(sourceKey: sourceKey, url: url)
         guard size.width > 0, size.height > 0 else { return }
         let ratio = min(max(size.width / size.height, 0.2), 5)
 
@@ -97,16 +110,18 @@ final class CoverImageMemoryCache {
 
     private init() {}
 
-    private func key(for url: String, downsampleWidth: CGFloat?) -> NSString {
-        "\(url)|\(downsampleWidth ?? 0)" as NSString
+    private func key(for url: String, sourceKey: String?, downsampleWidth: CGFloat?) -> NSString {
+        // source included, like CoverAspectCache: the same
+        // url from another source may be a different image
+        "\(sourceKey ?? "")|\(url)|\(downsampleWidth ?? 0)" as NSString
     }
 
     private static func cost(of image: UIImage) -> Int {
         Int(image.size.width * image.size.height * image.scale * image.scale * 4)
     }
 
-    func image(for url: String, downsampleWidth: CGFloat?) -> UIImage? {
-        let key = key(for: url, downsampleWidth: downsampleWidth)
+    func image(for url: String, sourceKey: String?, downsampleWidth: CGFloat?) -> UIImage? {
+        let key = key(for: url, sourceKey: sourceKey, downsampleWidth: downsampleWidth)
         lock.lock()
         defer { lock.unlock() }
         guard let image = images[key] else {
@@ -117,8 +132,8 @@ final class CoverImageMemoryCache {
         return image
     }
 
-    func store(_ image: UIImage, for url: String, downsampleWidth: CGFloat?) {
-        let key = key(for: url, downsampleWidth: downsampleWidth)
+    func store(_ image: UIImage, for url: String, sourceKey: String?, downsampleWidth: CGFloat?) {
+        let key = key(for: url, sourceKey: sourceKey, downsampleWidth: downsampleWidth)
         let cost = Self.cost(of: image)
         lock.lock()
         defer { lock.unlock() }

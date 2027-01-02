@@ -12,7 +12,11 @@ import Nuke
 struct CoverInterceptorProcessor: ImageProcessing {
     let source: AidokuRunner.Source
 
-    let identifier: String = "coverProcessor"
+    // source in the identifier: Nuke keys its image cache
+    // by processor identifier, and a constant one let a
+    // cover processed by one source be served for the
+    // same url from another source
+    var identifier: String { "coverProcessor:\(source.key)" }
 
     func process(_ image: PlatformImage) -> PlatformImage? {
         nil
@@ -67,11 +71,16 @@ struct CoverInterceptorProcessor: ImageProcessing {
             image: imageDescriptor
         )
 
-        let result = try await source.processCoverImage(response: response)
-
-        try await source.remove(value: imageDescriptor)
-
-        return result
+        do {
+            let result = try await source.processCoverImage(response: response)
+            try await source.remove(value: imageDescriptor)
+            return result
+        } catch {
+            // the stored descriptor must not leak in the
+            // source when processing throws
+            try? await source.remove(value: imageDescriptor)
+            throw error
+        }
     }
 
     func processWithoutImage(request: ImageRequest) throws -> ImageContainer {
