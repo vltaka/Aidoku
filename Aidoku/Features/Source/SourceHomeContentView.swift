@@ -710,17 +710,15 @@ extension SourceHomeContentView {
             fallbackListingId = listing.id
             fallbackListingName = listing.name
         }
-        // capture the outgoing work before cancelling: the
-        // reload below waits for it to drain out of the
-        // source's serial queue before fetching, instead
-        // of queueing its first page behind the previous
-        // filter's pool pages and detail backfill — that
-        // flood is what the source answered with an empty
-        // page (韩漫 本月 -> 最新/重置必现无结果)
-        let outgoingTasks = [
-            loadListingTask, listingCarouselTask,
-            listingCarouselDetailTask, carouselDetailTask
-        ].compactMap { $0 }
+        // cancel the outgoing work, but never wait for it
+        // to drain: a detail backfill stuck in the source's
+        // serial queue does not answer cancellation, and
+        // awaiting it held 重置 on the skeleton with no
+        // load ever starting (韩漫·合集 本月 -> 重置慢，
+        // log shows no load start after the tap). The new
+        // fetch queues behind at most the requests already
+        // submitted; a transient empty answer is covered
+        // by the empty-page retries and fallback below
         loadListingTask?.cancel()
         // same as a listing switch: the unfiltered
         // pool/backfill must not land under the
@@ -740,13 +738,10 @@ extension SourceHomeContentView {
             loading = true
             listingContentHeldForCarousel = showsCarousel
             clearTintIfNoCarousel()
-            // drain the cancelled outgoing work first (see
-            // outgoingTasks above); a newer reload cancels
-            // this task, and the generation check after the
-            // drain keeps a superseded reload from fetching
-            for task in outgoingTasks {
-                await task.value
-            }
+            LogManager.logger.info(
+                "[Listing] filter reload fetch filters="
+                    + Self.describeFilters(listingFilters)
+            )
             guard listingSwitchGeneration == switchGeneration,
                   !Task.isCancelled
             else { return }
