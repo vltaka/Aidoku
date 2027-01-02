@@ -73,7 +73,8 @@ struct SourceHomeContentView: View {
     // never with a provisional draw that later gets replaced
     // in front of the user (glak). Speed comes from reusing
     // the entries already on screen as the walk's seed,
-    // fetching the missing pages in parallel batches, and
+    // fetching the missing pages one at a time through
+    // the app-side queue (a switch drops the rest), and
     // caching the completed pool for the session, so
     // re-entering a listing draws instantly
     @State private var listingCarouselItems: [AidokuRunner.Manga] = []
@@ -154,6 +155,17 @@ struct SourceHomeContentView: View {
 
     @State private var loadTask: Task<(), Never>?
     @State private var loadListingTask: Task<(), Never>?
+    // app-side request queue for this browse page (glak
+    // 提速方案): one request at a time goes into the
+    // source, the rest wait here where a switch can drop
+    // them instead of leaving them queued inside the
+    // source ahead of the incoming page. Priorities:
+    // first page > cover > carousel pool > detail
+    // backfill. The generation bumps on every switch /
+    // filter change / reload; queued requests from an
+    // older generation are dropped, never submitted
+    @State private var browseQueue = BrowseRequestQueue()
+    @State private var browseQueueGeneration = 0
     // bumped by every initial listing load: a load-more that
     // started before a reload/refresh of the same listing
     // (same listing, same filters, so the identity checks
@@ -283,6 +295,7 @@ struct SourceHomeContentView: View {
                 // a separate variable is used in order to perform the rest of the changes along with listingSelection
                 // immediately rather than having a slight delay
                 .onChange(of: headerListingSelection) { value in
+                    clearBrowseQueue(reason: "listing switch")
                     listingSwitchInFlight = true
                     listingSwitchGeneration += 1
                     let switchGeneration = listingSwitchGeneration
@@ -695,11 +708,169 @@ struct SourceHomeContentView: View {
 }
 
 extension SourceHomeContentView {
+    // MARK: App-side request queue (glak 提速方案)
+
+    /// Switch / filter change / reload: everything the
+    /// outgoing page still has queued in the app is
+    /// dropped unsubmitted, so the incoming first page
+    /// waits behind at most the one request already
+    /// running inside the source — never behind the
+    /// previous page's pool walk and detail backfill
+    private func clearBrowseQueue(reason: String) {
+        browseQueueGeneration += 1
+        let dropped = browseQueue.clearQueued(
+            keepingGeneration: browseQueueGeneration
+        )
+        LogManager.logger.info(
+            "[Listing] queue clear reason=\(reason)"
+                + " generation=\(browseQueueGeneration) dropped=\(dropped)"
+        )
+    }
+
+    private func runQueued<T>(
+        priority: Int,
+        generation: Int,
+        label: String,
+        operation: @escaping () async throws -> T
+    ) async throws -> T {
+        try await Self.runQueued(
+            queue: browseQueue,
+            priority: priority,
+            generation: generation,
+            label: label,
+            operation: operation
+        )
+    }
+
+    /// Run one source request through the app-side queue.
+    /// Throws CancellationError when the request is
+    /// dropped while queued (switch / filter change /
+    /// task cancellation) — it was never submitted to the
+    /// source. A first-page request that waits over 8s
+    /// (a stuck in-flight request ahead of it) bypasses
+    /// the gate and submits anyway, as it would have
+    /// before the queue existed, rather than holding the
+    /// page forever
+    private static func runQueued<T>(
+        queue: BrowseRequestQueue,
+        priority: Int,
+        generation: Int,
+        label: String,
+        operation: @escaping () async throws -> T
+    ) async throws -> T {
+        let enqueuedAt = Date()
+        let timeout: UInt64? = priority <= BrowseRequestQueue.Priority.page
+            ? 8 : nil
+        let result = await queue.acquire(
+            priority: priority,
+            generation: generation,
+            label: label,
+            timeoutSeconds: timeout
+        )
+        let waitedMs = Int(Date().timeIntervalSince(enqueuedAt) * 1000)
+        switch result {
+            case .dropped:
+                LogManager.logger.info(
+                    "[Listing] queue dropped label=\(label)"
+                        + " priority=\(priority) waitedMs=\(waitedMs)"
+                )
+                throw CancellationError()
+            case .bypassed:
+                LogManager.logger.info(
+                    "[Listing] queue bypass label=\(label)"
+                        + " priority=\(priority) waitedMs=\(waitedMs)"
+                )
+                return try await operation()
+            case .granted:
+                if waitedMs >= 50
+                    || priority == BrowseRequestQueue.Priority.firstPage {
+                    LogManager.logger.info(
+                        "[Listing] queue wait label=\(label)"
+                            + " priority=\(priority) waitedMs=\(waitedMs)"
+                    )
+                }
+                defer { queue.release() }
+                if Task.isCancelled { throw CancellationError() }
+                return try await operation()
+        }
+    }
+
+    /// Reset / return to the default listing restored the
+    /// cached first page instantly; refresh it in the
+    /// background at the queue's lowest priority (never
+    /// ahead of the pool walk that reveals the page) and
+    /// land it silently.
+    /// Only lands while the page still shows exactly that
+    /// cached first page (no load-more appended, no
+    /// switch since): anything else keeps what is on
+    /// screen. An empty or failed refresh keeps the cache
+    private func refreshDefaultFirstPageInBackground(
+        listing: AidokuRunner.Listing,
+        selection: [FilterValue],
+        cacheKey: String,
+        cachedCount: Int,
+        queueGeneration: Int
+    ) {
+        Task {
+            let result = try? await fetchListingPage(
+                listing: listing, page: 1, selection: selection,
+                priority: BrowseRequestQueue.Priority.detail,
+                queueGeneration: queueGeneration
+            )
+            guard queueGeneration == browseQueueGeneration,
+                  currentListing?.id == listing.id,
+                  currentListing?.name == listing.name,
+                  normalizedListingFilters(
+                      for: listing, selection: listingFilters
+                  ).isEmpty
+            else {
+                LogManager.logger.info(
+                    "[Listing] background refresh discarded"
+                        + " listing=\(listing.id)/\(listing.name)"
+                )
+                return
+            }
+            guard let result, !result.entries.isEmpty else {
+                LogManager.logger.info(
+                    "[Listing] background refresh empty/failed, cache kept"
+                        + " listing=\(listing.id)/\(listing.name)"
+                )
+                return
+            }
+            guard page == 2, entries.count == cachedCount else {
+                LogManager.logger.info(
+                    "[Listing] background refresh skipped (paged on)"
+                        + " listing=\(listing.id)/\(listing.name)"
+                        + " page=\(page) entries=\(entries.count)"
+                )
+                return
+            }
+            var seen: Set<String> = []
+            let deduped = result.entries.filter {
+                seen.insert($0.key).inserted
+            }
+            listingEntriesCache[cacheKey] = deduped
+            listingEntriesHasMoreCache[cacheKey] = result.hasNextPage
+            hasMore = result.hasNextPage
+            listingLoadState = hasMore ? .notLoading : .allLoaded
+            if deduped.map({ $0.key }) != entries.map({ $0.key }) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    entries = deduped
+                }
+            }
+            LogManager.logger.info(
+                "[Listing] background refresh landed entries=\(deduped.count)"
+                    + " listing=\(listing.id)/\(listing.name)"
+            )
+        }
+    }
+
     /// Reload the showing listing in place after its
     /// filters (or their definition) changed: skeleton,
     /// held for the carousel pool, exactly like a switch
     /// to the same listing
     func reloadCurrentListingForFilters() {
+        clearBrowseQueue(reason: "filter change")
         listingSwitchInFlight = true
         listingSwitchGeneration += 1
         let switchGeneration = listingSwitchGeneration
@@ -758,6 +929,7 @@ extension SourceHomeContentView {
         } else {
             loadListingTask?.cancel()
         }
+        clearBrowseQueue(reason: initial ? "initial load" : "reload")
         if !initial {
             // a reload refetches the pool / redraws the home
             // carousel below; the previous walk/backfill must
@@ -776,7 +948,12 @@ extension SourceHomeContentView {
         // they're loaded in ListingsHeaderView initially
         if !initial {
             // don't fail the entire home screen if listings fail to load
-            if let newListings = try? await source.getListings() {
+            let queueGeneration = browseQueueGeneration
+            if let newListings = try? await runQueued(
+                priority: BrowseRequestQueue.Priority.firstPage,
+                generation: queueGeneration,
+                label: "listings"
+            ) { try await source.getListings() } {
                 // browse-home synthesizes a listing for the
                 // local-files source (it has none of its own);
                 // a reload after importing must not wipe it back
@@ -834,7 +1011,12 @@ extension SourceHomeContentView {
             }
         }
         do {
-            let home = try await source.getHome()
+            let queueGeneration = browseQueueGeneration
+            let home = try await runQueued(
+                priority: BrowseRequestQueue.Priority.firstPage,
+                generation: queueGeneration,
+                label: "home"
+            ) { try await source.getHome() }
             // a cancelled or superseded load landing late
             // (the source queue does not always honour
             // cancellation) must not overwrite the current
@@ -868,7 +1050,8 @@ extension SourceHomeContentView {
             // a listing mid-home-load used to land a
             // CancellationError over the listing (and wipe
             // the cached home) when the fetch honoured it
-            if !Task.isCancelled, generation == homeLoadGeneration {
+            if !Task.isCancelled, !(error is CancellationError),
+               generation == homeLoadGeneration {
                 self.home = nil
                 withAnimation {
                     self.error = error
@@ -952,8 +1135,54 @@ extension SourceHomeContentView {
                 + " filters=\(Self.describeFilters(loadFilters))"
                 + " entriesOnScreen=\(entries.count)"
         )
+        let loadQueueGeneration = browseQueueGeneration
+        let loadNormalizedFilters = normalizedListingFilters(
+            for: listing, selection: loadFilters
+        )
+        let loadCacheKey = listingCacheKey(
+            listing: listing, filters: loadNormalizedFilters
+        )
         do {
             listingLoadState = .loading
+
+            // a listing/filter set already fetched this
+            // session restores from cache with no source
+            // request at all — the default (unfiltered)
+            // combination included (glak 提速方案: 重置先出
+            // 缓存, 后台再刷新第一页; it used to refetch
+            // behind the previous filter's pool/backfill
+            // queue, which is why reset was slower than
+            // entering the listing fresh). Pull-to-refresh
+            // drops the cache entry first, so it still
+            // refetches in the foreground. Checked before
+            // getListingHome: that call alone queued ahead
+            // of the restore and delayed it for nothing
+            if initial, !Task.isCancelled, isCurrentLoad(),
+               let cached = listingEntriesCache[loadCacheKey],
+               !cached.isEmpty {
+                LogManager.logger.info(
+                    "[Listing] cache restore entries=\(cached.count) key=\(loadCacheKey)"
+                )
+                hasMore = listingEntriesHasMoreCache[loadCacheKey] ?? false
+                listingLoadState = hasMore ? .notLoading : .allLoaded
+                page = 2
+                loading = false
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    listingHome = nil
+                    entries = cached
+                }
+                startListingCarouselPool(listing: listing, selection: loadFilters)
+                if loadNormalizedFilters.isEmpty {
+                    refreshDefaultFirstPageInBackground(
+                        listing: listing,
+                        selection: loadFilters,
+                        cacheKey: loadCacheKey,
+                        cachedCount: cached.count,
+                        queueGeneration: loadQueueGeneration
+                    )
+                }
+                return
+            }
 
             // Try to get Home-like layout first. With listing
             // filters applied there is no Home-like layout to
@@ -964,7 +1193,11 @@ extension SourceHomeContentView {
                 // landing it shows a blank page with no
                 // retry, so fall through to the plain
                 // listing (cache, then fetch with retries)
-                if let home = try await source.getListingHome(listing: listing),
+                if let home = try await runQueued(
+                    priority: BrowseRequestQueue.Priority.firstPage,
+                    generation: loadQueueGeneration,
+                    label: "listing home"
+                ) { try await source.getListingHome(listing: listing) },
                    !home.components.isEmpty {
                     guard !Task.isCancelled, isCurrentLoad() else { return }
                     // Source provides custom Home-like layout for this
@@ -1007,51 +1240,24 @@ extension SourceHomeContentView {
 
             // the getListingHome await above can outlive a
             // switch/filter change (cancellation is not
-            // always honoured): a stale load must not restore
-            // cache, fetch, or start a pool for a combination
-            // that is no longer showing
+            // always honoured): a stale load must not fetch
+            // or start a pool for a combination that is no
+            // longer showing
             guard !Task.isCancelled, isCurrentLoad() else { return }
-            // cache identity of THIS load's combination,
-            // from its captured listing/selection
-            let loadCacheKey = listingCacheKey(
-                listing: listing,
-                filters: normalizedListingFilters(for: listing, selection: loadFilters)
-            )
-
-            // a filtered listing set already fetched this
-            // session restores from cache with no source
-            // request at all (see listingEntriesCache);
-            // pull-to-refresh drops the cache entry first,
-            // so it still refetches. The default (unfiltered)
-            // listing never restores: tapping 最新/reset
-            // clears the filters and fetches the plain
-            // listing again (glak), so a stale or empty
-            // default can always be re-asked
-            if initial,
-               !normalizedListingFilters(for: listing, selection: loadFilters).isEmpty,
-               let cached = listingEntriesCache[loadCacheKey],
-               !cached.isEmpty {
-                LogManager.logger.info(
-                    "[Listing] cache restore entries=\(cached.count) key=\(loadCacheKey)"
-                )
-                hasMore = listingEntriesHasMoreCache[loadCacheKey] ?? false
-                listingLoadState = hasMore ? .notLoading : .allLoaded
-                page = 2
-                loading = false
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    listingHome = nil
-                    entries = cached
-                }
-                startListingCarouselPool(listing: listing, selection: loadFilters)
-                return
-            }
 
             // start loading listing items. While this is in flight the
             // screen holds either the incoming listing's skeleton (on
             // a switch) or the current content (on a reload); the
             // results land in one step below.
+            let fetchPage = page
             let resultTask = Task {
-                try await fetchListingPage(listing: listing, page: page, selection: loadFilters)
+                try await fetchListingPage(
+                    listing: listing, page: fetchPage, selection: loadFilters,
+                    priority: initial
+                        ? BrowseRequestQueue.Priority.firstPage
+                        : BrowseRequestQueue.Priority.page,
+                    queueGeneration: loadQueueGeneration
+                )
             }
 
             hasMore = false
@@ -1083,7 +1289,13 @@ extension SourceHomeContentView {
                     if Task.isCancelled || !isCurrentLoad() { break }
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     if Task.isCancelled || !isCurrentLoad() { break }
-                    if let retry = try? await fetchListingPage(listing: listing, page: page, selection: loadFilters),
+                    if let retry = try? await fetchListingPage(
+                        listing: listing, page: page, selection: loadFilters,
+                        priority: initial
+                            ? BrowseRequestQueue.Priority.firstPage
+                            : BrowseRequestQueue.Priority.page,
+                        queueGeneration: loadQueueGeneration
+                    ),
                        !retry.entries.isEmpty {
                         result = retry
                         break
@@ -1219,6 +1431,11 @@ extension SourceHomeContentView {
                 }
                 bookmarkedItems.formUnion(bookmarkedKeys)
             }
+        } catch is CancellationError {
+            // dropped from the app-side queue by a switch /
+            // filter change, or the task itself cancelled:
+            // the incoming load owns the page now
+            return
         } catch {
             // a stale load's error is not the current
             // listing's: it must not clear the new listing's
@@ -1437,6 +1654,7 @@ extension SourceHomeContentView {
         carouselDetailTask?.cancel()
         carouselDetailGeneration += 1
         let generation = carouselDetailGeneration
+        let queueGeneration = browseQueueGeneration
         carouselDetailInFlightKeys = Set(items.map { $0.key })
         carouselDetailInFlightFingerprint = fingerprint
         let source = source
@@ -1460,14 +1678,29 @@ extension SourceHomeContentView {
             // means the cover views find the request and image
             // already cached instead of relying on their own
             // onAppear to start the load.
-            await Self.prefetchCarouselCovers(source: source, items: items)
+            await Self.prefetchCarouselCovers(
+                source: source, items: items,
+                queue: browseQueue, queueGeneration: queueGeneration
+            )
+            // details last (glak 提速方案): give the grid /
+            // carousel covers a window to build their
+            // requests first, then fetch at the queue's
+            // lowest priority, one at a time; a switch
+            // drops whatever is still queued unsubmitted
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             for item in items {
                 if Task.isCancelled { return }
-                let fetched = try? await source.getMangaUpdate(
-                    manga: item,
-                    needsDetails: true,
-                    needsChapters: false
-                )
+                let fetched = try? await runQueued(
+                    priority: BrowseRequestQueue.Priority.detail,
+                    generation: queueGeneration,
+                    label: "carousel detail"
+                ) {
+                    try await source.getMangaUpdate(
+                        manga: item,
+                        needsDetails: true,
+                        needsChapters: false
+                    )
+                }
                 if Task.isCancelled { return }
                 guard carouselDetailGeneration == generation,
                       carouselFingerprint == fingerprint,
@@ -1514,7 +1747,9 @@ extension SourceHomeContentView {
     /// still handle a definitively bad cover.
     private static func prefetchCarouselCovers(
         source: AidokuRunner.Source,
-        items: [AidokuRunner.Manga]
+        items: [AidokuRunner.Manga],
+        queue: BrowseRequestQueue,
+        queueGeneration: Int
     ) async {
         var pending: [(cover: String, request: ImageRequest)] = []
         for item in items {
@@ -1533,7 +1768,19 @@ extension SourceHomeContentView {
             } else if url.isFileURL {
                 urlRequest = URLRequest(url: url)
             } else {
-                urlRequest = await source.getModifiedImageRequest(url: url, context: nil)
+                // cover priority: ahead of pool pages and
+                // detail backfill, behind the first page.
+                // Dropped by a switch = skip this cover; the
+                // incoming page builds its own requests
+                guard let built = try? await Self.runQueued(
+                    queue: queue,
+                    priority: BrowseRequestQueue.Priority.cover,
+                    generation: queueGeneration,
+                    label: "carousel cover request"
+                ) {
+                    await source.getModifiedImageRequest(url: url, context: nil)
+                } else { continue }
+                urlRequest = built
             }
             if Task.isCancelled { return }
             // hand the built request to the cover views through
@@ -1693,7 +1940,9 @@ extension SourceHomeContentView {
     private func fetchListingPage(
         listing: AidokuRunner.Listing,
         page: Int,
-        selection: [FilterValue]
+        selection: [FilterValue],
+        priority: Int,
+        queueGeneration: Int
     ) async throws -> AidokuRunner.MangaPageResult {
         // ranking listings never carry filters, even a
         // selection kept from another listing; a selection
@@ -1714,7 +1963,11 @@ extension SourceHomeContentView {
         else {
             LogManager.logger.info("[Listing] request plain \(requestDescription)")
             do {
-                let result = try await source.getMangaList(listing: listing, page: page)
+                let result = try await runQueued(
+                    priority: priority,
+                    generation: queueGeneration,
+                    label: "listing page \(page)"
+                ) { try await source.getMangaList(listing: listing, page: page) }
                 LogManager.logger.info(
                     "[Listing] result plain entries=\(result.entries.count)"
                         + " hasNext=\(result.hasNextPage) \(requestDescription)"
@@ -1749,11 +2002,17 @@ extension SourceHomeContentView {
                 + " \(requestDescription)"
         )
         do {
-            let result = try await source.getSearchMangaList(
-                query: nil,
-                page: page,
-                filters: filters
-            )
+            let result = try await runQueued(
+                priority: priority,
+                generation: queueGeneration,
+                label: "listing search page \(page)"
+            ) {
+                try await source.getSearchMangaList(
+                    query: nil,
+                    page: page,
+                    filters: filters
+                )
+            }
             LogManager.logger.info(
                 "[Listing] result search entries=\(result.entries.count)"
                     + " hasNext=\(result.hasNextPage) \(requestDescription)"
@@ -1910,10 +2169,10 @@ extension SourceHomeContentView {
     /// — same as the home carousel, no provisional draw that
     /// gets replaced once the pool completes (glak). Seeded
     /// with the entries already on screen so only the
-    /// missing pages are requested, fetched in parallel
-    /// batches sized from the seed's usable entries per page
-    /// (a source that serializes its calls just queues the
-    /// batch; one that doesn't overlaps the page fetches).
+    /// missing pages are requested, one page at a time
+    /// through the app-side queue at pool priority, so a
+    /// switch drops the unsubmitted pages instead of
+    /// leaving them queued inside the source.
     /// A pool fetched earlier this session draws immediately.
     /// A listing/filter switch cancels the fetch, and
     /// results only land if the key is still current.
@@ -2035,6 +2294,7 @@ extension SourceHomeContentView {
             return
         }
         listingCarouselPoolRunning = true
+        let poolQueueGeneration = browseQueueGeneration
         listingCarouselTask = Task {
             defer {
                 if listingCarouselPoolGeneration == generation {
@@ -2058,99 +2318,64 @@ extension SourceHomeContentView {
             // 200-entry bound at the seed settle above
             var examined = seed.count
             var examinedCapped = false
-            // usable entries per fetched page, from the seed
-            // (startPage - 1 pages are already on screen);
-            // unknown with no seed, so the first batch is a
-            // single page and sizes the rest. The walk stops
-            // at 100, at the listing's end, or after a sane
-            // number of pages (small-page listings, e.g.
-            // 3-per-page rankings, need ~34 pages for 100)
-            var usablePerPage = startPage > 1
-                ? Double(seedPool.count) / Double(startPage - 1)
-                : 0
+            // the walk stops at 100, at the listing's end,
+            // or after a sane number of pages (small-page
+            // listings, e.g. 3-per-page rankings, need ~34
+            // pages for 100)
+            // one page at a time (glak 提速方案): a batch
+            // submitted together sat inside the source's
+            // queue where a switch could not recall it;
+            // page by page through the app-side queue, each
+            // page checks it is still the current listing
+            // before it is even submitted, and a switch
+            // drops the rest unsubmitted
             while !exhausted, !failed, !examinedCapped,
                   pool.count < 100,
                   nextPage <= startPage + 120 {
                 if Task.isCancelled { return }
-                let pagesNeeded = usablePerPage > 0
-                    ? Int(ceil(Double(100 - pool.count) / usablePerPage))
-                    : 1
-                let batchCount = min(
-                    max(pagesNeeded, 1), 2,
-                    startPage + 121 - nextPage
-                )
-                let batchPages = Array(nextPage..<(nextPage + batchCount))
-                // fetch the batch in parallel; results are
-                // applied in page order below, and anything
-                // past a terminal page (error, empty page, or
-                // hasNextPage == false) is discarded, exactly
-                // as the old one-page-at-a-time walk stopped
-                // there. The batch wait is bounded: a source
-                // call stuck in its serial queue never answers
+                guard listingCarouselKey == key,
+                      listingCarouselPoolGeneration == generation
+                else { return }
+                // the page wait is bounded: a source call
+                // stuck in its serial queue never answers
                 // and does not respond to cancellation, and
                 // with the grid held behind this walk that
-                // would hold the page forever — on timeout the
-                // walk settles incomplete and the grid reveals
-                // alone (the stuck calls themselves may still
-                // land later; their results are discarded)
-                let batchResults = await Self.withPoolTimeout(seconds: 30) {
-                    await withTaskGroup(
-                        of: (Int, AidokuRunner.MangaPageResult?).self
-                    ) { group in
-                        for batchPage in batchPages {
-                            group.addTask {
-                                let result = try? await fetchListingPage(
-                                    listing: listing,
-                                    page: batchPage,
-                                    selection: selection
-                                )
-                                return (batchPage, result)
-                            }
-                        }
-                        var collected: [(Int, AidokuRunner.MangaPageResult?)] = []
-                        for await item in group {
-                            collected.append(item)
-                        }
-                        return collected.sorted { $0.0 < $1.0 }
-                    }
+                // would hold the page forever — on timeout
+                // the walk settles incomplete and the grid
+                // reveals alone (the stuck call itself may
+                // still land later; its result is discarded)
+                let pageToFetch = nextPage
+                let pageResult = await Self.withPoolTimeout(seconds: 30) {
+                    try? await fetchListingPage(
+                        listing: listing,
+                        page: pageToFetch,
+                        selection: selection,
+                        priority: BrowseRequestQueue.Priority.pool,
+                        queueGeneration: poolQueueGeneration
+                    )
                 }
                 if Task.isCancelled { return }
-                guard let results = batchResults else {
+                guard let result = pageResult ?? nil else {
+                    // timeout, page error, or dropped from
+                    // the queue by a switch: the walk ends
+                    // incomplete, like the old walk breaking
                     failed = true
                     break
                 }
-                var fetchedUsable = 0
-                var fetchedPages = 0
-                for (_, result) in results {
-                    guard let result else {
-                        // a page error ends the walk incomplete,
-                        // like the sequential walk breaking here
-                        failed = true
-                        break
-                    }
-                    fetchedPages += 1
-                    examined += result.entries.count
-                    for manga in result.entries where Self.hasUsableCover(manga) {
-                        if seen.insert(manga.key).inserted {
-                            pool.append(manga)
-                            fetchedUsable += 1
-                        }
-                    }
-                    if !result.hasNextPage {
-                        exhausted = true
-                        break
-                    }
-                    if result.entries.isEmpty {
-                        // empty page claiming a next page: the
-                        // walk cannot progress past it and the
-                        // pool stays incomplete
-                        failed = true
-                        break
+                examined += result.entries.count
+                for manga in result.entries where Self.hasUsableCover(manga) {
+                    if seen.insert(manga.key).inserted {
+                        pool.append(manga)
                     }
                 }
-                nextPage += batchCount
-                if fetchedPages > 0, fetchedUsable > 0 {
-                    usablePerPage = Double(fetchedUsable) / Double(fetchedPages)
+                nextPage += 1
+                if !result.hasNextPage {
+                    exhausted = true
+                } else if result.entries.isEmpty {
+                    // empty page claiming a next page: the
+                    // walk cannot progress past it and the
+                    // pool stays incomplete
+                    failed = true
                 }
                 if examined >= 200 {
                     examinedCapped = true
@@ -2275,6 +2500,7 @@ extension SourceHomeContentView {
         listingCarouselDetailTask?.cancel()
         listingCarouselDetailGeneration += 1
         let generation = listingCarouselDetailGeneration
+        let queueGeneration = browseQueueGeneration
         listingCarouselDetailInFlightKeys = Set(items.map { $0.key })
         listingCarouselDetailInFlightKey = key
         let source = source
@@ -2285,14 +2511,25 @@ extension SourceHomeContentView {
                     listingCarouselDetailInFlightKey = nil
                 }
             }
-            await Self.prefetchCarouselCovers(source: source, items: items)
+            await Self.prefetchCarouselCovers(
+                source: source, items: items,
+                queue: browseQueue, queueGeneration: queueGeneration
+            )
+            // details last, same as the home backfill above
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             for item in items {
                 if Task.isCancelled { return }
-                let fetched = try? await source.getMangaUpdate(
-                    manga: item,
-                    needsDetails: true,
-                    needsChapters: false
-                )
+                let fetched = try? await runQueued(
+                    priority: BrowseRequestQueue.Priority.detail,
+                    generation: queueGeneration,
+                    label: "listing carousel detail"
+                ) {
+                    try await source.getMangaUpdate(
+                        manga: item,
+                        needsDetails: true,
+                        needsChapters: false
+                    )
+                }
                 if Task.isCancelled { return }
                 guard listingCarouselDetailGeneration == generation,
                       listingCarouselKey == key,
@@ -2402,7 +2639,143 @@ extension SourceHomeContentView {
     }
 }
 
-/// Resumes a pool-batch timeout continuation exactly once,
+
+/// App-side priority queue for one browse page's source
+/// requests (glak 提速方案): at most one request is
+/// submitted into the source at a time; the rest wait
+/// here, where a listing/filter switch drops them
+/// unsubmitted instead of leaving them queued inside the
+/// source ahead of the incoming page. Priority order:
+/// first page > load-more page > cover request >
+/// carousel pool page > detail backfill; FIFO within a
+/// priority. Thread-safe; continuations resume outside
+/// the lock
+final class BrowseRequestQueue: @unchecked Sendable {
+    enum Priority {
+        static let firstPage = 0
+        static let page = 1
+        static let cover = 2
+        static let pool = 3
+        static let detail = 4
+    }
+
+    enum AcquireResult {
+        case granted
+        case bypassed
+        case dropped
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let priority: Int
+        let generation: Int
+        let sequence: Int
+        let continuation: CheckedContinuation<AcquireResult, Never>
+    }
+
+    private let lock = NSLock()
+    private var busy = false
+    private var waiters: [Waiter] = []
+    private var nextSequence = 0
+
+    func acquire(
+        priority: Int,
+        generation: Int,
+        label: String,
+        timeoutSeconds: UInt64?
+    ) async -> AcquireResult {
+        let id = UUID()
+        if let timeoutSeconds {
+            Task { [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: timeoutSeconds * 1_000_000_000
+                )
+                self?.expireWaiter(id: id)
+            }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: .dropped)
+                } else if !busy, waiters.isEmpty {
+                    busy = true
+                    lock.unlock()
+                    continuation.resume(returning: .granted)
+                } else {
+                    waiters.append(Waiter(
+                        id: id,
+                        priority: priority,
+                        generation: generation,
+                        sequence: nextSequence,
+                        continuation: continuation
+                    ))
+                    nextSequence += 1
+                    lock.unlock()
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.removeWaiter(id: id, result: .dropped)
+        }
+    }
+
+    /// The granted request finished: hand the gate to the
+    /// highest-priority waiter (FIFO within a priority),
+    /// or free it when nobody waits
+    func release() {
+        lock.lock()
+        guard !waiters.isEmpty else {
+            busy = false
+            lock.unlock()
+            return
+        }
+        var bestIndex = 0
+        for index in waiters.indices.dropFirst() {
+            let candidate = waiters[index]
+            let best = waiters[bestIndex]
+            if candidate.priority < best.priority
+                || (candidate.priority == best.priority
+                    && candidate.sequence < best.sequence) {
+                bestIndex = index
+            }
+        }
+        let waiter = waiters.remove(at: bestIndex)
+        lock.unlock()
+        waiter.continuation.resume(returning: .granted)
+    }
+
+    /// Drop every queued request from an older generation
+    /// (a switch happened); returns how many were dropped
+    func clearQueued(keepingGeneration generation: Int) -> Int {
+        lock.lock()
+        let dropped = waiters.filter { $0.generation != generation }
+        waiters.removeAll { $0.generation != generation }
+        lock.unlock()
+        for waiter in dropped {
+            waiter.continuation.resume(returning: .dropped)
+        }
+        return dropped.count
+    }
+
+    private func expireWaiter(id: UUID) {
+        removeWaiter(id: id, result: .bypassed)
+    }
+
+    private func removeWaiter(id: UUID, result: AcquireResult) {
+        lock.lock()
+        guard let index = waiters.firstIndex(where: { $0.id == id })
+        else {
+            lock.unlock()
+            return
+        }
+        let waiter = waiters.remove(at: index)
+        lock.unlock()
+        waiter.continuation.resume(returning: result)
+    }
+}
+
+/// Resumes a pool-page timeout continuation exactly once,
 /// whichever of the batch and the deadline lands first
 private final class PoolTimeoutResumeOnce<T>: @unchecked Sendable {
     private let lock = NSLock()
