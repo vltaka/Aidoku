@@ -2497,7 +2497,7 @@ extension SourceHomeContentView {
         guard let definitions = SearchFilterCache.cached(for: source) else {
             return deduped
         }
-        return FilterHeaderView.prunedFilters(deduped, against: definitions)
+        return FilterHeaderView.prunedFilters(deduped, against: definitions, scene: .listing)
     }
 
     /// One page of the current listing, filters applied.

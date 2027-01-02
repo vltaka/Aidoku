@@ -10,6 +10,9 @@ import SwiftUI
 
 struct SearchFilterHeaderView: View {
     let source: AidokuRunner.Source
+    /// Listing bars keep listing-only options; every
+    /// keyword-search bar hides them (see FilterScene)
+    var scene: FilterScene = .search
 
     @Binding var filters: [AidokuRunner.Filter]?
     @Binding var search: String
@@ -56,6 +59,7 @@ struct SearchFilterHeaderView: View {
                 } else {
                     FilterHeaderView(
                         sourceKey: source.key,
+                        scene: scene,
                         filters: filters,
                         search: $search,
                         enabledFilters: $enabledFilters,
@@ -93,7 +97,7 @@ struct SearchFilterHeaderView: View {
     /// are not written, so a definition landing does not
     /// reload a search that was already correct.
     private func pruneEnabledFilters(against definitions: [AidokuRunner.Filter]) {
-        let pruned = FilterHeaderView.prunedFilters(enabledFilters, against: definitions)
+        let pruned = FilterHeaderView.prunedFilters(enabledFilters, against: definitions, scene: scene)
         if pruned != enabledFilters {
             enabledFilters = pruned
         }

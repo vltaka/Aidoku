@@ -46,7 +46,9 @@ struct SelectFilterView: View {
                 chevron: true
             )
             Menu {
-                ForEach(selectFilter.options.indices, id: \.self) { offset in
+                ForEach(selectFilter.options.indices.filter {
+                    !FilterHeaderView.isListingOnly(selectFilter.ids?[safe: $0] ?? selectFilter.options[$0])
+                }, id: \.self) { offset in
                     let option = selectFilter.options[offset]
                     let value = selectFilter.ids?[safe: offset] ?? option
                     Button {
@@ -135,8 +137,11 @@ struct SelectFilterGroupView: View {
             fatalError("invalid filter type")
         }
         self.selectFilter = value
-        self.allOptions = value.options.enumerated().map { offset, option in
+        // this sheet is a keyword-search scene: listing-only
+        // options are not offered here (see FilterScene)
+        self.allOptions = value.options.enumerated().compactMap { offset, option in
             let id = value.ids?[safe: offset] ?? option
+            guard !FilterHeaderView.isListingOnly(id) else { return nil }
             return Option(title: option, value: id)
         }
         if let searchText, !searchText.isEmpty {

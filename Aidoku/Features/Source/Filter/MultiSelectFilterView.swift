@@ -57,7 +57,9 @@ struct MultiSelectFilterView: View {
                 chevron: true
             )
             Menu {
-                ForEach(Array(multiSelectFilter.options.enumerated()), id: \.offset) { offset, option in
+                ForEach(Array(multiSelectFilter.options.enumerated()).filter {
+                    !FilterHeaderView.isListingOnly(multiSelectFilter.ids?[safe: $0.offset] ?? $0.element)
+                }, id: \.offset) { offset, option in
                     let id = multiSelectFilter.ids?[safe: offset] ?? option
                     Button {
                         toggle(option: id)
@@ -178,8 +180,10 @@ struct MultiSelectFilterGroupView: View {
         if case let .multiselect(filter) = filter.value {
             self.multiSelectFilter = filter
 
-            self.allOptions = filter.options.enumerated().map { offset, option in
+            // keyword-search scene: hide listing-only options
+            self.allOptions = filter.options.enumerated().compactMap { offset, option in
                 let id = filter.ids?[safe: offset] ?? option
+                guard !FilterHeaderView.isListingOnly(id) else { return nil }
                 return Option(title: option, value: id)
             }
             if let searchText, !searchText.isEmpty {

@@ -19,8 +19,32 @@ import SwiftUI
 /// filters stack: choosing one never clears another, and
 /// resetting one removes only itself. The whole array keeps
 /// flowing to the caller through the binding, unchanged.
+/// Which page a filter bar sits on. A source marks an
+/// option that only exists on category listings (no
+/// keyword-search equivalent on the site, e.g. wnacg
+/// 推荐/mode-rec) by prefixing its option id with
+/// `aidoku.listingOnly.` (source authoring rule, same
+/// family as the `aidoku.listing` marker): the option
+/// shows on listing bars and is hidden — and pruned from
+/// any saved selection — on search bars, where picking
+/// it could only silently degrade to another sort.
+/// Only select/multiselect options can carry the mark:
+/// sort options are index-addressed, hiding one would
+/// renumber the rest.
+enum FilterScene {
+    case listing
+    case search
+}
+
 struct FilterHeaderView: View {
+    static let listingOnlyPrefix = "aidoku.listingOnly."
+
+    static func isListingOnly(_ optionId: String) -> Bool {
+        optionId.hasPrefix(listingOnlyPrefix)
+    }
+
     let sourceKey: String?
+    let scene: FilterScene
     let filters: [AidokuRunner.Filter]
     @Binding var search: String
     @Binding var enabledFilters: [FilterValue]
@@ -47,6 +71,7 @@ struct FilterHeaderView: View {
 
     init(
         sourceKey: String? = nil,
+        scene: FilterScene = .search,
         filters: [AidokuRunner.Filter],
         search: Binding<String> = .constant(""),
         enabledFilters: Binding<[FilterValue]>,
@@ -55,6 +80,7 @@ struct FilterHeaderView: View {
         onFilterSheetDismiss: (() -> Void)? = nil
     ) {
         self.sourceKey = sourceKey
+        self.scene = scene
         self.filters = filters
         self._search = search
         self._enabledFilters = enabledFilters
@@ -122,7 +148,8 @@ struct FilterHeaderView: View {
     /// they all clean ghosts by the same rules.
     static func prunedFilters(
         _ enabled: [FilterValue],
-        against definitions: [AidokuRunner.Filter]
+        against definitions: [AidokuRunner.Filter],
+        scene: FilterScene = .search
     ) -> [FilterValue] {
         var seenIds = Set<String>()
         return enabled.compactMap { value in
@@ -146,7 +173,12 @@ struct FilterHeaderView: View {
                         selectFilter.ids?[safe: $0] ?? selectFilter.options[$0]
                     })
                     guard valid.contains(selected),
-                          selected != selectFilter.resolvedDefaultValue
+                          selected != selectFilter.resolvedDefaultValue,
+                          // a listing-only option saved from a
+                          // listing bar must not ride into a
+                          // keyword search, where the source
+                          // can only degrade it silently
+                          scene == .listing || !isListingOnly(selected)
                     else { return nil }
                     return value
                 case let (.multiselect(multiSelectFilter), .multiselect(_, included, excluded)):
@@ -155,12 +187,14 @@ struct FilterHeaderView: View {
                     })
                     var keptIncluded: [String] = []
                     for option in included where valid.contains(option)
+                        && (scene == .listing || !isListingOnly(option))
                         && !keptIncluded.contains(option) {
                         keptIncluded.append(option)
                     }
                     var keptExcluded: [String] = []
                     if multiSelectFilter.canExclude {
                         for option in excluded where valid.contains(option)
+                            && (scene == .listing || !isListingOnly(option))
                             && !keptIncluded.contains(option)
                             && !keptExcluded.contains(option) {
                             keptExcluded.append(option)
@@ -283,6 +317,14 @@ struct FilterHeaderView: View {
         }
     }
 
+    /// Option indices this scene may offer: listing-only
+    /// options are omitted on search bars (see FilterScene)
+    private func visibleOptionIndices(options: [String], ids: [String]?) -> [Int] {
+        options.indices.filter { offset in
+            scene == .listing || !Self.isListingOnly(ids?[safe: offset] ?? options[offset])
+        }
+    }
+
     // MARK: - Buttons
 
     @ViewBuilder
@@ -335,7 +377,9 @@ struct FilterHeaderView: View {
             case let .select(selectFilter):
                 Menu {
                     Section(menuTitle(for: filter)) {
-                        ForEach(selectFilter.options.indices, id: \.self) { offset in
+                        ForEach(visibleOptionIndices(
+                            options: selectFilter.options, ids: selectFilter.ids
+                        ), id: \.self) { offset in
                             let option = selectFilter.options[offset]
                             let value = selectFilter.ids?[safe: offset] ?? option
                             Button {
@@ -378,9 +422,13 @@ struct FilterHeaderView: View {
                 Menu {
                     Section(menuTitle(for: filter)) {
                         ForEach(
-                            Array(multiSelectFilter.options.enumerated()),
-                            id: \.offset
-                        ) { offset, option in
+                            visibleOptionIndices(
+                                options: multiSelectFilter.options,
+                                ids: multiSelectFilter.ids
+                            ),
+                            id: \.self
+                        ) { offset in
+                            let option = multiSelectFilter.options[offset]
                             let id = multiSelectFilter.ids?[safe: offset] ?? option
                             Button {
                                 toggleMultiSelect(

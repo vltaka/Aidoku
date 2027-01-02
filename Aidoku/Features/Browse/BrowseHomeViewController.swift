@@ -738,7 +738,8 @@ class BrowseHomeViewController: UIViewController {
         if preservingFilters != nil, let listingFilterDefinitions {
             enabledListingFilters = prunedFilters(
                 enabledListingFilters,
-                against: listingFilterDefinitions
+                against: listingFilterDefinitions,
+                scene: .listing
             )
         }
         refreshListingFilterBar()
@@ -906,6 +907,7 @@ class BrowseHomeViewController: UIViewController {
         return AnyView(
             SearchFilterHeaderView(
                 source: source,
+                scene: .listing,
                 filters: Binding(
                     get: { [weak self] in self?.listingFilterDefinitions },
                     set: { [weak self] in
@@ -945,7 +947,7 @@ class BrowseHomeViewController: UIViewController {
                         // then cannot show or clear
                         let incoming = $0
                         let applied = self.listingFilterDefinitions.map { definitions in
-                            self.prunedFilters(incoming, against: definitions)
+                            self.prunedFilters(incoming, against: definitions, scene: .listing)
                         } ?? incoming
                         let unchanged = applied == self.enabledListingFilters
                         // log every write (reset = empty) with
@@ -1076,9 +1078,10 @@ class BrowseHomeViewController: UIViewController {
     // it cannot account for.
     private func prunedFilters(
         _ enabled: [FilterValue],
-        against definitions: [AidokuRunner.Filter]
+        against definitions: [AidokuRunner.Filter],
+        scene: FilterScene = .search
     ) -> [FilterValue] {
-        FilterHeaderView.prunedFilters(enabled, against: definitions)
+        FilterHeaderView.prunedFilters(enabled, against: definitions, scene: scene)
     }
 
     /// Listing selection is session-only, but a refreshed
@@ -1089,7 +1092,7 @@ class BrowseHomeViewController: UIViewController {
     /// already reloads, so callers need no second reload)
     @discardableResult
     private func pruneListingFilters(against definitions: [AidokuRunner.Filter]) -> Bool {
-        let pruned = prunedFilters(enabledListingFilters, against: definitions)
+        let pruned = prunedFilters(enabledListingFilters, against: definitions, scene: .listing)
         guard pruned != enabledListingFilters else { return false }
         enabledListingFilters = pruned
         sourceController?.listingFilters = pruned
